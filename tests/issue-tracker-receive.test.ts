@@ -347,6 +347,30 @@ test("only a claimed and freshly eligible item creates a persistent worktree", a
     );
     assert.match(failed.stdout, /^没跑成：暂时失败/);
     assert.match(failed.stdout, /"notice"/);
+    writeFileSync(contextPath, JSON.stringify({ events: [{ ...event, id: "long-question" }], answers: [] }));
+    const longQuestion = spawnSync(
+      process.execPath,
+      [join(import.meta.dirname, "../examples/recipes/issue-tracker/receive-run.ts")],
+      {
+        cwd: repo,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          ISSUE_TRACKER_PI: pi,
+          ISSUE_TRACKER_ADAPTER_EXTENSION: "/fake/adapter",
+          ISSUE_TRACKER_RECEIVER_CONFIG: configPath,
+          AGENT_AUTOLOOP_CONTEXT: contextPath,
+          FAKE_ITEM: itemPath,
+          ISSUE_TRACKER_CMUX: cmux,
+          FAKE_CMUX_STATE: cmuxState,
+          FAKE_PI_LOG: piLog,
+          FAKE_PI_OUTPUT: `请确认\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-material", title: "确认", text: "字".repeat(3990), options: ["是", "否"] }] })}\n\`\`\``,
+        },
+      },
+    );
+    const block = /```agent-autoloop\n([^\n]+)\n```/.exec(longQuestion.stdout);
+    assert.ok(block);
+    assert.ok([...JSON.parse(block[1]).ask[0].text].length <= 4000);
     const result = await receive({ events: [event], answers: [] }, config, tracker);
     assert.equal(result.path, join(home, "hasaki-worktree-ABC-1-avatar"));
     assert.equal(readFileSync(join(result.path, "restored"), "utf8"), "ci --ignore-scripts");
