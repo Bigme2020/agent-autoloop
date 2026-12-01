@@ -208,6 +208,66 @@ export function alignmentEntry(options: {
   call("rename-tab", "--window", window, "--workspace", workspace, "--surface", surface, "A · 需求对齐");
   return entry;
 }
+export function developmentEntry(
+  command: string,
+  stateDir: string,
+  itemId: string,
+  entry: Entry,
+  cwd: string,
+  session: string,
+): Entry {
+  const hash = createHash("sha256").update(itemId).digest("hex");
+  const path = join(stateDir, `${hash}.development.json`);
+  if (existsSync(path)) {
+    const saved = JSON.parse(readFileSync(path, "utf8"));
+    if (
+      saved.workspace === entry.workspace &&
+      saved.window === entry.window &&
+      saved.session === session &&
+      typeof saved.surface === "string"
+    )
+      return saved;
+    throw new Error("Invalid development entry");
+  }
+  const call = (...args: string[]) => {
+    const result = spawnSync(command, ["--json", "--id-format", "uuids", ...args], {
+      encoding: "utf8",
+      timeout: 15000,
+    });
+    if (result.error || result.status !== 0) throw new Error("cmux unavailable");
+    return object(JSON.parse(result.stdout));
+  };
+  const created = call(
+    "new-surface",
+    "--window",
+    entry.window,
+    "--workspace",
+    entry.workspace,
+    "--type",
+    "terminal",
+    "--focus",
+    "false",
+    "--cwd",
+    cwd,
+  );
+  if (typeof created.surface_id !== "string") throw new Error("Invalid cmux surface");
+  call(
+    "rename-tab",
+    "--window",
+    entry.window,
+    "--workspace",
+    entry.workspace,
+    "--surface",
+    created.surface_id,
+    "B · 开发",
+  );
+  const result = { workspace: entry.workspace, window: entry.window, surface: created.surface_id, session };
+  const temporary = `${path}.${process.pid}.tmp`;
+  writeFileSync(temporary, JSON.stringify(result), { mode: 0o600 });
+  renameSync(temporary, path);
+  return result;
+}
+
 export function notifyAlignment(command: string, entry: Entry): void {
   const result = spawnSync(
     command,
