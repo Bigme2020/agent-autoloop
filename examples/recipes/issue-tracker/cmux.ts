@@ -1,0 +1,146 @@
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+type Entry = { workspace: string; surface: string; session: string };
+const object = (value: unknown): Record<string, unknown> => {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid cmux response");
+  return value as Record<string, unknown>;
+};
+export function alignmentEntry(options: {
+  command: string;
+  stateDir: string;
+  itemId: string;
+  title: string;
+  cwd: string;
+}): Entry {
+  const { command, stateDir, itemId, title, cwd } = options;
+  const call = (...args: string[]) => {
+    const result = spawnSync(command, ["--json", "--id-format", "uuids", ...args], {
+      encoding: "utf8",
+      timeout: 15000,
+    });
+    if (result.error || result.status !== 0) throw new Error("cmux unavailable");
+    return object(JSON.parse(result.stdout));
+  };
+  const ping = () => {
+    const result = spawnSync(command, ["ping"], { encoding: "utf8", timeout: 15000 });
+    if (result.error && "code" in result.error && result.error.code === "ENOENT") {
+      spawnSync("osascript", ["-e", 'display notification "请安装 cmux。" with title "工作项需要处理"'], {
+        stdio: "ignore",
+      });
+      throw new Error("cmux missing");
+    }
+    if (result.error || result.status !== 0) throw new Error("cmux unavailable");
+  };
+  try {
+    ping();
+  } catch (error) {
+    if (error instanceof Error && error.message === "cmux missing") throw error;
+    const start = spawnSync("open", ["-g", "-a", "cmux"], { encoding: "utf8", timeout: 15000 });
+    if (start.error || start.status !== 0) {
+      spawnSync("osascript", ["-e", 'display notification "请安装或打开 cmux。" with title "工作项需要处理"'], {
+        stdio: "ignore",
+      });
+      throw new Error("cmux unavailable");
+    }
+    let ready = false;
+    for (let i = 0; i < 25; i++) {
+      try {
+        ping();
+        ready = true;
+        break;
+      } catch {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
+      }
+    }
+    if (!ready) throw new Error("cmux unavailable");
+  }
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  const hash = createHash("sha256").update(itemId).digest("hex");
+  const session = `${hash.slice(0, 8)}-${hash.slice(8, 12)}-4${hash.slice(13, 16)}-a${hash.slice(17, 20)}-${hash.slice(20, 32)}`;
+  const statePath = join(stateDir, `${hash}.cmux.json`);
+  const saved: unknown = existsSync(statePath) ? JSON.parse(readFileSync(statePath, "utf8")) : null;
+  const list = call("list-workspaces").workspaces;
+  if (!Array.isArray(list)) throw new Error("Invalid cmux workspaces");
+  let workspace =
+    saved &&
+    typeof saved === "object" &&
+    "workspace" in saved &&
+    typeof saved.workspace === "string" &&
+    list.some((row: unknown) => object(row).id === saved.workspace)
+      ? saved.workspace
+      : "";
+  if (!workspace) {
+    const group = object(
+      call("workspace-group", "create", "--name", "自动", "--idempotency-key", "agent-autoloop-automatic").group,
+    );
+    if (typeof group.id !== "string") throw new Error("Invalid cmux group");
+    const label = `${itemId} · ${title}`
+      .replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, "")
+      .slice(0, 300);
+    const message = `pi --session-dir '${join(stateDir, "sessions").replace(/'/g, "'\\''")}' --session-id ${session}`;
+    const quoted = message.replace(/'/g, "'\\''");
+    const result = call(
+      "new-workspace",
+      "--name",
+      label,
+      "--cwd",
+      cwd,
+      "--group",
+      group.id,
+      "--focus",
+      "false",
+      "--command",
+      `printf '%s\\n' '${quoted}'`,
+    );
+    if (typeof result.workspace_id !== "string") throw new Error("Invalid cmux workspace");
+    workspace = result.workspace_id;
+  }
+  const surfaces = call("list-pane-surfaces", "--workspace", workspace).surfaces;
+  if (!Array.isArray(surfaces) || !surfaces.length) throw new Error("Missing cmux surface");
+  const selected =
+    saved &&
+    typeof saved === "object" &&
+    "workspace" in saved &&
+    saved.workspace === workspace &&
+    "surface" in saved &&
+    typeof saved.surface === "string"
+      ? surfaces.find((row: unknown) => object(row).id === saved.surface)
+      : surfaces[0];
+  let surface: string;
+  if (selected) {
+    const row = object(selected);
+    if (typeof row.id !== "string") throw new Error("Invalid cmux surface");
+    surface = row.id;
+  } else {
+    const created = call("new-surface", "--workspace", workspace, "--type", "terminal", "--focus", "false");
+    if (typeof created.surface_id !== "string") throw new Error("Invalid cmux surface");
+    surface = created.surface_id;
+  }
+  call("rename-tab", "--workspace", workspace, "--surface", surface, "A · 需求对齐");
+  const entry = { workspace, surface, session };
+  const tmp = `${statePath}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify(entry), { mode: 0o600 });
+  renameSync(tmp, statePath);
+  return entry;
+}
+export function notifyAlignment(command: string, entry: Entry): void {
+  const result = spawnSync(
+    command,
+    [
+      "notify",
+      "--workspace",
+      entry.workspace,
+      "--surface",
+      entry.surface,
+      "--title",
+      "工作项需要你确认",
+      "--body",
+      "打开需求对齐标签页查看。",
+    ],
+    { stdio: "ignore", timeout: 15000 },
+  );
+  if (result.error || result.status !== 0) throw new Error("cmux notification failed");
+}

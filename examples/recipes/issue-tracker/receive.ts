@@ -1,12 +1,13 @@
-import { existsSync } from "node:fs";
-import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
 import { join } from "node:path";
 import type { Tracker } from "./poll.ts";
 import type { WorkItem } from "./eligibility.ts";
 import { assessRequirements } from "./requirements.ts";
 import { classifier, documentReader } from "./materials.ts";
-import { lockState } from "./lock.ts";
-import { prepareWorkspace } from "./workspace.ts";
+import { lockWorkspace } from "./workspace-lock.ts";
+import { prepareWorkspace, workspaceStateDir } from "./workspace.ts";
 
 type Context = { events: { source: string; type: string; detail: string }[]; answers: unknown[] };
 type Config = { repo: string; categoryId: string; memberId: string; classifierModel?: string };
@@ -27,6 +28,12 @@ export async function receive(context: Context, config: Config, tracker: Tracker
     !data.unassigned.every((id) => typeof id === "string")
   )
     throw new Error("Invalid claimed work item");
+  const first = (await tracker.detail(data.id)).data;
+  if (first.id !== data.id || !first.rootId) throw new Error("Invalid tracker item");
+  const rootDetail = (await tracker.detail(first.rootId)).data;
+  if (rootDetail.id !== first.rootId || !("treeVersion" in rootDetail) || !Number.isSafeInteger(rootDetail.treeVersion))
+    throw new Error("Missing tracker tree version");
+  const treeVersion = rootDetail.treeVersion;
   const rows = new Map<string, WorkItem>();
   let offset = 0;
   let total: number | undefined;
@@ -51,7 +58,11 @@ export async function receive(context: Context, config: Config, tracker: Tracker
     offset = p.nextOffset;
   }
   const initial = rows.get(data.id);
-  if (!initial) throw new Error("Work item no longer exists");
+  if (!initial || initial.rootId !== first.rootId || initial.parentId !== first.parentId)
+    throw new Error("Tracker tree changed");
+  const rootBefore = rows.get(initial.rootId);
+  if (!rootBefore || !("treeVersion" in rootBefore) || rootBefore.treeVersion !== treeVersion)
+    throw new Error("Tracker tree changed");
   for (const old of [...rows.values()].filter((item) => item.rootId === initial.rootId)) {
     const fresh = (await tracker.detail(old.id)).data;
     if (fresh.id !== old.id || fresh.rootId !== old.rootId || fresh.parentId !== old.parentId)
@@ -104,19 +115,36 @@ export async function receive(context: Context, config: Config, tracker: Tracker
   const equal = (a: string[], b: string[]) => a.length === b.length && b.every((id) => a.includes(id));
   if (!equal(data.excluded, excluded) || !equal(data.unassigned, unassigned))
     throw new Error("Work item scope changed");
-  const unlock = lockState(join(config.repo, "issue-tracker-workspaces"));
+  const rootAfter = (await tracker.detail(initial.rootId)).data;
+  const freshRoot = rows.get(initial.rootId);
+  if (
+    !("treeVersion" in rootAfter) ||
+    rootAfter.treeVersion !== treeVersion ||
+    !freshRoot ||
+    !("treeVersion" in freshRoot) ||
+    freshRoot.treeVersion !== treeVersion
+  )
+    throw new Error("Tracker tree changed");
+  const stateDir = workspaceStateDir(config.repo);
+  const unlock = lockWorkspace(stateDir, item.id);
   try {
     const path = prepareWorkspace(config.repo, item.id, item.title);
     const install = existsSync(join(path, "pnpm-lock.yaml"))
-      ? ["pnpm", "install", "--frozen-lockfile"]
+      ? ["pnpm", "install", "--frozen-lockfile", "--ignore-scripts"]
       : existsSync(join(path, "yarn.lock"))
-        ? ["yarn", "install", "--immutable"]
+        ? ["yarn", "install", "--immutable", "--ignore-scripts"]
         : existsSync(join(path, "package-lock.json")) || existsSync(join(path, "npm-shrinkwrap.json"))
-          ? ["npm", "ci"]
+          ? ["npm", "ci", "--ignore-scripts"]
           : null;
-    if (install) {
+    const restored = join(stateDir, `${createHash("sha256").update(item.id).digest("hex")}.restored`);
+    if (install && !existsSync(restored)) {
+      if (
+        execFileSync("git", ["status", "--porcelain", "--untracked-files=all"], { cwd: path, encoding: "utf8" }).trim()
+      )
+        throw new Error("Workspace changed before dependency restore");
       const result = spawnSync(install[0], install.slice(1), { cwd: path, stdio: "ignore", timeout: 600_000 });
       if (result.error || result.status !== 0) throw new Error("Dependency restore failed");
+      writeFileSync(restored, "done\n", { mode: 0o600 });
     }
     return { path, item };
   } finally {

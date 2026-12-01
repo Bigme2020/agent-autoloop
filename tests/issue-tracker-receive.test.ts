@@ -27,7 +27,7 @@ test("only a claimed and freshly eligible item creates a persistent worktree", a
     git("commit", "-m", "base");
     execFileSync("git", ["clone", "--bare", repo, join(home, "remote.git")]);
     git("remote", "add", "origin", join(home, "remote.git"));
-    const item: WorkItem = {
+    const item: WorkItem & { treeVersion: number } = {
       id: "ABC-1",
       rootId: "ABC-1",
       parentId: null,
@@ -40,33 +40,66 @@ test("only a claimed and freshly eligible item creates a persistent worktree", a
       titleDocumentUrl: null,
       status: "TODO",
       deletedAt: null,
+      treeVersion: 1,
     };
+    let race = false;
+    let searchRan = false;
     const tracker = {
       async detail() {
-        return { data: item };
+        return { data: { ...item, treeVersion: race && searchRan ? 2 : item.treeVersion } };
       },
       async search() {
+        searchRan = true;
+        const root = { ...item, treeVersion: race ? 2 : item.treeVersion };
+        const child = {
+          ...item,
+          id: "ABC-2",
+          parentId: item.id,
+          rootId: item.id,
+          type: "TASK" as const,
+          treeVersion: 2,
+        };
         return {
           metadata: { page: { offset: 0, total: 1, nextOffset: null } },
-          data: { items: [item], treeItems: [item] },
+          data: { items: [root], treeItems: race ? [root, child] : [root] },
         };
       },
     };
     const event = {
+      id: "stable",
       source: "issue-tracker",
       type: "issue.ready",
       detail: JSON.stringify({ id: item.id, title: item.title, excluded: [], unassigned: [] }),
     };
-    const config = { repo, categoryId: "avatar", memberId: "me", classifierModel: "fake" };
+    const config = {
+      repo,
+      categoryId: "avatar",
+      memberId: "me",
+      classifierModel: "fake",
+      alignmentSkill: "/fake/grill/SKILL.md",
+    };
     await assert.rejects(receive({ events: [], answers: [] }, config, tracker));
     item.ownerId = "other";
     await assert.rejects(receive({ events: [event], answers: [] }, config, tracker));
     assert.equal(existsSync(join(home, "hasaki-worktree-ABC-1-avatar")), false);
     item.ownerId = "me";
+    race = true;
+    searchRan = false;
+    await assert.rejects(receive({ events: [event], answers: [] }, config, tracker), /tree changed/i);
+    assert.equal(existsSync(join(home, "hasaki-worktree-ABC-1-avatar")), false);
+    race = false;
     const pi = join(home, "fake-pi.mjs");
     writeFileSync(
       pi,
-      `#!${process.execPath}\nimport {readFileSync} from 'node:fs';\nimport extension from ${JSON.stringify(new URL("../examples/recipes/issue-tracker/receive-extension.ts", import.meta.url).href)};\nconst item=JSON.parse(readFileSync(process.env.FAKE_ITEM,'utf8')); let start; extension({events:{emit(_name,r){const offset=r.args.metadata?.page.offset; const body=r.tool==='issue_tracker_search'?{metadata:{page:{offset,total:1,nextOffset:null}},data:{items:[item],treeItems:[item]}}:{data:item}; r.result=Promise.resolve({ok:true,result:{details:{mcpResult:{structuredContent:body}}}})}},on(_name,fn){start=fn}}); await start({}, {shutdown(){}});`,
+      `#!${process.execPath}\nimport {readFileSync,appendFileSync} from 'node:fs';\nimport extension from ${JSON.stringify(new URL("../examples/recipes/issue-tracker/receive-extension.ts", import.meta.url).href)};\nif(!process.argv.includes('rpc')) { appendFileSync(process.env.FAKE_PI_LOG,JSON.stringify(process.argv)+'\\n'); console.log('范围已整理\\n\\n\\x60\\x60\\x60agent-autoloop\\n{"ask":[{"title":"请确认","text":"核对范围","options":["继续","稍后"]}]}\\n\\x60\\x60\\x60'); } else { const item=JSON.parse(readFileSync(process.env.FAKE_ITEM,'utf8')); let start; extension({events:{emit(_name,r){const offset=r.args.metadata?.page.offset; const body=r.tool==='issue_tracker_search'?{metadata:{page:{offset,total:1,nextOffset:null}},data:{items:[item],treeItems:[item]}}:{data:item}; r.result=Promise.resolve({ok:true,result:{details:{mcpResult:{structuredContent:body}}}})}},on(_name,fn){start=fn}}); await start({}, {shutdown(){}}); }`,
+      { mode: 0o700 },
+    );
+    const cmux = join(home, "cmux");
+    const cmuxState = join(home, "cmux.json");
+    const piLog = join(home, "pi.log");
+    writeFileSync(
+      cmux,
+      `#!${process.execPath}\nimport fs from 'node:fs'; const p=process.env.FAKE_CMUX_STATE; const s=fs.existsSync(p)?JSON.parse(fs.readFileSync(p)):{workspaces:[],calls:[]}; const a=process.argv.slice(2); s.calls.push(a); let out={}; if(a.includes('workspace-group')) out={group:{id:'group-1'}}; else if(a.includes('list-workspaces')) out={workspaces:s.workspaces}; else if(a.includes('new-workspace')) {s.workspaces=[{id:'workspace-1'}]; out={workspace_id:'workspace-1'};} else if(a.includes('list-pane-surfaces')) out={surfaces:[{id:'surface-1'}]}; fs.writeFileSync(p,JSON.stringify(s)); console.log(a.includes('ping')?'PONG':JSON.stringify(out));`,
       { mode: 0o700 },
     );
     const contextPath = join(home, "context.json"),
@@ -88,14 +121,53 @@ test("only a claimed and freshly eligible item creates a persistent worktree", a
           ISSUE_TRACKER_RECEIVER_CONFIG: configPath,
           AGENT_AUTOLOOP_CONTEXT: contextPath,
           FAKE_ITEM: itemPath,
+          ISSUE_TRACKER_CMUX: cmux,
+          FAKE_CMUX_STATE: cmuxState,
+          FAKE_PI_LOG: piLog,
         },
       },
     );
     assert.equal(run.status, 0, run.stderr);
-    assert.match(run.stdout, /已核对工作项并准备工作区/);
+    assert.match(run.stdout, /范围已整理/, run.stderr);
+    const reference = /issue-tracker-dispatch:[a-f0-9]{64}/.exec(run.stdout)?.[0];
+    assert.ok(reference);
+    writeFileSync(contextPath, JSON.stringify({ events: [], answers: [{ about: reference, choice: 0 }] }));
+    const resumed = spawnSync(
+      process.execPath,
+      [join(import.meta.dirname, "../examples/recipes/issue-tracker/receive-run.ts")],
+      {
+        cwd: repo,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          ISSUE_TRACKER_PI: pi,
+          ISSUE_TRACKER_ADAPTER_EXTENSION: "/fake/adapter",
+          ISSUE_TRACKER_RECEIVER_CONFIG: configPath,
+          AGENT_AUTOLOOP_CONTEXT: contextPath,
+          FAKE_ITEM: itemPath,
+          ISSUE_TRACKER_CMUX: cmux,
+          FAKE_CMUX_STATE: cmuxState,
+          FAKE_PI_LOG: piLog,
+        },
+      },
+    );
+    assert.equal(resumed.status, 0, resumed.stderr);
+    assert.match(resumed.stdout, /范围已整理/);
+    const piCalls = readFileSync(piLog, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    assert.equal(piCalls.length, 2);
+    assert.equal(
+      piCalls[0][piCalls[0].indexOf("--session-id") + 1],
+      piCalls[1][piCalls[1].indexOf("--session-id") + 1],
+    );
+    const cmuxCalls = JSON.parse(readFileSync(cmuxState, "utf8")).calls;
+    assert.equal(cmuxCalls.filter((args: string[]) => args.includes("new-workspace")).length, 1);
+    assert.ok(cmuxCalls.some((args: string[]) => args.includes("notify") && args.includes("surface-1")));
     const result = await receive({ events: [event], answers: [] }, config, tracker);
     assert.equal(result.path, join(home, "hasaki-worktree-ABC-1-avatar"));
-    assert.equal(readFileSync(join(result.path, "restored"), "utf8"), "ci");
+    assert.equal(readFileSync(join(result.path, "restored"), "utf8"), "ci --ignore-scripts");
     writeFileSync(join(result.path, "file"), "edit");
     assert.equal((await receive({ events: [event], answers: [] }, config, tracker)).path, result.path);
   } finally {

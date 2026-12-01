@@ -5,10 +5,15 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 
 const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
 
+export function workspaceStateDir(repo: string): string {
+  const common = git(repo, "rev-parse", "--git-common-dir");
+  return join(isAbsolute(common) ? common : resolve(repo, common), "issue-tracker-workspaces");
+}
+
 export function prepareWorkspace(repo: string, itemId: string, title: string): string {
   if (!itemId || itemId.length > 512) throw new Error("Invalid tracker item id");
   const common = git(repo, "rev-parse", "--git-common-dir");
-  const stateDir = join(isAbsolute(common) ? common : resolve(repo, common), "issue-tracker-workspaces");
+  const stateDir = workspaceStateDir(repo);
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   const digest = createHash("sha256").update(itemId).digest("hex");
   const statePath = join(stateDir, `${digest}.json`);

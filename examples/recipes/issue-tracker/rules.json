@@ -12,7 +12,7 @@
       "name": "接收工作项",
       "worker": "issue-receiver",
       "use": "command",
-      "command": ["pi", "--no-extensions", "--no-mcp", "--tools", "read", "-p", "{prompt}"]
+      "command": ["node", "/REPLACE_WITH_INSTALLED_RECIPE/receive-run.ts", "{prompt}"]
     }
   },
   "rules": [
@@ -29,7 +29,7 @@
       "when": { "source": "issue-tracker", "types": ["issue.ready"] },
       "to": "issue-receiver",
       "cwd": "/REPLACE_WITH_TRUSTED_PILOT_REPOSITORY",
-      "skill": "REPLACE_WITH_TRUSTED_SKILL",
+      "skill": "grill-with-docs",
       "parallel": 2,
       "tell": "needed"
     }
