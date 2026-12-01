@@ -55,6 +55,7 @@ test("a description containing only its title document link requires reading tha
     `[Document](<${url}>)`,
     `[Document](${url} "title")`,
     `[Document](<${url}> "title")`,
+    `[Document](${url} (title))`,
   ]) {
     assert.equal(
       await assessRequirements({ ...child, description, titleDocumentUrl: url }, [], {

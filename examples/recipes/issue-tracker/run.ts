@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -49,15 +49,33 @@ try {
   if (message.outcome !== "nothing" && (!asks || materialOnly) && existsSync("issue-tracker-state.json")) {
     const unrouted = await publishPending(url, key, "issue-tracker-state.json");
     if (unrouted) {
-      const routeQuestion = {
-        key: "issue-route",
-        title: "请检查工作项派单规则",
-        text: "有工作项已记录，但没有匹配的接收规则。请检查规则并人工处理这条记录。",
-        options: ["已处理", "稍后处理"],
-        recommend: 0,
-        about: "先核对中台事件和规则；已记录的事件不会因重发而重新派单。",
-      };
-      receipt = `待你处理：请检查工作项派单规则\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ...message.receipt, ask: [...(Array.isArray(asks) ? asks : []), routeQuestion] })}\n\`\`\`\n`;
+      const statePath = "issue-tracker-state.json";
+      const state = JSON.parse(readFileSync(statePath, "utf8"));
+      const context = process.env.AGENT_AUTOLOOP_CONTEXT
+        ? JSON.parse(readFileSync(process.env.AGENT_AUTOLOOP_CONTEXT, "utf8"))
+        : { answers: [] };
+      const answer = context.answers
+        ?.filter((entry: { title: string }) => entry.title === "请检查工作项派单规则")
+        .at(-1);
+      if (answer?.choice === 0)
+        state.routeAcknowledged = [...new Set([...(state.routeAcknowledged ?? []), ...(state.routeAsked ?? [])])];
+      const needsQuestion = (state.unrouted ?? []).filter(
+        (id: string) => !(state.routeAcknowledged ?? []).includes(id),
+      );
+      state.routeAsked = needsQuestion;
+      writeFileSync(`${statePath}.tmp`, JSON.stringify(state), { mode: 0o600 });
+      renameSync(`${statePath}.tmp`, statePath);
+      if (needsQuestion.length) {
+        const routeQuestion = {
+          key: "issue-route",
+          title: "请检查工作项派单规则",
+          text: "有工作项已记录，但没有匹配的接收规则。请检查规则并人工处理这条记录。",
+          options: ["已处理", "稍后处理"],
+          recommend: 0,
+          about: "先核对中台事件和规则；已记录的事件不会因重发而重新派单。",
+        };
+        receipt = `待你处理：请检查工作项派单规则\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ...message.receipt, ask: [...(Array.isArray(asks) ? asks : []), routeQuestion] })}\n\`\`\`\n`;
+      }
     }
   }
   process.stdout.write(receipt);

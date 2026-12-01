@@ -10,16 +10,20 @@ type State = {
   coverage: Record<string, string[]>;
   events: { id: string; detail: string }[];
   attempted?: string[];
+  attempts?: Record<string, number>;
   quarantined?: string[];
   unrouted?: string[];
   reconciled?: Record<string, Outcome>;
 };
-export function reconcile(path: string, id: string, outcome: Outcome): void {
-  if (!id || (outcome !== "delivered" && outcome !== "unsent")) throw new Error("Invalid reconciliation");
+export function reconcile(path: string, id: string, attempt: number, outcome: Outcome): void {
+  if (!id || !Number.isSafeInteger(attempt) || attempt < 1 || (outcome !== "delivered" && outcome !== "unsent"))
+    throw new Error("Invalid reconciliation");
   const unlock = lockState(path);
   try {
     const state: State = JSON.parse(readFileSync(path, "utf8"));
-    const previous = state.reconciled?.[id];
+    if (state.attempts?.[id] !== attempt) throw new Error("Stale attempt");
+    const ledgerKey = `${id}:${attempt}`;
+    const previous = state.reconciled?.[ledgerKey];
     const event = state.events.find((entry) => entry.id === id);
     if (previous) {
       if (previous === outcome && !event) return;
@@ -40,7 +44,7 @@ export function reconcile(path: string, id: string, outcome: Outcome): void {
     state.attempted = state.attempted.filter((entry) => entry !== id);
     state.quarantined = state.quarantined.filter((entry) => entry !== id);
     state.unrouted = state.unrouted?.filter((entry) => entry !== id);
-    state.reconciled = { ...state.reconciled, [id]: outcome };
+    state.reconciled = { ...state.reconciled, [ledgerKey]: outcome };
     writeFileSync(`${path}.tmp`, JSON.stringify(state), { mode: 0o600 });
     renameSync(`${path}.tmp`, path);
   } finally {
@@ -49,8 +53,15 @@ export function reconcile(path: string, id: string, outcome: Outcome): void {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const [id, outcome, ...extra] = process.argv.slice(2);
-  if (!id || (outcome !== "delivered" && outcome !== "unsent") || extra.length)
-    throw new Error("Usage: node reconcile.ts EVENT_ID delivered|unsent");
-  reconcile("issue-tracker-state.json", id, outcome);
+  const [id, attemptText, outcome, ...extra] = process.argv.slice(2);
+  const attempt = Number(attemptText);
+  if (
+    !id ||
+    !/^[1-9]\d*$/.test(attemptText ?? "") ||
+    !Number.isSafeInteger(attempt) ||
+    (outcome !== "delivered" && outcome !== "unsent") ||
+    extra.length
+  )
+    throw new Error("Usage: node reconcile.ts EVENT_ID ATTEMPT delivered|unsent");
+  reconcile("issue-tracker-state.json", id, attempt, outcome);
 }

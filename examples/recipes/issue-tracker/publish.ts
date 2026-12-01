@@ -1,4 +1,5 @@
-import { readFileSync, renameSync, writeFileSync } from "node:fs";
+import { closeSync, fsyncSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 import { hubClient } from "../../../protocol/client.ts";
 
 type Event = { id: string; type: string; subject: string; summary: string; detail: string };
@@ -11,6 +12,7 @@ type State = {
   unrouted?: string[];
   quarantined?: string[];
   attempted?: string[];
+  attempts?: Record<string, number>;
 };
 export async function publishPending(url: string, key: string, path: string): Promise<boolean> {
   const state: State = JSON.parse(readFileSync(path, "utf8"));
@@ -24,8 +26,21 @@ export async function publishPending(url: string, key: string, path: string): Pr
     }
     if (!state.attempted?.includes(event.id)) {
       state.attempted = [...(state.attempted ?? []), event.id];
-      writeFileSync(`${path}.tmp`, JSON.stringify(state), { mode: 0o600 });
+      state.attempts = { ...state.attempts, [event.id]: (state.attempts?.[event.id] ?? 0) + 1 };
+      const file = openSync(`${path}.tmp`, "w", 0o600);
+      try {
+        writeFileSync(file, JSON.stringify(state));
+        fsyncSync(file);
+      } finally {
+        closeSync(file);
+      }
       renameSync(`${path}.tmp`, path);
+      const directory = openSync(dirname(path), "r");
+      try {
+        fsyncSync(directory);
+      } finally {
+        closeSync(directory);
+      }
     }
     const response = await client.event(event);
     if (typeof response?.duplicate !== "boolean" || !Array.isArray(response.routed))

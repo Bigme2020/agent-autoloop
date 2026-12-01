@@ -42,29 +42,41 @@ test("a routing problem preserves the material question and adds its own", async
         events: [{ id: "one", type: "issue.ready", subject: "one", summary: "ready", detail: '{"id":"one"}' }],
       }),
     );
-    const result = await new Promise<{ code: number | null; stdout: string }>((resolve) => {
-      const child = spawn(process.execPath, [join(import.meta.dirname, "../examples/recipes/issue-tracker/run.ts")], {
-        cwd: dir,
-        env: {
-          ...process.env,
-          ISSUE_TRACKER_PI: pi,
-          ISSUE_TRACKER_ADAPTER_EXTENSION: "/fake/adapter",
-          ISSUE_TRACKER_HUB_URL: `http://127.0.0.1:${address.port}`,
-          ISSUE_TRACKER_SOURCE_KEY_FILE: join(dir, "source.key"),
-        },
-        stdio: ["ignore", "pipe", "ignore"],
+    const run = (context?: string) =>
+      new Promise<{ code: number | null; stdout: string }>((resolve) => {
+        const child = spawn(process.execPath, [join(import.meta.dirname, "../examples/recipes/issue-tracker/run.ts")], {
+          cwd: dir,
+          env: {
+            ...process.env,
+            ISSUE_TRACKER_PI: pi,
+            ISSUE_TRACKER_ADAPTER_EXTENSION: "/fake/adapter",
+            ISSUE_TRACKER_HUB_URL: `http://127.0.0.1:${address.port}`,
+            ISSUE_TRACKER_SOURCE_KEY_FILE: join(dir, "source.key"),
+            ...(context ? { AGENT_AUTOLOOP_CONTEXT: context } : {}),
+          },
+          stdio: ["ignore", "pipe", "ignore"],
+        });
+        let stdout = "";
+        child.stdout.on("data", (data) => {
+          stdout += data;
+        });
+        child.on("close", (code) => resolve({ code, stdout }));
       });
-      let stdout = "";
-      child.stdout.on("data", (data) => {
-        stdout += data;
-      });
-      child.on("close", (code) => resolve({ code, stdout }));
-    });
+    const result = await run();
     assert.equal(result.code, 0);
     const asks = readMessage(result.stdout).receipt?.ask as { key: string }[];
     assert.deepEqual(
       asks.map((ask) => ask.key),
       ["issue-material", "issue-route"],
+    );
+    const context = join(dir, "context.json");
+    writeFileSync(context, JSON.stringify({ answers: [{ title: "请检查工作项派单规则", choice: 0 }] }));
+    const next = await run(context);
+    assert.equal(next.code, 0);
+    const nextAsks = readMessage(next.stdout).receipt?.ask as { key: string }[];
+    assert.deepEqual(
+      nextAsks.map((ask) => ask.key),
+      ["issue-material"],
     );
   } finally {
     server.closeAllConnections();

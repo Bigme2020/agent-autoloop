@@ -24,6 +24,32 @@ type State = {
 type Qualification = "yes" | "no" | "unknown";
 type Assess = (item: WorkItem, parents: WorkItem[]) => Promise<Qualification>;
 
+async function trackerStillContains(tracker: Tracker, id: string): Promise<boolean> {
+  let offset = 0;
+  let total: number | undefined;
+  for (;;) {
+    const page = await tracker.search(offset);
+    const meta = page.metadata.page;
+    const next = meta.nextOffset;
+    if (
+      meta.offset !== offset ||
+      !Number.isSafeInteger(meta.total) ||
+      meta.total < 0 ||
+      (total !== undefined && meta.total !== total) ||
+      page.data.items.length !== Math.min(1, meta.total - offset) ||
+      (next === null
+        ? offset + page.data.items.length !== meta.total
+        : !Number.isSafeInteger(next) || next !== offset + page.data.items.length)
+    )
+      throw new Error("Incomplete tracker pagination");
+    if ([...page.data.items, ...page.data.treeItems].some((item) => item.id === id)) return true;
+    total = meta.total;
+    if (next === null || next >= meta.total) return false;
+    if (next <= offset) throw new Error("Incomplete tracker pagination");
+    offset = next;
+  }
+}
+
 export async function poll(
   tracker: Tracker,
   pilot: { categoryId: string; memberId: string },
@@ -174,11 +200,19 @@ export async function poll(
         )
           throw new Error("Pending work changed");
       } catch (error) {
-        if (
-          !(error instanceof Error) ||
-          (error.message !== "Pending work changed" && !error.message.includes("WORK_ITEM_NOT_FOUND"))
-        )
-          throw error;
+        if (!(error instanceof Error)) throw error;
+        if (error.message !== "Pending work changed" && !error.message.includes("WORK_ITEM_NOT_FOUND")) {
+          const detail: unknown = JSON.parse(event.detail);
+          if (
+            !error.message.includes("MCP tool call failed: tool_error") ||
+            !detail ||
+            typeof detail !== "object" ||
+            !("id" in detail) ||
+            typeof detail.id !== "string" ||
+            (await trackerStillContains(tracker, detail.id))
+          )
+            throw error;
+        }
         if (state.attempted && !state.attempted.includes(event.id)) {
           const detail: unknown = JSON.parse(event.detail);
           if (!detail || typeof detail !== "object" || !("id" in detail) || typeof detail.id !== "string") throw error;
@@ -263,7 +297,10 @@ export async function poll(
       let childBlocksParent = false;
       for (const candidate of freshDescendants) {
         if (!qualifies(candidate)) continue;
-        const result = await assess(candidate, parentsOf(candidate));
+        const result =
+          skipBlocked && previous?.blockedIds?.includes(candidate.id)
+            ? "unknown"
+            : await assess(candidate, parentsOf(candidate));
         if (result === "unknown") {
           blocked = true;
           qualifications.set(candidate.id, "unknown");

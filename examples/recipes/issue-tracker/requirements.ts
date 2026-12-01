@@ -6,7 +6,9 @@ type Dependencies = {
 };
 const body = (item: WorkItem) => {
   const description = item.description.trim();
-  const markdownLink = /^\[[^\]]*\]\(\s*(?:<([^>]+)>|([^\s)]+))(?:\s+["'][^"']*["'])?\s*\)$/.exec(description);
+  const markdownLink = /^\[[^\]]*\]\(\s*(?:<([^>]+)>|([^\s)]+))(?:\s+(?:["'][^"']*["']|\([^)]*\)))?\s*\)$/.exec(
+    description,
+  );
   return item.titleDocumentUrl &&
     (description === item.titleDocumentUrl ||
       description === `<${item.titleDocumentUrl}>` ||

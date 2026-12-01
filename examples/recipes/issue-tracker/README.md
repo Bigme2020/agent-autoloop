@@ -16,18 +16,18 @@
 
 ## 核对待发送项
 
-如果派单响应丢失后工作项又发生变化，采集会暂停该项，其他工作继续。先暂停采集，再在采集目录运行下面的命令，找到待核对的事件编号和工作项编号：
+如果派单响应丢失后工作项又发生变化，采集会暂停该项，其他工作继续。先暂停采集，再在采集目录运行下面的命令，找到待核对的事件编号、发送次数和工作项编号：
 
 ```bash
-env -i PATH="$PATH" node -e 'const s=JSON.parse(require("node:fs").readFileSync("issue-tracker-state.json")); for (const e of s.events) if (s.quarantined?.includes(e.id)) console.log(e.id, JSON.parse(e.detail).id)'
+env -i PATH="$PATH" node -e 'const s=JSON.parse(require("node:fs").readFileSync("issue-tracker-state.json")); for (const e of s.events) if (s.quarantined?.includes(e.id)) console.log(e.id, s.attempts?.[e.id], JSON.parse(e.detail).id)'
 ```
 
 用本人的中台查看方式从头读取 `/v1/stream` 事实，核对来源 `issue-tracker`、事件 `key` 和原来的 `routed`。确认有匹配且已路由，才选 `delivered`；完整读取后确认完全没有这个来源和事件编号，才选 `unsent`。如果事实显示已记录但 `routed` 为空，或无法确认事实是否完整，不要使用下面的命令；先人工处理该事件。本人密钥只用于查看中台，不交给采集或以下命令。
 
 ```bash
-env -i PATH="$PATH" node reconcile.ts 事件编号 delivered
+env -i PATH="$PATH" node reconcile.ts 事件编号 发送次数 delivered
 # 或者，在确认中台从未收到时：
-env -i PATH="$PATH" node reconcile.ts 事件编号 unsent
+env -i PATH="$PATH" node reconcile.ts 事件编号 发送次数 unsent
 ```
 
 `delivered` 保留原来已派范围；`unsent` 释放原范围，下次采集仍会重新核对当前资格，才可能派发。命令与采集互斥；如果提示锁被占用，请等采集结束。若进程被强制终止留下 `.issue-tracker-lock`，先确认采集和核对命令都已停止，再手动移除这个空目录。
