@@ -145,6 +145,7 @@ export async function poll(
         blocked = true;
         continue;
       }
+      let checkedId: string | undefined;
       try {
         const detail: unknown = JSON.parse(event.detail);
         if (!detail || typeof detail !== "object" || !("id" in detail) || typeof detail.id !== "string")
@@ -152,6 +153,7 @@ export async function poll(
         const candidate = rows.get(detail.id);
         if (!candidate) throw new Error("Pending work changed");
         for (const current of [candidate, ...parentsOf(candidate)]) {
+          checkedId = current.id;
           const fresh = (await tracker.detail(current.id)).data;
           if (fresh.id !== current.id || fresh.parentId !== current.parentId || fresh.rootId !== current.rootId)
             throw new Error("Pending work changed");
@@ -171,6 +173,7 @@ export async function poll(
             parentsOf(item).some((parent) => parent.id === fresh.id),
         );
         for (const current of descendants) {
+          checkedId = current.id;
           const updated = (await tracker.detail(current.id)).data;
           if (updated.id !== current.id || updated.parentId !== current.parentId || updated.rootId !== current.rootId)
             throw new Error("Pending work changed");
@@ -202,14 +205,10 @@ export async function poll(
       } catch (error) {
         if (!(error instanceof Error)) throw error;
         if (error.message !== "Pending work changed" && !error.message.includes("WORK_ITEM_NOT_FOUND")) {
-          const detail: unknown = JSON.parse(event.detail);
           if (
             !error.message.includes("MCP tool call failed: tool_error") ||
-            !detail ||
-            typeof detail !== "object" ||
-            !("id" in detail) ||
-            typeof detail.id !== "string" ||
-            (await trackerStillContains(tracker, detail.id))
+            !checkedId ||
+            (await trackerStillContains(tracker, checkedId))
           )
             throw error;
         }

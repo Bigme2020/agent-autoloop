@@ -59,10 +59,12 @@ try {
         .at(-1);
       if (answer?.choice === 0)
         state.routeAcknowledged = [...new Set([...(state.routeAcknowledged ?? []), ...(state.routeAsked ?? [])])];
-      const needsQuestion = (state.unrouted ?? []).filter(
-        (id: string) => !(state.routeAcknowledged ?? []).includes(id),
-      );
-      state.routeAsked = needsQuestion;
+      const hasOpen = context.open?.some((entry: { title: string }) => entry.title === "请检查工作项派单规则") === true;
+      const needsQuestion =
+        hasOpen && !answer
+          ? []
+          : (state.unrouted ?? []).filter((id: string) => !(state.routeAcknowledged ?? []).includes(id));
+      if (!hasOpen || answer) state.routeAsked = needsQuestion;
       writeFileSync(`${statePath}.tmp`, JSON.stringify(state), { mode: 0o600 });
       renameSync(`${statePath}.tmp`, statePath);
       if (needsQuestion.length) {

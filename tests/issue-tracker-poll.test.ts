@@ -125,6 +125,42 @@ test("a generic detail error is quarantined only after a complete fresh scan con
   }
 });
 
+test("a vanished descendant with a generic detail error quarantines its attempted parent", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-poll-"));
+  try {
+    let root = item("root");
+    const child = item("child", { type: "TASK", rootId: "root", parentId: "root", categoryId: null, ownerId: "other" });
+    let fail = false;
+    let searches = 0;
+    const tracker: Tracker = {
+      async search() {
+        searches++;
+        return {
+          metadata: { page: { offset: 0, total: 1, nextOffset: null } },
+          data: { items: [root], treeItems: !fail || searches === 1 ? [root, child] : [root] },
+        };
+      },
+      async detail(id) {
+        if (id === "child" && fail) throw new Error("MCP tool call failed: tool_error");
+        return { data: id === "root" ? root : child };
+      },
+    };
+    const path = join(dir, "state.json");
+    await poll(tracker, pilot, path);
+    root = { ...root, ownerId: "me" };
+    await poll(tracker, pilot, path);
+    const state = JSON.parse(readFileSync(path, "utf8"));
+    state.attempted = [state.events[0].id];
+    writeFileSync(path, JSON.stringify(state));
+    fail = true;
+    searches = 0;
+    assert.equal((await poll(tracker, pilot, path)).blocked, true);
+    assert.deepEqual(JSON.parse(readFileSync(path, "utf8")).quarantined, [state.events[0].id]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("pending parent work is blocked if its descendant scope changes", async () => {
   const dir = mkdtempSync(join(tmpdir(), "issue-poll-"));
   try {

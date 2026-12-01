@@ -35,12 +35,18 @@ export async function publishPending(url: string, key: string, path: string): Pr
         closeSync(file);
       }
       renameSync(`${path}.tmp`, path);
-      const directory = openSync(dirname(path), "r");
-      try {
-        fsyncSync(directory);
-      } finally {
-        closeSync(directory);
-      }
+    }
+    const durable = openSync(path, "r");
+    try {
+      fsyncSync(durable);
+    } finally {
+      closeSync(durable);
+    }
+    const directory = openSync(dirname(path), "r");
+    try {
+      fsyncSync(directory);
+    } finally {
+      closeSync(directory);
     }
     const response = await client.event(event);
     if (typeof response?.duplicate !== "boolean" || !Array.isArray(response.routed))

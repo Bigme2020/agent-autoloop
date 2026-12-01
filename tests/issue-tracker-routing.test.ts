@@ -1,7 +1,7 @@
 // Failure mode: a routing problem hides an unrelated question that needs the owner.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -69,13 +69,28 @@ test("a routing problem preserves the material question and adds its own", async
       asks.map((ask) => ask.key),
       ["issue-material", "issue-route"],
     );
+    const statePath = join(dir, "issue-tracker-state.json");
+    const state = JSON.parse(readFileSync(statePath, "utf8"));
+    state.events.push({ id: "two", type: "issue.ready", subject: "two", summary: "ready", detail: '{"id":"two"}' });
+    writeFileSync(statePath, JSON.stringify(state));
     const context = join(dir, "context.json");
-    writeFileSync(context, JSON.stringify({ answers: [{ title: "请检查工作项派单规则", choice: 0 }] }));
+    writeFileSync(context, JSON.stringify({ answers: [], open: [{ title: "请检查工作项派单规则" }] }));
+    const during = await run(context);
+    assert.deepEqual(
+      (readMessage(during.stdout).receipt?.ask as { key: string }[]).map((ask) => ask.key),
+      ["issue-material"],
+    );
+    writeFileSync(context, JSON.stringify({ answers: [{ title: "请检查工作项派单规则", choice: 0 }], open: [] }));
     const next = await run(context);
     assert.equal(next.code, 0);
     const nextAsks = readMessage(next.stdout).receipt?.ask as { key: string }[];
     assert.deepEqual(
       nextAsks.map((ask) => ask.key),
+      ["issue-material", "issue-route"],
+    );
+    const last = await run(context);
+    assert.deepEqual(
+      (readMessage(last.stdout).receipt?.ask as { key: string }[]).map((ask) => ask.key),
       ["issue-material"],
     );
   } finally {
