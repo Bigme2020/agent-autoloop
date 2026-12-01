@@ -1,5 +1,6 @@
 // Failure modes: manual resume races an automatic round or loads broader ambient Pi resources.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -15,7 +16,7 @@ test("manual resume uses the same lock and trusted Pi resources", () => {
       config = join(dir, "config.json");
     writeFileSync(
       pi,
-      `#!${process.execPath}\nrequire('node:fs').writeFileSync(process.env.FAKE_LOG, JSON.stringify({argv:process.argv, mode:process.env.PI_MCP_CONFIG_MODE, cwd:process.cwd()}));`,
+      `#!${process.execPath}\nconst fs=require('node:fs'); if(process.argv.includes('rpc')) {if(process.env.FAKE_VERIFY_FAIL) process.exit(1); fs.writeFileSync(process.env.ISSUE_TRACKER_RECEIVER_OUTPUT,JSON.stringify({item:{id:'ABC-1'},path:process.cwd(),materials:{fresh:true}}));} else fs.writeFileSync(process.env.FAKE_LOG, JSON.stringify({argv:process.argv, mode:process.env.PI_MCP_CONFIG_MODE, cwd:process.cwd()}));`,
       { mode: 0o700 },
     );
     writeFileSync(
@@ -39,9 +40,17 @@ test("manual resume uses the same lock and trusted Pi resources", () => {
     const unlock = lockWorkspace(dir, "alignment:ABC-1");
     assert.notEqual(spawnSync(process.execPath, args, opts).status, 0);
     unlock();
+    const materials = join(dir, `${createHash("sha256").update("ABC-1").digest("hex")}.materials.json`);
+    writeFileSync(materials, JSON.stringify({ events: [], answers: [] }));
+    assert.notEqual(
+      spawnSync(process.execPath, args, { ...opts, env: { ...opts.env, FAKE_VERIFY_FAIL: "1" } }).status,
+      0,
+    );
     assert.equal(spawnSync(process.execPath, args, opts).status, 0);
+    assert.equal(JSON.parse(readFileSync(materials, "utf8")).tracker.fresh, true);
     const recorded = JSON.parse(readFileSync(log, "utf8"));
-    assert.ok(recorded.argv.includes("--no-extensions"));
+    assert.ok(recorded.argv.includes("--system-prompt"));
+    assert.ok(recorded.argv.includes("--append-system-prompt"));
     assert.equal(recorded.argv[recorded.argv.indexOf("--tools") + 1], "read,bash,mcp");
     assert.equal(recorded.argv[recorded.argv.indexOf("--mcp-config") + 1], "/trusted/mcp.json");
     assert.equal(recorded.mode, "exclusive");

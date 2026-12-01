@@ -21,14 +21,16 @@ export function alignmentEntry(options: {
   openCommand: string;
 }): Entry {
   const { command, stateDir, itemId, title, cwd, openCommand } = options;
-  const call = (...args: string[]) => {
+  const rawCall = (...args: string[]): Record<string, unknown> | Record<string, unknown>[] => {
     const result = spawnSync(command, ["--json", "--id-format", "uuids", ...args], {
       encoding: "utf8",
       timeout: 15000,
     });
     if (result.error || result.status !== 0) throw new Error("cmux unavailable");
-    return object(JSON.parse(result.stdout));
+    const value: unknown = JSON.parse(result.stdout);
+    return Array.isArray(value) ? value.map(object) : object(value);
   };
+  const call = (...args: string[]) => object(rawCall(...args));
   const ping = () => {
     const result = spawnSync(command, ["ping"], { encoding: "utf8", timeout: 15000 });
     if (result.error && "code" in result.error && result.error.code === "ENOENT") {
@@ -67,7 +69,7 @@ export function alignmentEntry(options: {
   const session = alignmentSession(itemId);
   const statePath = join(stateDir, `${hash}.cmux.json`);
   const saved: unknown = existsSync(statePath) ? JSON.parse(readFileSync(statePath, "utf8")) : null;
-  const windows = call("list-windows").windows;
+  const windows = rawCall("list-windows");
   if (!Array.isArray(windows) || !windows.length) throw new Error("Invalid cmux windows");
   const marker = `agent-autoloop:${hash}`;
   const matches: { workspace: string; window: string }[] = [];
@@ -83,6 +85,7 @@ export function alignmentEntry(options: {
   }
   if (matches.length > 1) throw new Error("Duplicate cmux workspace identity");
   let workspace = matches[0]?.workspace ?? "";
+  let createdWorkspace = false;
   let window =
     matches[0]?.window ?? String(object(windows.find((value: unknown) => object(value).key === true) ?? windows[0]).id);
   if (!workspace) {
@@ -122,24 +125,28 @@ export function alignmentEntry(options: {
     );
     if (typeof result.workspace_id !== "string") throw new Error("Invalid cmux workspace");
     workspace = result.workspace_id;
+    createdWorkspace = true;
   }
   const surfaces = call("list-pane-surfaces", "--window", window, "--workspace", workspace).surfaces;
-  if (!Array.isArray(surfaces) || !surfaces.length) throw new Error("Missing cmux surface");
+  if (!Array.isArray(surfaces)) throw new Error("Missing cmux surface");
   const selected =
-    saved &&
+    (saved &&
     typeof saved === "object" &&
     "workspace" in saved &&
     saved.workspace === workspace &&
     "surface" in saved &&
     typeof saved.surface === "string"
       ? surfaces.find((row: unknown) => object(row).id === saved.surface)
-      : surfaces[0];
+      : undefined) ??
+    surfaces.find((row: unknown) => object(row).title === "A · 需求对齐") ??
+    (createdWorkspace ? surfaces[0] : undefined);
   let surface: string;
   if (selected) {
     const row = object(selected);
     if (typeof row.id !== "string") throw new Error("Invalid cmux surface");
     surface = row.id;
   } else {
+    if (surfaces.length) throw new Error("Cannot identify alignment surface safely");
     const created = call(
       "new-surface",
       "--window",
