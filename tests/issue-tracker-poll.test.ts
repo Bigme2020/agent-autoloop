@@ -1,0 +1,291 @@
+// Failure modes: incomplete pages create a false baseline, old work is dispatched, retries duplicate a job,
+// or a changed owner is dispatched without rereading the item and its root.
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { poll, type Tracker } from "../examples/recipes/issue-tracker/poll.ts";
+import type { WorkItem } from "../examples/recipes/issue-tracker/eligibility.ts";
+
+const pilot = { categoryId: "avatar", memberId: "me" };
+const item = (id: string, overrides: Partial<WorkItem> = {}): WorkItem => ({
+  id,
+  rootId: id,
+  parentId: null,
+  title: id,
+  type: "ITEM",
+  categoryId: "avatar",
+  ownerId: "other",
+  collaborators: [],
+  description: "requirements",
+  titleDocumentUrl: null,
+  status: "TODO",
+  deletedAt: null,
+  ...overrides,
+});
+
+test("complete baseline, later first eligibility and replays use stable events after restart", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-poll-"));
+  try {
+    let roots = [item("old", { ownerId: "me" }), item("later")];
+    const calls: string[] = [];
+    const tracker: Tracker = {
+      async search(offset) {
+        const root = roots[offset];
+        return {
+          metadata: { page: { offset, total: roots.length, nextOffset: offset + 1 } },
+          data: { items: root ? [root] : [], treeItems: root ? [root, root] : [] },
+        };
+      },
+      async detail(id) {
+        calls.push(id);
+        return { data: roots.find((row) => row.id === id)! };
+      },
+    };
+    const path = join(dir, "state.json");
+    assert.deepEqual((await poll(tracker, pilot, path)).events, []);
+    roots = [roots[0], item("later", { ownerId: "me" })];
+    const first = await poll(tracker, pilot, path);
+    assert.deepEqual(
+      first.events.map((event) => event.subject),
+      ["later"],
+    );
+    assert.ok(calls.includes("later"));
+    assert.deepEqual((await poll(tracker, pilot, path)).events, first.events);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("unknown baseline qualification is resolved before later eligibility can dispatch", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-poll-"));
+  try {
+    const root = item("root", { ownerId: "me", description: "", titleDocumentUrl: "https://example.com/doc" });
+    const tracker: Tracker = {
+      async search() {
+        return {
+          metadata: { page: { offset: 0, total: 1, nextOffset: 1 } },
+          data: { items: [root], treeItems: [root] },
+        };
+      },
+      async detail() {
+        return { data: root };
+      },
+    };
+    const path = join(dir, "state.json");
+    assert.deepEqual((await poll(tracker, pilot, path, async () => "unknown")).events, []);
+    assert.deepEqual((await poll(tracker, pilot, path, async () => "no")).events, []);
+    assert.deepEqual(
+      (await poll(tracker, pilot, path, async () => "yes")).events.map((event) => event.subject),
+      ["root"],
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a qualified child can use explicit requirements from its parent", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-poll-"));
+  try {
+    const root = item("root", { description: "Preview: render the selected avatar" });
+    let child = item("child", {
+      type: "TASK",
+      rootId: "root",
+      parentId: "root",
+      ownerId: "other",
+      categoryId: null,
+      description: "",
+    });
+    const tracker: Tracker = {
+      async search() {
+        return {
+          metadata: { page: { offset: 0, total: 1, nextOffset: 1 } },
+          data: { items: [root], treeItems: [root, child] },
+        };
+      },
+      async detail(id) {
+        return { data: id === "root" ? root : child };
+      },
+    };
+    const assess = async (candidate: WorkItem, parents: WorkItem[]): Promise<"yes" | "no" | "unknown"> =>
+      candidate.id === "child" && parents[0]?.description.includes("Preview: render") ? "yes" : "no";
+    const path = join(dir, "state.json");
+    await poll(tracker, pilot, path, assess);
+    child = { ...child, ownerId: "me" };
+    assert.deepEqual(
+      (await poll(tracker, pilot, path, assess)).events.map((event) => event.subject),
+      ["child"],
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("accepted descendants prevent later overlapping parent dispatch", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-poll-"));
+  try {
+    let root = item("root", { ownerId: "other" });
+    let child = item("child", { type: "TASK", rootId: "root", parentId: "root", ownerId: "other", categoryId: null });
+    const tracker: Tracker = {
+      async search() {
+        return {
+          metadata: { page: { offset: 0, total: 1, nextOffset: 1 } },
+          data: { items: [root], treeItems: [root, child] },
+        };
+      },
+      async detail(id) {
+        return { data: id === "root" ? root : child };
+      },
+    };
+    const path = join(dir, "state.json");
+    await poll(tracker, pilot, path);
+    child = { ...child, ownerId: "me" };
+    assert.deepEqual(
+      (await poll(tracker, pilot, path)).events.map((event) => event.subject),
+      ["child"],
+    );
+    root = { ...root, ownerId: "me" };
+    child = { ...child, status: "COMPLETED" };
+    assert.deepEqual(
+      (await poll(tracker, pilot, path)).events.map((event) => event.subject),
+      ["child"],
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a parent dispatch records coworker exclusions and unassigned work for confirmation", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-poll-"));
+  try {
+    let root = item("root");
+    const other = item("other", { type: "TASK", rootId: "root", parentId: "root", categoryId: null, ownerId: "other" });
+    const open = item("open", { type: "TASK", rootId: "root", parentId: "root", categoryId: null, ownerId: null });
+    const tracker: Tracker = {
+      async search() {
+        return {
+          metadata: { page: { offset: 0, total: 1, nextOffset: 1 } },
+          data: { items: [root], treeItems: [root, other, open] },
+        };
+      },
+      async detail(id) {
+        return { data: id === "root" ? root : id === "other" ? other : open };
+      },
+    };
+    const path = join(dir, "state.json");
+    await poll(tracker, pilot, path);
+    root = { ...root, ownerId: "me" };
+    const event = (await poll(tracker, pilot, path)).events[0];
+    assert.deepEqual(JSON.parse(event.detail), {
+      id: "root",
+      title: "root",
+      excluded: ["other"],
+      unassigned: ["open"],
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a parent excludes a coworker's child from its covered range", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-poll-"));
+  try {
+    let root = item("root");
+    let child = item("child", { type: "TASK", rootId: "root", parentId: "root", categoryId: null, ownerId: "other" });
+    const tracker: Tracker = {
+      async search() {
+        return {
+          metadata: { page: { offset: 0, total: 1, nextOffset: 1 } },
+          data: { items: [root], treeItems: [root, child] },
+        };
+      },
+      async detail(id) {
+        return { data: id === "root" ? root : child };
+      },
+    };
+    const path = join(dir, "state.json");
+    await poll(tracker, pilot, path);
+    root = { ...root, ownerId: "me" };
+    assert.deepEqual(
+      (await poll(tracker, pilot, path)).events.map((event) => event.subject),
+      ["root"],
+    );
+    child = { ...child, ownerId: "me" };
+    assert.deepEqual(
+      (await poll(tracker, pilot, path)).events.map((event) => event.subject),
+      ["root", "child"],
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a missing root cannot silently establish an incomplete baseline", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-poll-"));
+  try {
+    const orphan = item("orphan", { type: "TASK", rootId: "missing", parentId: "missing", ownerId: "me" });
+    const tracker: Tracker = {
+      async search() {
+        return {
+          metadata: { page: { offset: 0, total: 1, nextOffset: 1 } },
+          data: { items: [orphan], treeItems: [orphan] },
+        };
+      },
+      async detail() {
+        return { data: orphan };
+      },
+    };
+    await assert.rejects(poll(tracker, pilot, join(dir, "state.json")));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("an incomplete first scan is not persisted as a baseline", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-poll-"));
+  try {
+    const tracker: Tracker = {
+      async search() {
+        return {
+          metadata: { page: { offset: 0, total: 2, nextOffset: 2 } },
+          data: { items: [item("one")], treeItems: [] },
+        };
+      },
+      async detail() {
+        throw new Error("unexpected");
+      },
+    };
+    await assert.rejects(poll(tracker, pilot, join(dir, "state.json")));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("rechecks ancestor and item before dispatch and does not accept stale assignment", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-poll-"));
+  try {
+    const root = item("root");
+    let child = item("child", { type: "TASK", rootId: "root", parentId: "root", ownerId: "other", categoryId: null });
+    const calls: string[] = [];
+    const tracker: Tracker = {
+      async search() {
+        return {
+          metadata: { page: { offset: 0, total: 1, nextOffset: 1 } },
+          data: { items: [root], treeItems: [root, child] },
+        };
+      },
+      async detail(id) {
+        calls.push(id);
+        return { data: id === "root" ? root : { ...child, ownerId: "other" } };
+      },
+    };
+    const path = join(dir, "state.json");
+    await poll(tracker, pilot, path);
+    child = { ...child, ownerId: "me" };
+    assert.deepEqual((await poll(tracker, pilot, path)).events, []);
+    assert.deepEqual(new Set(calls), new Set(["root", "child"]));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

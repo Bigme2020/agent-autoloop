@@ -1,0 +1,37 @@
+{
+  "timezone": "Asia/Shanghai",
+  "sources": { "issue-tracker": { "name": "Issue Tracker" } },
+  "agents": {
+    "issue-collector": {
+      "name": "读取工作项",
+      "worker": "replace-worker",
+      "use": "command",
+      "command": ["node", "{cwd}/run.ts"]
+    },
+    "issue-receiver": {
+      "name": "接收工作项",
+      "worker": "replace-worker",
+      "use": "command",
+      "command": ["pi", "--no-extensions", "--no-mcp", "--tools", "read", "-p", "{prompt}"]
+    }
+  },
+  "rules": [
+    {
+      "name": "读取工作项",
+      "when": { "cron": "*/5 * * * *" },
+      "to": "issue-collector",
+      "cwd": "~/.agent-autoloop/app/examples/recipes/issue-tracker",
+      "group": "issue-tracker-collector",
+      "tell": "needed"
+    },
+    {
+      "name": "接收工作项",
+      "when": { "source": "issue-tracker", "types": ["issue.ready"] },
+      "to": "issue-receiver",
+      "cwd": "/REPLACE_WITH_TRUSTED_PILOT_REPOSITORY",
+      "skill": "REPLACE_WITH_TRUSTED_SKILL",
+      "parallel": 2,
+      "tell": "needed"
+    }
+  ]
+}
