@@ -1,0 +1,125 @@
+import { existsSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { join } from "node:path";
+import type { Tracker } from "./poll.ts";
+import type { WorkItem } from "./eligibility.ts";
+import { assessRequirements } from "./requirements.ts";
+import { classifier, documentReader } from "./materials.ts";
+import { lockState } from "./lock.ts";
+import { prepareWorkspace } from "./workspace.ts";
+
+type Context = { events: { source: string; type: string; detail: string }[]; answers: unknown[] };
+type Config = { repo: string; categoryId: string; memberId: string; classifierModel?: string };
+export async function receive(context: Context, config: Config, tracker: Tracker) {
+  const event = context.events.filter((entry) => entry.source === "issue-tracker" && entry.type === "issue.ready");
+  if (event.length !== 1) throw new Error("Missing claimed work item");
+  const data: unknown = JSON.parse(event[0].detail);
+  if (
+    !data ||
+    typeof data !== "object" ||
+    !("id" in data) ||
+    typeof data.id !== "string" ||
+    !("excluded" in data) ||
+    !Array.isArray(data.excluded) ||
+    !data.excluded.every((id) => typeof id === "string") ||
+    !("unassigned" in data) ||
+    !Array.isArray(data.unassigned) ||
+    !data.unassigned.every((id) => typeof id === "string")
+  )
+    throw new Error("Invalid claimed work item");
+  const rows = new Map<string, WorkItem>();
+  let offset = 0;
+  let total: number | undefined;
+  for (;;) {
+    const page = await tracker.search(offset);
+    const p = page.metadata.page;
+    if (
+      p.offset !== offset ||
+      !Number.isSafeInteger(p.total) ||
+      p.total < 0 ||
+      (total !== undefined && total !== p.total) ||
+      page.data.items.length !== Math.min(1, p.total - offset) ||
+      (p.nextOffset === null
+        ? offset + page.data.items.length !== p.total
+        : p.nextOffset !== offset + page.data.items.length)
+    )
+      throw new Error("Incomplete tracker tree");
+    total = p.total;
+    for (const item of [...page.data.items, ...page.data.treeItems]) rows.set(item.id, item);
+    if (p.nextOffset === null) break;
+    if (p.nextOffset <= offset) throw new Error("Invalid tracker page");
+    offset = p.nextOffset;
+  }
+  const initial = rows.get(data.id);
+  if (!initial) throw new Error("Work item no longer exists");
+  for (const old of [...rows.values()].filter((item) => item.rootId === initial.rootId)) {
+    const fresh = (await tracker.detail(old.id)).data;
+    if (fresh.id !== old.id || fresh.rootId !== old.rootId || fresh.parentId !== old.parentId)
+      throw new Error("Tracker tree changed");
+    rows.set(fresh.id, fresh);
+  }
+  const item = rows.get(data.id)!;
+  const parents = (entry: WorkItem) => {
+    const chain: WorkItem[] = [];
+    const seen = new Set([entry.id]);
+    let id = entry.parentId;
+    while (id) {
+      if (seen.has(id) || !rows.has(id)) throw new Error("Invalid tracker ancestry");
+      seen.add(id);
+      const parent = rows.get(id)!;
+      chain.push(parent);
+      id = parent.parentId;
+    }
+    if ((chain.at(-1)?.id ?? entry.id) !== entry.rootId) throw new Error("Invalid tracker root");
+    return chain;
+  };
+  const eligible = (entry: WorkItem) => {
+    const root = rows.get(entry.rootId);
+    return (
+      root?.type === "ITEM" &&
+      root.deletedAt === null &&
+      root.categoryId === config.categoryId &&
+      entry.deletedAt === null &&
+      (entry.status === "TODO" || entry.status === "IN_PROGRESS") &&
+      entry.ownerId === config.memberId
+    );
+  };
+  if (!eligible(item)) throw new Error("Work item no longer eligible");
+  const deps = { read: documentReader(), classify: classifier("pi", config.classifierModel ?? "") };
+  if ((await assessRequirements(item, parents(item), deps)) !== "yes")
+    throw new Error("Work item requirements unavailable");
+  const descendants = [...rows.values()].filter(
+    (entry) =>
+      entry.id !== item.id && entry.rootId === item.rootId && parents(entry).some((parent) => parent.id === item.id),
+  );
+  for (const child of descendants)
+    if (eligible(child) && (await assessRequirements(child, parents(child), deps)) !== "no")
+      throw new Error("Work item scope changed");
+  const excluded = descendants
+    .filter((entry) => entry.ownerId && entry.ownerId !== config.memberId)
+    .map((entry) => entry.id);
+  const unassigned = descendants
+    .filter((entry) => entry.ownerId === null && !parents(entry).some((parent) => excluded.includes(parent.id)))
+    .map((entry) => entry.id);
+  const equal = (a: string[], b: string[]) => a.length === b.length && b.every((id) => a.includes(id));
+  if (!equal(data.excluded, excluded) || !equal(data.unassigned, unassigned))
+    throw new Error("Work item scope changed");
+  const unlock = lockState(join(config.repo, "issue-tracker-workspaces"));
+  try {
+    const path = prepareWorkspace(config.repo, item.id, item.title);
+    const install = existsSync(join(path, "pnpm-lock.yaml"))
+      ? ["pnpm", "install", "--frozen-lockfile"]
+      : existsSync(join(path, "yarn.lock"))
+        ? ["yarn", "install", "--immutable"]
+        : existsSync(join(path, "package-lock.json")) || existsSync(join(path, "npm-shrinkwrap.json"))
+          ? ["npm", "ci"]
+          : null;
+    if (install) {
+      const result = spawnSync(install[0], install.slice(1), { cwd: path, stdio: "ignore", timeout: 600_000 });
+      if (result.error || result.status !== 0) throw new Error("Dependency restore failed");
+    }
+    return { path, item };
+  } finally {
+    unlock();
+  }
+}
