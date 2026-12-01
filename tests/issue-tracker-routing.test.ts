@@ -80,13 +80,25 @@ test("a routing problem preserves the material question and adds its own", async
       (readMessage(during.stdout).receipt?.ask as { key: string }[]).map((ask) => ask.key),
       ["issue-material"],
     );
-    writeFileSync(context, JSON.stringify({ answers: [{ title: "请检查工作项派单规则", choice: 0 }], open: [] }));
+    writeFileSync(
+      context,
+      JSON.stringify({ answers: [{ card: 1, title: "请检查工作项派单规则", choice: 0 }], open: [] }),
+    );
     const next = await run(context);
     assert.equal(next.code, 0);
     const nextAsks = readMessage(next.stdout).receipt?.ask as { key: string }[];
     assert.deepEqual(
       nextAsks.map((ask) => ask.key),
       ["issue-material", "issue-route"],
+    );
+    const retry = await run(context);
+    assert.deepEqual(
+      (readMessage(retry.stdout).receipt?.ask as { key: string }[]).map((ask) => ask.key),
+      ["issue-material", "issue-route"],
+    );
+    writeFileSync(
+      context,
+      JSON.stringify({ answers: [{ card: 2, title: "请检查工作项派单规则", choice: 0 }], open: [] }),
     );
     const last = await run(context);
     assert.deepEqual(

@@ -57,8 +57,15 @@ try {
       const answer = context.answers
         ?.filter((entry: { title: string }) => entry.title === "请检查工作项派单规则")
         .at(-1);
-      if (answer?.choice === 0)
+      const handled = state.routeAnswersSeen ?? [];
+      if (
+        (answer?.choice === 0 || answer?.choice === 1) &&
+        Number.isSafeInteger(answer.card) &&
+        !handled.includes(answer.card)
+      ) {
         state.routeAcknowledged = [...new Set([...(state.routeAcknowledged ?? []), ...(state.routeAsked ?? [])])];
+        state.routeAnswersSeen = [...handled, answer.card];
+      }
       const hasOpen = context.open?.some((entry: { title: string }) => entry.title === "请检查工作项派单规则") === true;
       const needsQuestion =
         hasOpen && !answer
