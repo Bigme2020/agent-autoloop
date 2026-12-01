@@ -232,7 +232,10 @@ try {
         error: originalMessage.error,
       };
       if (parsed.outcome === "failed") {
-        process.stdout.write(`没跑成：${parsed.error ?? "请稍后重试"}\n`);
+        const notice = Array.isArray(parsed.receipt?.notice) ? { notice: parsed.receipt.notice } : {};
+        process.stdout.write(
+          `没跑成：${parsed.error ?? "请稍后重试"}\n\n\`\`\`agent-autoloop\n${JSON.stringify(notice)}\n\`\`\`\n`,
+        );
       } else {
         const receipt = parsed.receipt ?? {};
         const asks = Array.isArray(receipt.ask) ? receipt.ask : [];
@@ -266,11 +269,28 @@ try {
             { stdio: "ignore" },
           );
         if (normalized.length) {
-          try {
-            notifyAlignment(cmux, entry);
-            rmSync(notificationPath, { force: true });
-          } catch {
+          let delivered = false;
+          for (let attempt = 0; attempt < 3 && !delivered; attempt++) {
+            try {
+              notifyAlignment(cmux, entry);
+              rmSync(notificationPath, { force: true });
+              delivered = true;
+            } catch {
+              if (attempt < 2) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
+            }
+          }
+          if (!delivered) {
             process.stderr.write("issue receiver: cmux notification failed\n");
+            spawnSync(
+              "osascript",
+              [
+                "-e",
+                'on run argv\ndisplay notification (item 1 of argv) with title "工作项需要处理"\nend run',
+                "--",
+                `请打开需求对齐会话：${openCommand}`,
+              ],
+              { stdio: "ignore" },
+            );
           }
         }
         process.stdout.write(finalReceipt);

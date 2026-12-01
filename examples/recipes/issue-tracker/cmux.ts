@@ -176,7 +176,15 @@ export function alignmentEntry(options: {
     if (typeof row.id !== "string") throw new Error("Invalid cmux surface");
     surface = row.id;
   } else {
-    if (surfaces.length) throw new Error("Cannot identify alignment surface safely");
+    if (
+      surfaces.length &&
+      (!saved ||
+        typeof saved !== "object" ||
+        !("workspace" in saved) ||
+        saved.workspace !== workspace ||
+        !("surface" in saved))
+    )
+      throw new Error("Cannot identify alignment surface safely");
     const created = call(
       "new-surface",
       "--window",

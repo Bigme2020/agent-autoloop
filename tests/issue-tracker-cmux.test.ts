@@ -14,7 +14,7 @@ test("background entry is reused and a closed workspace resumes the same session
       state = join(dir, "fake.json");
     writeFileSync(
       cmd,
-      `#!${process.execPath}\nimport fs from 'node:fs'; const p=process.env.FAKE_CMUX_STATE; const s=fs.existsSync(p)?JSON.parse(fs.readFileSync(p)): {workspaces:[],calls:[],count:0}; const a=process.argv.slice(2); s.calls.push(a); let out={}; if(a.includes('workspace-group')) out={group:{id:'group-1'}}; else if(a.includes('list-windows')) out=[{id:'window-1',key:true}]; else if(a.includes('list-workspaces')) out={workspaces:s.workspaces}; else if(a.includes('new-workspace')) {const id='workspace-'+(++s.count); s.workspaces.push({id,description:a[a.indexOf('--description')+1]}); out={workspace_id:id};} else if(a.includes('list-panes')) out={panes:[{id:'pane-1'},{id:'pane-2'}]}; else if(a.includes('list-pane-surfaces')) out={surfaces:a[a.indexOf('--pane')+1]==='pane-1'?[{id:'other',title:'other'}]:[{id:'surface-1',title:'A · 需求对齐'}]}; else if(a.includes('read-screen')) out={text:a[a.indexOf('--surface')+1]==='other'?'resume-session':'unrelated'}; else if(a.includes('ping')) out={}; fs.writeFileSync(p,JSON.stringify(s)); console.log(JSON.stringify(out));`,
+      `#!${process.execPath}\nimport fs from 'node:fs'; const p=process.env.FAKE_CMUX_STATE; const s=fs.existsSync(p)?JSON.parse(fs.readFileSync(p)): {workspaces:[],calls:[],count:0}; const a=process.argv.slice(2); s.calls.push(a); let out={}; if(a.includes('workspace-group')) out={group:{id:'group-1'}}; else if(a.includes('list-windows')) out=[{id:'window-1',key:true}]; else if(a.includes('list-workspaces')) out={workspaces:s.workspaces}; else if(a.includes('new-workspace')) {const id='workspace-'+(++s.count); s.workspaces.push({id,description:a[a.indexOf('--description')+1]}); out={workspace_id:id};} else if(a.includes('list-panes')) out={panes:[{id:'pane-1'},{id:'pane-2'}]}; else if(a.includes('list-pane-surfaces')) out={surfaces:s.closed?[{id:'unrelated',title:'other'}]:a[a.indexOf('--pane')+1]==='pane-1'?[{id:'other',title:'other'}]:[{id:'surface-1',title:'A · 需求对齐'}]}; else if(a.includes('new-surface')) out={surface_id:'replacement'}; else if(a.includes('read-screen')) out={text:a[a.indexOf('--surface')+1]==='other'?'resume-session':'unrelated'}; else if(a.includes('ping')) out={}; fs.writeFileSync(p,JSON.stringify(s)); console.log(JSON.stringify(out));`,
       { mode: 0o700 },
     );
     const before = process.env.FAKE_CMUX_STATE;
@@ -43,6 +43,19 @@ test("background entry is reused and a closed workspace resumes the same session
       assert.ok(fake.calls.some((a: string[]) => a.includes("list-pane-surfaces") && a.includes("pane-2")));
       assert.ok(fake.calls.find((a: string[]) => a.includes("new-workspace")).includes("false"));
       assert.ok(!fake.calls.flat().some((x: string) => x.includes("\u001b")));
+      fake.closed = true;
+      writeFileSync(state, JSON.stringify(fake));
+      const replacement = alignmentEntry({
+        command: cmd,
+        stateDir: dir,
+        itemId: "ABC-1",
+        title: "New title",
+        cwd: dir,
+        openCommand: "resume-session",
+      });
+      assert.equal(replacement.surface, "replacement");
+      assert.equal(replacement.session, first.session);
+      fake.closed = false;
       fake.workspaces = [];
       writeFileSync(state, JSON.stringify(fake));
       const reopened = alignmentEntry({

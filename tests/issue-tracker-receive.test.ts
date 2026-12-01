@@ -165,7 +165,7 @@ test("only a claimed and freshly eligible item creates a persistent worktree", a
     assert.equal(readFileSync(piLog, "utf8").trim().split("\n").length, 1);
     assert.equal(
       JSON.parse(readFileSync(cmuxState, "utf8")).calls.filter((args: string[]) => args.includes("notify")).length,
-      2,
+      4,
     );
     const replayAgain = spawnSync(
       process.execPath,
@@ -189,7 +189,7 @@ test("only a claimed and freshly eligible item creates a persistent worktree", a
     assert.equal(replayAgain.stdout, run.stdout);
     assert.equal(
       JSON.parse(readFileSync(cmuxState, "utf8")).calls.filter((args: string[]) => args.includes("notify")).length,
-      2,
+      4,
     );
     writeFileSync(contextPath, JSON.stringify({ events: [], answers: [{ about: reference, choice: 0 }] }));
     writeFileSync(itemPath, JSON.stringify({ ...item, ownerId: "other" }));
@@ -267,7 +267,7 @@ test("only a claimed and freshly eligible item creates a persistent worktree", a
           ...process.env,
           ISSUE_TRACKER_PI: pi,
           ISSUE_TRACKER_ADAPTER_EXTENSION: "/fake/adapter",
-          ISSUE_TRACKER_RECEIVER_CONFIG: configPath,
+          ISSUE_TRACKER_RECEIVER_CONFIG: "",
           FAKE_ITEM: itemPath,
           FAKE_PI_LOG: piLog,
         },
@@ -324,6 +324,29 @@ test("only a claimed and freshly eligible item creates a persistent worktree", a
     );
     assert.match(malformed.stdout, /^范围已整理/);
     assert.match(malformed.stdout, /回执无法读取/);
+    writeFileSync(contextPath, JSON.stringify({ events: [{ ...event, id: "failed-notice" }], answers: [] }));
+    const failed = spawnSync(
+      process.execPath,
+      [join(import.meta.dirname, "../examples/recipes/issue-tracker/receive-run.ts")],
+      {
+        cwd: repo,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          ISSUE_TRACKER_PI: pi,
+          ISSUE_TRACKER_ADAPTER_EXTENSION: "/fake/adapter",
+          ISSUE_TRACKER_RECEIVER_CONFIG: configPath,
+          AGENT_AUTOLOOP_CONTEXT: contextPath,
+          FAKE_ITEM: itemPath,
+          ISSUE_TRACKER_CMUX: cmux,
+          FAKE_CMUX_STATE: cmuxState,
+          FAKE_PI_LOG: piLog,
+          FAKE_PI_OUTPUT: '没跑成：暂时失败\n```agent-autoloop\n{"notice":[{"title":"请查看","text":"暂时失败"}]}\n```',
+        },
+      },
+    );
+    assert.match(failed.stdout, /^没跑成：暂时失败/);
+    assert.match(failed.stdout, /"notice"/);
     const result = await receive({ events: [event], answers: [] }, config, tracker);
     assert.equal(result.path, join(home, "hasaki-worktree-ABC-1-avatar"));
     assert.equal(readFileSync(join(result.path, "restored"), "utf8"), "ci --ignore-scripts");

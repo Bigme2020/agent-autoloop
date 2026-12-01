@@ -19,7 +19,11 @@ if (
   throw new Error("Invalid receiver configuration");
 const unlock = lockWorkspace(stateDir, `alignment:${itemId}`);
 try {
-  const env: NodeJS.ProcessEnv = { ...process.env, PI_MCP_CONFIG_MODE: "exclusive" };
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    PI_MCP_CONFIG_MODE: "exclusive",
+    ISSUE_TRACKER_RECEIVER_CONFIG: configPath,
+  };
   delete env.ISSUE_TRACKER_SOURCE_KEY_FILE;
   const materialPath = join(stateDir, `${createHash("sha256").update(itemId).digest("hex")}.materials.json`);
   const dir = mkdtempSync(join(tmpdir(), "issue-manual-verify-"));
