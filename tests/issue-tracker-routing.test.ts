@@ -98,7 +98,16 @@ test("a routing problem preserves the material question and adds its own", async
     );
     writeFileSync(
       context,
-      JSON.stringify({ answers: [{ card: 2, title: "请检查工作项派单规则", choice: 0 }], open: [] }),
+      JSON.stringify({ answers: [{ card: 2, title: "请检查工作项派单规则", choice: 1 }], open: [] }),
+    );
+    const deferred = await run(context);
+    assert.deepEqual(
+      (readMessage(deferred.stdout).receipt?.ask as { key: string }[]).map((ask) => ask.key),
+      ["issue-material", "issue-route"],
+    );
+    writeFileSync(
+      context,
+      JSON.stringify({ answers: [{ card: 3, title: "请检查工作项派单规则", choice: 0 }], open: [] }),
     );
     const last = await run(context);
     assert.deepEqual(

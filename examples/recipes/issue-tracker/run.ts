@@ -63,7 +63,8 @@ try {
         Number.isSafeInteger(answer.card) &&
         !handled.includes(answer.card)
       ) {
-        state.routeAcknowledged = [...new Set([...(state.routeAcknowledged ?? []), ...(state.routeAsked ?? [])])];
+        if (answer.choice === 0)
+          state.routeAcknowledged = [...new Set([...(state.routeAcknowledged ?? []), ...(state.routeAsked ?? [])])];
         state.routeAnswersSeen = [...handled, answer.card];
       }
       const hasOpen = context.open?.some((entry: { title: string }) => entry.title === "请检查工作项派单规则") === true;
