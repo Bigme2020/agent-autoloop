@@ -31,6 +31,10 @@ test("a dispatched item reuses its worktree and preserves edits", () => {
     const unsafe = prepareWorkspace(repo, "../../other", "title");
     assert.match(unsafe, /\/hasaki-worktree-id-[a-f0-9]{64}-title$/);
     assert.throws(() => prepareWorkspace(repo, "", "title"), /Invalid tracker item id/);
+    const collision = prepareWorkspace(repo, "A", "b-c");
+    writeFileSync(join(collision, "file"), "private changes");
+    assert.throws(() => prepareWorkspace(repo, "A-b", "c"), /identity collision/i);
+    assert.equal(readFileSync(join(collision, "file"), "utf8"), "private changes");
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

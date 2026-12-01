@@ -48,16 +48,18 @@ writeFileSync(
     memberId: "me",
     classifierModel: "fake",
     alignmentSkill: "/fake/skill",
+    alignmentTools: "read,bash,mcp",
+    mcpConfig: "/fake/mcp.json",
   }),
 );
 writeFileSync(
   pi,
-  `#!${process.execPath}\nimport {readFileSync,appendFileSync} from 'node:fs'; import extension from ${JSON.stringify(new URL("../examples/recipes/issue-tracker/receive-extension.ts", import.meta.url).href)}; if(!process.argv.includes('rpc')) {appendFileSync(process.env.FAKE_PI_LOG,JSON.stringify(process.argv)+'\\n'); console.log('范围已整理\\n\\n\\x60\\x60\\x60agent-autoloop\\n{"ask":[{"title":"请确认","text":"核对范围","options":["继续","稍后"]}]}\\n\\x60\\x60\\x60'); } else {const item=JSON.parse(readFileSync(process.env.FAKE_ITEM,'utf8')); let start; extension({events:{emit(_n,r){const offset=r.args.metadata?.page.offset; const body=r.tool==='issue_tracker_search'?{metadata:{page:{offset,total:1,nextOffset:null}},data:{items:[item],treeItems:[item]}}:{data:item}; r.result=Promise.resolve({ok:true,result:{details:{mcpResult:{structuredContent:body}}}})}},on(_n,fn){start=fn}}); await start({}, {shutdown(){}});}`,
+  `#!${process.execPath}\nimport {readFileSync,appendFileSync} from 'node:fs'; import extension from ${JSON.stringify(new URL("../examples/recipes/issue-tracker/receive-extension.ts", import.meta.url).href)}; if(!process.argv.includes('rpc')) {if(JSON.parse(readFileSync(process.env.AGENT_AUTOLOOP_CONTEXT,'utf8')).tracker.item.description!=='requirements') process.exit(8); appendFileSync(process.env.FAKE_PI_LOG,JSON.stringify(process.argv)+'\\n'); console.log('范围已整理\\n\\n\\x60\\x60\\x60agent-autoloop\\n{"ask":[{"title":"请确认","text":"核对范围","options":["继续","稍后"]}]}\\n\\x60\\x60\\x60'); } else {const item=JSON.parse(readFileSync(process.env.FAKE_ITEM,'utf8')); let start; extension({events:{emit(_n,r){const offset=r.args.metadata?.page.offset; const body=r.tool==='issue_tracker_search'?{metadata:{page:{offset,total:1,nextOffset:null}},data:{items:[item],treeItems:[item]}}:{data:item}; r.result=Promise.resolve({ok:true,result:{details:{mcpResult:{structuredContent:body}}}})}},on(_n,fn){start=fn}}); await start({}, {shutdown(){}});}`,
   { mode: 0o700 },
 );
 writeFileSync(
   cmux,
-  `#!${process.execPath}\nimport fs from 'node:fs'; const p=process.env.FAKE_CMUX_STATE; const s=fs.existsSync(p)?JSON.parse(fs.readFileSync(p)):{workspaces:[],calls:[]}; const a=process.argv.slice(2); s.calls.push(a); let out={}; if(a.includes('workspace-group')) out={group:{id:'group-1'}}; else if(a.includes('list-workspaces')) out={workspaces:s.workspaces}; else if(a.includes('new-workspace')) {s.workspaces=[{id:'workspace-1'}]; out={workspace_id:'workspace-1'};} else if(a.includes('list-pane-surfaces')) out={surfaces:[{id:'surface-1'}]}; fs.writeFileSync(p,JSON.stringify(s)); console.log(a.includes('ping')?'PONG':JSON.stringify(out));`,
+  `#!${process.execPath}\nimport fs from 'node:fs'; const p=process.env.FAKE_CMUX_STATE; const s=fs.existsSync(p)?JSON.parse(fs.readFileSync(p)):{workspaces:[],calls:[]}; const a=process.argv.slice(2); s.calls.push(a); let out={}; if(a.includes('workspace-group')) out={group:{id:'group-1'}}; else if(a.includes('list-windows')) out={windows:[{id:'window-1',key:true}]}; else if(a.includes('list-workspaces')) out={workspaces:s.workspaces}; else if(a.includes('new-workspace')) {s.workspaces=[{id:'workspace-1',description:a[a.indexOf('--description')+1]}]; out={workspace_id:'workspace-1'};} else if(a.includes('list-pane-surfaces')) out={surfaces:[{id:'surface-1'}]}; fs.writeFileSync(p,JSON.stringify(s)); console.log(a.includes('ping')?'PONG':JSON.stringify(out));`,
   { mode: 0o700 },
 );
 Object.assign(process.env, {

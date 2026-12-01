@@ -1,6 +1,7 @@
 // Failure modes: retry steals focus, creates duplicate entries, or a reopened workspace loses its Pi session.
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -13,7 +14,7 @@ test("background entry is reused and a closed workspace resumes the same session
       state = join(dir, "fake.json");
     writeFileSync(
       cmd,
-      `#!${process.execPath}\nimport fs from 'node:fs'; const p=process.env.FAKE_CMUX_STATE; const s=fs.existsSync(p)?JSON.parse(fs.readFileSync(p)): {workspaces:[],calls:[],count:0}; const a=process.argv.slice(2); s.calls.push(a); let out={}; if(a.includes('workspace-group')) out={group:{id:'group-1'}}; else if(a.includes('list-workspaces')) out={workspaces:s.workspaces}; else if(a.includes('new-workspace')) {const id='workspace-'+(++s.count); s.workspaces.push({id}); out={workspace_id:id};} else if(a.includes('list-pane-surfaces')) out={surfaces:[{id:'surface-1',title:'A · 需求对齐'}]}; else if(a.includes('ping')) out={}; fs.writeFileSync(p,JSON.stringify(s)); console.log(JSON.stringify(out));`,
+      `#!${process.execPath}\nimport fs from 'node:fs'; const p=process.env.FAKE_CMUX_STATE; const s=fs.existsSync(p)?JSON.parse(fs.readFileSync(p)): {workspaces:[],calls:[],count:0}; const a=process.argv.slice(2); s.calls.push(a); let out={}; if(a.includes('workspace-group')) out={group:{id:'group-1'}}; else if(a.includes('list-windows')) out={windows:[{id:'window-1',key:true}]}; else if(a.includes('list-workspaces')) out={workspaces:s.workspaces}; else if(a.includes('new-workspace')) {const id='workspace-'+(++s.count); s.workspaces.push({id,description:a[a.indexOf('--description')+1]}); out={workspace_id:id};} else if(a.includes('list-pane-surfaces')) out={surfaces:[{id:'surface-1',title:'A · 需求对齐'}]}; else if(a.includes('ping')) out={}; fs.writeFileSync(p,JSON.stringify(s)); console.log(JSON.stringify(out));`,
       { mode: 0o700 },
     );
     const before = process.env.FAKE_CMUX_STATE;
@@ -25,8 +26,17 @@ test("background entry is reused and a closed workspace resumes the same session
         itemId: "ABC-1",
         title: "Title\u001b[31m",
         cwd: dir,
+        openCommand: "resume-session",
       });
-      const again = alignmentEntry({ command: cmd, stateDir: dir, itemId: "ABC-1", title: "New title", cwd: dir });
+      unlinkSync(join(dir, `${createHash("sha256").update("ABC-1").digest("hex")}.cmux.json`));
+      const again = alignmentEntry({
+        command: cmd,
+        stateDir: dir,
+        itemId: "ABC-1",
+        title: "New title",
+        cwd: dir,
+        openCommand: "resume-session",
+      });
       assert.deepEqual(again, first);
       const fake = JSON.parse(readFileSync(state, "utf8"));
       assert.equal(fake.calls.filter((a: string[]) => a.includes("new-workspace")).length, 1);
@@ -34,7 +44,14 @@ test("background entry is reused and a closed workspace resumes the same session
       assert.ok(!fake.calls.flat().some((x: string) => x.includes("\u001b")));
       fake.workspaces = [];
       writeFileSync(state, JSON.stringify(fake));
-      const reopened = alignmentEntry({ command: cmd, stateDir: dir, itemId: "ABC-1", title: "New title", cwd: dir });
+      const reopened = alignmentEntry({
+        command: cmd,
+        stateDir: dir,
+        itemId: "ABC-1",
+        title: "New title",
+        cwd: dir,
+        openCommand: "resume-session",
+      });
       assert.notEqual(reopened.workspace, first.workspace);
       assert.equal(reopened.session, first.session);
     } finally {

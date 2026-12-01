@@ -47,6 +47,14 @@ export function prepareWorkspace(repo: string, itemId: string, title: string): s
   const suffix = `${key}-${state.slug}`;
   const path = join(dirname(resolve(repo)), `${basename(resolve(repo))}-worktree-${suffix}`);
   const branch = `feature/jy/${suffix}`;
+  const ownerPath = join(stateDir, `owner-${createHash("sha256").update(suffix).digest("hex")}`);
+  if (!existsSync(ownerPath) && existsSync(path)) throw new Error("Existing worktree has no recorded identity");
+  try {
+    writeFileSync(ownerPath, digest, { flag: "wx", mode: 0o600 });
+  } catch (error) {
+    if (!(error instanceof Error) || !("code" in error) || error.code !== "EEXIST") throw error;
+  }
+  if (readFileSync(ownerPath, "utf8") !== digest) throw new Error("Worktree identity collision");
   if (existsSync(path)) {
     if (
       git(path, "branch", "--show-current") !== branch ||

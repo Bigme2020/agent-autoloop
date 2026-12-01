@@ -11,7 +11,12 @@ import { prepareWorkspace, workspaceStateDir } from "./workspace.ts";
 
 type Context = { events: { source: string; type: string; detail: string }[]; answers: unknown[] };
 type Config = { repo: string; categoryId: string; memberId: string; classifierModel?: string };
-export async function receive(context: Context, config: Config, tracker: Tracker) {
+export async function receive(
+  context: Context,
+  config: Config,
+  tracker: Tracker,
+  dependencies?: Parameters<typeof assessRequirements>[2],
+) {
   const event = context.events.filter((entry) => entry.source === "issue-tracker" && entry.type === "issue.ready");
   if (event.length !== 1) throw new Error("Missing claimed work item");
   const data: unknown = JSON.parse(event[0].detail);
@@ -96,7 +101,7 @@ export async function receive(context: Context, config: Config, tracker: Tracker
     );
   };
   if (!eligible(item)) throw new Error("Work item no longer eligible");
-  const deps = { read: documentReader(), classify: classifier("pi", config.classifierModel ?? "") };
+  const deps = dependencies ?? { read: documentReader(), classify: classifier("pi", config.classifierModel ?? "") };
   if ((await assessRequirements(item, parents(item), deps)) !== "yes")
     throw new Error("Work item requirements unavailable");
   const descendants = [...rows.values()].filter(
@@ -146,7 +151,7 @@ export async function receive(context: Context, config: Config, tracker: Tracker
       if (result.error || result.status !== 0) throw new Error("Dependency restore failed");
       writeFileSync(restored, "done\n", { mode: 0o600 });
     }
-    return { path, item };
+    return { path, item, materials: { item, parents: parents(item), excluded, unassigned } };
   } finally {
     unlock();
   }

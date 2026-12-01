@@ -1,0 +1,90 @@
+// Failure mode: a child qualified by its parent PRD reaches alignment without that source.
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { receive } from "../examples/recipes/issue-tracker/receive.ts";
+import type { WorkItem } from "../examples/recipes/issue-tracker/eligibility.ts";
+
+test("a child receives its freshly rechecked parent PRD as data", async () => {
+  const home = mkdtempSync(join(tmpdir(), "issue-parent-prd-"));
+  try {
+    const repo = join(home, "hasaki");
+    execFileSync("git", ["init", "-b", "master", repo]);
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: repo });
+    git("config", "user.name", "Test");
+    git("config", "user.email", "test@example.invalid");
+    writeFileSync(join(repo, "file"), "base");
+    git("add", "file");
+    git("commit", "-m", "base");
+    execFileSync("git", ["clone", "--bare", repo, join(home, "remote.git")]);
+    git("remote", "add", "origin", join(home, "remote.git"));
+    const parent: WorkItem & { treeVersion: number } = {
+      id: "root",
+      rootId: "root",
+      parentId: null,
+      title: "Parent",
+      type: "ITEM",
+      categoryId: "avatar",
+      ownerId: "other",
+      collaborators: [],
+      description: "Avatar preview must show the selected frame.",
+      titleDocumentUrl: "https://example.invalid/prd",
+      status: "TODO",
+      deletedAt: null,
+      treeVersion: 4,
+    };
+    const child: WorkItem = {
+      ...parent,
+      id: "child",
+      parentId: "root",
+      title: "Preview",
+      type: "TASK",
+      categoryId: null,
+      ownerId: "me",
+      description: "",
+      titleDocumentUrl: null,
+    };
+    const tracker = {
+      async detail(id: string) {
+        return { data: id === "root" ? parent : child };
+      },
+      async search() {
+        return {
+          metadata: { page: { offset: 0, total: 1, nextOffset: null } },
+          data: { items: [parent], treeItems: [parent, child] },
+        };
+      },
+    };
+    const context = {
+      events: [
+        {
+          source: "issue-tracker",
+          type: "issue.ready",
+          detail: JSON.stringify({ id: "child", excluded: [], unassigned: [] }),
+        },
+      ],
+      answers: [],
+    };
+    const deps = {
+      async read() {
+        return "";
+      },
+      async classify() {
+        return {
+          result: "covered",
+          childId: "child",
+          sourceId: "root",
+          excerpt: "Avatar preview must show the selected frame.",
+        };
+      },
+    };
+    const result = await receive(context, { repo, categoryId: "avatar", memberId: "me" }, tracker, deps);
+    assert.equal(result.materials.parents[0].description, parent.description);
+    assert.equal(result.materials.parents[0].titleDocumentUrl, parent.titleDocumentUrl);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
