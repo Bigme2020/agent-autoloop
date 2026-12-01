@@ -40,11 +40,30 @@ try {
   const notificationPath = `${receiptPath}.notify`;
   if (existsSync(receiptPath)) {
     if (existsSync(notificationPath)) {
+      const pending = JSON.parse(readFileSync(notificationPath, "utf8"));
       try {
-        notifyAlignment(cmux, JSON.parse(readFileSync(notificationPath, "utf8")));
+        const target = alignmentEntry({
+          command: cmux,
+          stateDir,
+          itemId: pending.itemId,
+          title: pending.title,
+          cwd: pending.cwd,
+          openCommand: pending.openCommand,
+        });
+        notifyAlignment(cmux, target);
         rmSync(notificationPath, { force: true });
       } catch {
         process.stderr.write("issue receiver: cmux notification failed\n");
+        spawnSync(
+          "osascript",
+          [
+            "-e",
+            'on run argv\ndisplay notification (item 1 of argv) with title "工作项需要处理"\nend run',
+            "--",
+            `请打开需求对齐会话：${pending.openCommand}`,
+          ],
+          { stdio: "ignore" },
+        );
       }
     }
     process.stdout.write(readFileSync(receiptPath, "utf8"));
@@ -245,13 +264,24 @@ try {
           return {
             ...entry,
             ...(entry.key === "issue-material" && typeof entry.text === "string"
-              ? { text: `${entry.text.slice(0, 3000)}\n打开会话：${openCommand}` }
+              ? {
+                  text:
+                    [...`${entry.text}\n打开会话：${openCommand}`].length <= 4000
+                      ? `${entry.text}\n打开会话：${openCommand}`
+                      : `${[...entry.text].slice(0, 3800).join("")}\n请到需求对齐标签页查看打开命令。`,
+                }
               : {}),
             about: `${reference}\n${typeof entry.about === "string" ? entry.about.slice(0, 3800) : "核对资料后继续需求对齐。"}`,
           };
         });
         const finalReceipt = `${parsed.outcome === "nothing" ? `没事可做：${parsed.summary}` : parsed.summary || "待你处理：请确认需求范围"}\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ...receipt, ...(normalized.length ? { ask: normalized } : {}) })}\n\`\`\`\n`;
-        if (normalized.length) writeFileSync(notificationPath, JSON.stringify(entry), { mode: 0o600 });
+        if (resultFrom(readMessage(finalReceipt), {}).problem) throw new Error("Invalid rewritten alignment receipt");
+        if (normalized.length)
+          writeFileSync(
+            notificationPath,
+            JSON.stringify({ itemId, title: result.item.title, cwd: result.path, openCommand }),
+            { mode: 0o600 },
+          );
         const temporary = `${receiptPath}.${process.pid}.tmp`;
         writeFileSync(temporary, finalReceipt, { mode: 0o600 });
         renameSync(temporary, receiptPath);
