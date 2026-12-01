@@ -4,7 +4,7 @@ import type { WorkItem } from "./eligibility.ts";
 
 export type Tracker = {
   search(offset: number): Promise<{
-    metadata: { page: { offset: number; total: number; nextOffset: number } };
+    metadata: { page: { offset: number; total: number; nextOffset: number | null } };
     data: { items: WorkItem[]; treeItems: WorkItem[] };
   }>;
   detail(id: string): Promise<{ data: WorkItem }>;
@@ -17,6 +17,9 @@ type State = {
   ancestry: Record<string, string[]>;
   coverage: Record<string, string[]>;
   events: Event[];
+  quarantined?: string[];
+  blockedIds?: string[];
+  attempted?: string[];
 };
 type Qualification = "yes" | "no" | "unknown";
 type Assess = (item: WorkItem, parents: WorkItem[]) => Promise<Qualification>;
@@ -26,6 +29,7 @@ export async function poll(
   pilot: { categoryId: string; memberId: string },
   path: string,
   assess: Assess = async (item) => (item.description.trim() ? "yes" : item.titleDocumentUrl?.trim() ? "unknown" : "no"),
+  skipBlocked = false,
 ): Promise<{ events: Event[]; blocked: boolean }> {
   const rows = new Map<string, WorkItem>();
   let offset = 0;
@@ -35,7 +39,7 @@ export async function poll(
     if (
       page.metadata.page.offset !== offset ||
       !Number.isSafeInteger(page.metadata.page.total) ||
-      !Number.isSafeInteger(page.metadata.page.nextOffset)
+      !(page.metadata.page.nextOffset === null || Number.isSafeInteger(page.metadata.page.nextOffset))
     )
       throw new Error("Invalid tracker pagination");
     const pageTotal = page.metadata.page.total;
@@ -45,14 +49,14 @@ export async function poll(
       offset > pageTotal ||
       (total !== undefined && total !== pageTotal) ||
       page.data.items.length !== Math.min(1, pageTotal - offset) ||
-      next !== offset + page.data.items.length
+      (next === null ? offset + page.data.items.length !== pageTotal : next !== offset + page.data.items.length)
     )
       throw new Error("Incomplete tracker pagination");
     total = pageTotal;
     for (const item of [...page.data.items, ...page.data.treeItems]) rows.set(item.id, item);
-    if (page.metadata.page.nextOffset >= page.metadata.page.total) break;
-    if (page.metadata.page.nextOffset <= offset) throw new Error("Incomplete tracker pagination");
-    offset = page.metadata.page.nextOffset;
+    if (next === null || next >= pageTotal) break;
+    if (next <= offset) throw new Error("Incomplete tracker pagination");
+    offset = next;
   }
   const items = [...rows.values()];
   const qualifies = (item: WorkItem) => {
@@ -85,23 +89,109 @@ export async function poll(
     const root = parents.at(-1) ?? item;
     if (root.type !== "ITEM") throw new Error("Invalid tracker root");
   }
-  const qualifications = new Map<string, Qualification>();
-  for (const item of items) if (qualifies(item)) qualifications.set(item.id, await assess(item, parentsOf(item)));
-  let blocked = [...qualifications.values()].includes("unknown");
   const initial = !existsSync(path);
-  const state: State = initial
-    ? {
-        baseline: items.filter((item) => qualifications.get(item.id) === "yes").map((item) => item.id),
-        pending: items.filter((item) => qualifications.get(item.id) === "unknown").map((item) => item.id),
-        accepted: [],
-        ancestry: {},
-        coverage: {},
-        events: [],
-      }
-    : JSON.parse(readFileSync(path, "utf8"));
+  const previous: State | undefined = initial ? undefined : JSON.parse(readFileSync(path, "utf8"));
+  const qualifications = new Map<string, Qualification>();
+  for (const item of items) {
+    if (!qualifies(item)) continue;
+    qualifications.set(
+      item.id,
+      skipBlocked && previous?.blockedIds?.includes(item.id) ? "unknown" : await assess(item, parentsOf(item)),
+    );
+  }
+  let blocked = [...qualifications.values()].includes("unknown");
+  const state: State = previous ?? {
+    baseline: items.filter((item) => qualifications.get(item.id) === "yes").map((item) => item.id),
+    pending: items.filter((item) => qualifications.get(item.id) === "unknown").map((item) => item.id),
+    accepted: [],
+    ancestry: {},
+    coverage: {},
+    events: [],
+    attempted: [],
+  };
   state.ancestry = Object.assign(Object.create(null), state.ancestry);
   state.coverage = Object.assign(Object.create(null), state.coverage);
   if (!initial) {
+    const quarantined = new Set<string>();
+    for (const event of state.events) {
+      if (skipBlocked && state.quarantined?.includes(event.id)) {
+        quarantined.add(event.id);
+        blocked = true;
+        continue;
+      }
+      try {
+        const detail: unknown = JSON.parse(event.detail);
+        if (!detail || typeof detail !== "object" || !("id" in detail) || typeof detail.id !== "string")
+          throw new Error("Invalid pending work");
+        const candidate = rows.get(detail.id);
+        if (!candidate) throw new Error("Pending work changed");
+        for (const current of [candidate, ...parentsOf(candidate)]) {
+          const fresh = (await tracker.detail(current.id)).data;
+          if (fresh.id !== current.id || fresh.parentId !== current.parentId || fresh.rootId !== current.rootId)
+            throw new Error("Pending work changed");
+          rows.set(fresh.id, fresh);
+        }
+        const fresh = rows.get(candidate.id)!;
+        if (
+          !qualifies(fresh) ||
+          (skipBlocked && previous?.blockedIds?.includes(fresh.id)) ||
+          (await assess(fresh, parentsOf(fresh))) !== "yes"
+        )
+          throw new Error("Pending work changed");
+        const descendants = items.filter(
+          (item) =>
+            item.id !== fresh.id &&
+            item.rootId === fresh.rootId &&
+            parentsOf(item).some((parent) => parent.id === fresh.id),
+        );
+        for (const current of descendants) {
+          const updated = (await tracker.detail(current.id)).data;
+          if (updated.id !== current.id || updated.parentId !== current.parentId || updated.rootId !== current.rootId)
+            throw new Error("Pending work changed");
+          rows.set(updated.id, updated);
+        }
+        const actual = descendants.map((item) => rows.get(item.id)!);
+        for (const item of actual) {
+          if (
+            qualifies(item) &&
+            ((skipBlocked && previous?.blockedIds?.includes(item.id)) || (await assess(item, parentsOf(item))) !== "no")
+          )
+            throw new Error("Pending work changed");
+        }
+        const excluded = actual
+          .filter((item) => item.ownerId && item.ownerId !== pilot.memberId)
+          .map((item) => item.id);
+        const unassigned = actual
+          .filter((item) => item.ownerId === null && !parentsOf(item).some((parent) => excluded.includes(parent.id)))
+          .map((item) => item.id);
+        const equalSet = (value: unknown, expected: string[]) =>
+          Array.isArray(value) && value.length === expected.length && expected.every((id) => value.includes(id));
+        if (
+          !("excluded" in detail) ||
+          !("unassigned" in detail) ||
+          !equalSet(detail.excluded, excluded) ||
+          !equalSet(detail.unassigned, unassigned)
+        )
+          throw new Error("Pending work changed");
+      } catch (error) {
+        if (
+          !(error instanceof Error) ||
+          (error.message !== "Pending work changed" && !error.message.includes("WORK_ITEM_NOT_FOUND"))
+        )
+          throw error;
+        if (state.attempted && !state.attempted.includes(event.id)) {
+          const detail: unknown = JSON.parse(event.detail);
+          if (!detail || typeof detail !== "object" || !("id" in detail) || typeof detail.id !== "string") throw error;
+          delete state.ancestry[detail.id];
+          delete state.coverage[detail.id];
+          state.events = state.events.filter((pending) => pending.id !== event.id);
+          continue;
+        }
+        quarantined.add(event.id);
+        blocked = true;
+      }
+    }
+    state.quarantined = [...quarantined];
     for (const id of [...state.pending]) {
       const result = qualifications.get(id);
       if (result === "yes") state.baseline.push(id);
@@ -152,7 +242,10 @@ export async function poll(
       }
       if (!qualifies(rows.get(id)!)) continue;
       const freshQualification = await assess(rows.get(id)!, parentsOf(rows.get(id)!));
-      if (freshQualification === "unknown") blocked = true;
+      if (freshQualification === "unknown") {
+        blocked = true;
+        qualifications.set(id, "unknown");
+      }
       if (freshQualification !== "yes") continue;
       const descendants = items.filter(
         (candidate) =>
@@ -167,6 +260,17 @@ export async function poll(
         rows.set(fresh.id, fresh);
       }
       const freshDescendants = descendants.map((candidate) => rows.get(candidate.id)!);
+      let childBlocksParent = false;
+      for (const candidate of freshDescendants) {
+        if (!qualifies(candidate)) continue;
+        const result = await assess(candidate, parentsOf(candidate));
+        if (result === "unknown") {
+          blocked = true;
+          qualifications.set(candidate.id, "unknown");
+        }
+        if (result !== "no") childBlocksParent = true;
+      }
+      if (childBlocksParent) continue;
       const excluded = freshDescendants
         .filter((candidate) => candidate.ownerId && candidate.ownerId !== pilot.memberId)
         .map((candidate) => candidate.id);
@@ -190,6 +294,8 @@ export async function poll(
       });
     }
   }
+  const newlyBlocked = [...qualifications].filter(([, result]) => result === "unknown").map(([id]) => id);
+  state.blockedIds = skipBlocked ? [...new Set([...(previous?.blockedIds ?? []), ...newlyBlocked])] : newlyBlocked;
   writeFileSync(`${path}.tmp`, JSON.stringify(state), { mode: 0o600 });
   renameSync(`${path}.tmp`, path);
   return { events: state.events, blocked };

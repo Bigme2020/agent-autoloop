@@ -7,12 +7,63 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-test("collector subprocess has no source key and pending events reach the hub", async () => {
+test("a recovery receipt does not publish pending work", async () => {
   const dir = mkdtempSync(join(tmpdir(), "issue-run-"));
   const pi = join(dir, "pi");
   writeFileSync(
     pi,
-    `#!${process.execPath}\nif (process.env.ISSUE_TRACKER_SOURCE_KEY_FILE || !process.argv.includes('--mode') || !process.argv.includes('rpc') || process.argv.includes('-p')) process.exit(7); console.log('读取完成\\n\\n\\x60\\x60\\x60agent-autoloop\\n{}\\n\\x60\\x60\\x60');`,
+    `#!${process.execPath}\nrequire('node:fs').writeFileSync(process.env.ISSUE_TRACKER_RECEIPT_FILE, '待你处理：恢复读取\\n\\n\x60\x60\x60agent-autoloop\\n{"ask":[{"title":"请恢复读取"}]}\\n\x60\x60\x60');`,
+    { mode: 0o700 },
+  );
+  let calls = 0;
+  const server = createServer((_req, res) => {
+    calls++;
+    res.end("{}");
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    writeFileSync(join(dir, "source.key"), "fake-source-key", { mode: 0o600 });
+    writeFileSync(
+      join(dir, "issue-tracker-state.json"),
+      JSON.stringify({
+        baseline: [],
+        pending: [],
+        accepted: [],
+        ancestry: {},
+        events: [{ id: "stable", type: "issue.ready", subject: "one", summary: "ready", detail: '{"id":"one"}' }],
+      }),
+    );
+    const code = await new Promise<number | null>((resolve) => {
+      const child = spawn(process.execPath, [join(import.meta.dirname, "../examples/recipes/issue-tracker/run.ts")], {
+        cwd: dir,
+        env: {
+          ...process.env,
+          ISSUE_TRACKER_PI: pi,
+          ISSUE_TRACKER_ADAPTER_EXTENSION: "/fake/adapter.ts",
+          ISSUE_TRACKER_HUB_URL: `http://127.0.0.1:${address.port}`,
+          ISSUE_TRACKER_SOURCE_KEY_FILE: join(dir, "source.key"),
+        },
+        stdio: "ignore",
+      });
+      child.on("close", resolve);
+    });
+    assert.equal(code, 0);
+    assert.equal(calls, 0);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("collector subprocess has no source key and publishes unrelated events despite a material question", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-run-"));
+  const pi = join(dir, "pi");
+  writeFileSync(
+    pi,
+    `#!${process.execPath}\nif (process.env.ISSUE_TRACKER_SOURCE_KEY_FILE || !process.argv.includes('--mode') || !process.argv.includes('rpc') || process.argv.includes('-p')) process.exit(7); require('node:fs').writeFileSync(process.env.ISSUE_TRACKER_RECEIPT_FILE, '读取完成\\n\\n\\x60\\x60\\x60agent-autoloop\\n{"ask":[{"key":"issue-material"}]}\\n\\x60\\x60\\x60');`,
     { mode: 0o700 },
   );
   chmodSync(pi, 0o700);

@@ -1,19 +1,21 @@
 // Failure mode: a Pi startup either starts a model turn or loses the collector receipt.
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import extension from "../examples/recipes/issue-tracker/extension.ts";
 
-test("an open recovery question prevents another read until answered", async () => {
+test("an open material question still allows the tracker to scan for unrelated work", async () => {
   const dir = mkdtempSync(join(tmpdir(), "issue-pi-"));
   const old = process.env.AGENT_AUTOLOOP_CONTEXT;
+  const oldReceipt = process.env.ISSUE_TRACKER_RECEIPT_FILE;
   const oldCwd = process.cwd();
   const original = console.log;
   let start: ((event: unknown, context: { shutdown(): void }) => Promise<void>) | undefined;
   let calls = 0;
   try {
+    process.env.ISSUE_TRACKER_RECEIPT_FILE = join(dir, "receipt");
     process.chdir(dir);
     writeFileSync(
       "issue-tracker.json",
@@ -35,10 +37,12 @@ test("an open recovery question prevents another read until answered", async () 
     });
     assert.ok(start);
     await start({}, { shutdown() {} });
-    assert.equal(calls, 0);
+    assert.equal(calls, 1);
   } finally {
     console.log = original;
     process.chdir(oldCwd);
+    if (oldReceipt === undefined) delete process.env.ISSUE_TRACKER_RECEIPT_FILE;
+    else process.env.ISSUE_TRACKER_RECEIPT_FILE = oldReceipt;
     if (old === undefined) delete process.env.AGENT_AUTOLOOP_CONTEXT;
     else process.env.AGENT_AUTOLOOP_CONTEXT = old;
     rmSync(dir, { recursive: true, force: true });
@@ -48,19 +52,16 @@ test("an open recovery question prevents another read until answered", async () 
 test("Pi session startup emits a receipt and shuts down", async () => {
   const dir = mkdtempSync(join(tmpdir(), "issue-pi-"));
   const old = process.cwd();
-  const original = console.log;
-  let output = "";
+  const oldReceipt = process.env.ISSUE_TRACKER_RECEIPT_FILE;
   let shutdown = false;
   let start: ((event: unknown, context: { shutdown(): void }) => Promise<void>) | undefined;
   try {
+    process.env.ISSUE_TRACKER_RECEIPT_FILE = join(dir, "receipt");
     process.chdir(dir);
     writeFileSync(
       "issue-tracker.json",
       JSON.stringify({ categoryId: "avatar", memberId: "me", classifierModel: "demo" }),
     );
-    console.log = (text: string) => {
-      output += text;
-    };
     extension({
       events: {
         emit(_name, request) {
@@ -93,9 +94,10 @@ test("Pi session startup emits a receipt and shuts down", async () => {
       },
     );
     assert.equal(shutdown, true);
-    assert.match(output, /```agent-autoloop/);
+    assert.match(readFileSync(join(dir, "receipt"), "utf8"), /```agent-autoloop/);
   } finally {
-    console.log = original;
+    if (oldReceipt === undefined) delete process.env.ISSUE_TRACKER_RECEIPT_FILE;
+    else process.env.ISSUE_TRACKER_RECEIPT_FILE = oldReceipt;
     process.chdir(old);
     rmSync(dir, { recursive: true, force: true });
   }

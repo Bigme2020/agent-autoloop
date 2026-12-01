@@ -10,6 +10,7 @@ export async function runCollection(
   configPath: string,
   statePath: string,
   dependencies?: Parameters<typeof assessRequirements>[2],
+  skipBlocked = false,
 ) {
   const config: unknown = JSON.parse(readFileSync(configPath, "utf8"));
   if (
@@ -32,6 +33,7 @@ export async function runCollection(
     { categoryId: config.categoryId, memberId: config.memberId },
     statePath,
     (item, parents) => assessRequirements(item, parents, deps),
+    skipBlocked,
   );
   return {
     events: [],
@@ -41,10 +43,10 @@ export async function runCollection(
             {
               key: "issue-material",
               title: "请恢复工作项资料读取",
-              text: "有工作项的需求资料暂时无法核实。请恢复资料访问后选择继续。",
+              text: "有工作项资料读不到，或待发送的工作项发生了变化。请核对资料访问和派单记录后继续。",
               options: ["已恢复，继续读取", "本轮先跳过"],
               recommend: 0,
-              about: "重新读取并核实此前受阻的工作项资料。",
+              about: "核对受阻资料，以及变化的工作项是否已经派发；只在确认后继续处理。",
             },
           ],
         }

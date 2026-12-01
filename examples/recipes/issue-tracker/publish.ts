@@ -9,27 +9,42 @@ type State = {
   ancestry: Record<string, string[]>;
   events: Event[];
   unrouted?: string[];
+  quarantined?: string[];
+  attempted?: string[];
 };
-export async function publishPending(url: string, key: string, path: string): Promise<void> {
+export async function publishPending(url: string, key: string, path: string): Promise<boolean> {
   const state: State = JSON.parse(readFileSync(path, "utf8"));
   const client = hubClient(url, key);
+  let unrouted = false;
   for (const event of [...state.events]) {
-    if (state.unrouted?.includes(event.id)) throw new Error("Issue event has no matching rule");
+    if (state.quarantined?.includes(event.id)) continue;
+    if (state.unrouted?.includes(event.id)) {
+      unrouted = true;
+      continue;
+    }
+    if (!state.attempted?.includes(event.id)) {
+      state.attempted = [...(state.attempted ?? []), event.id];
+      writeFileSync(`${path}.tmp`, JSON.stringify(state), { mode: 0o600 });
+      renameSync(`${path}.tmp`, path);
+    }
     const response = await client.event(event);
     if (typeof response?.duplicate !== "boolean" || !Array.isArray(response.routed))
       throw new Error("Invalid hub event response");
-    if (!response.duplicate && response.routed.length === 0) {
+    if (response.routed.length === 0) {
       state.unrouted = [...(state.unrouted ?? []), event.id];
       writeFileSync(`${path}.tmp`, JSON.stringify(state), { mode: 0o600 });
       renameSync(`${path}.tmp`, path);
-      throw new Error("Issue event has no matching rule");
+      unrouted = true;
+      continue;
     }
     const data: unknown = JSON.parse(event.detail);
     if (!data || typeof data !== "object" || !("id" in data) || typeof data.id !== "string")
       throw new Error("Invalid pending event");
     if (!state.accepted.includes(data.id)) state.accepted.push(data.id);
     state.events = state.events.filter((item) => item.id !== event.id);
+    state.attempted = state.attempted?.filter((id) => id !== event.id);
     writeFileSync(`${path}.tmp`, JSON.stringify(state), { mode: 0o600 });
     renameSync(`${path}.tmp`, path);
   }
+  return unrouted;
 }

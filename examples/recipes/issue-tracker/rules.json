@@ -4,13 +4,13 @@
   "agents": {
     "issue-collector": {
       "name": "读取工作项",
-      "worker": "replace-worker",
+      "worker": "issue-collector",
       "use": "command",
       "command": ["node", "{cwd}/run.ts"]
     },
     "issue-receiver": {
       "name": "接收工作项",
-      "worker": "replace-worker",
+      "worker": "issue-receiver",
       "use": "command",
       "command": ["pi", "--no-extensions", "--no-mcp", "--tools", "read", "-p", "{prompt}"]
     }

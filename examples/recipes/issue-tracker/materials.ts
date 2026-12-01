@@ -57,7 +57,7 @@ export function documentReader(command = "lark-cli") {
       docId = data.doc_id;
       text += data.markdown;
       if (!data.has_more) {
-        if (data.next_offset !== total) throw new Error("Incomplete document page");
+        if (data.next_offset !== total || [...text].length !== total) throw new Error("Incomplete document page");
         return text;
       }
       if (!Number.isSafeInteger(data.next_offset) || data.next_offset <= offset)

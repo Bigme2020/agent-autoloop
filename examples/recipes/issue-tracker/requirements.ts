@@ -4,12 +4,22 @@ type Dependencies = {
   read(url: string): Promise<string>;
   classify(child: WorkItem, source: WorkItem, text: string): Promise<unknown>;
 };
+const body = (item: WorkItem) => {
+  const description = item.description.trim();
+  const markdownLink = /^\[[^\]]*\]\(\s*(?:<([^>]+)>|([^\s)]+))(?:\s+["'][^"']*["'])?\s*\)$/.exec(description);
+  return item.titleDocumentUrl &&
+    (description === item.titleDocumentUrl ||
+      description === `<${item.titleDocumentUrl}>` ||
+      (markdownLink?.[1] ?? markdownLink?.[2]) === item.titleDocumentUrl)
+    ? ""
+    : description;
+};
 export async function assessRequirements(
   child: WorkItem,
   parents: WorkItem[],
   deps: Dependencies,
 ): Promise<"yes" | "no" | "unknown"> {
-  if (child.description.trim()) return "yes";
+  if (body(child)) return "yes";
   if (child.titleDocumentUrl?.trim()) {
     try {
       if ((await deps.read(child.titleDocumentUrl)).trim()) return "yes";
@@ -19,7 +29,7 @@ export async function assessRequirements(
   }
   let unknown = false;
   for (const source of parents) {
-    const documents = [source.description];
+    const documents = [body(source)];
     if (source.titleDocumentUrl?.trim()) {
       try {
         documents.push(await deps.read(source.titleDocumentUrl));

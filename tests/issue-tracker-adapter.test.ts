@@ -58,6 +58,27 @@ test("reads a complete page saved by the adapter output guard", async () => {
   }
 });
 
+test("accepts a null terminal page offset", async () => {
+  const tracker = trackerFromEvents({
+    emit(_name, request) {
+      request.result = Promise.resolve({
+        ok: true,
+        result: {
+          details: {
+            mcpResult: {
+              structuredContent: {
+                metadata: { page: { offset: 0, total: 0, nextOffset: null } },
+                data: { items: [], treeItems: [] },
+              },
+            },
+          },
+        },
+      });
+    },
+  });
+  assert.equal((await tracker.search(0)).metadata.page.nextOffset, null);
+});
+
 test("refuses omitted output", async () => {
   const tracker = trackerFromEvents({
     emit(_name, request) {

@@ -84,7 +84,7 @@ export function trackerFromEvents(events: Events): Tracker {
       if (
         typeof page.offset !== "number" ||
         typeof page.total !== "number" ||
-        typeof page.nextOffset !== "number" ||
+        !(page.nextOffset === null || typeof page.nextOffset === "number") ||
         !Array.isArray(data.items) ||
         !Array.isArray(data.treeItems)
       )

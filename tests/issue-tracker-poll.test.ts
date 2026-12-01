@@ -1,7 +1,7 @@
 // Failure modes: incomplete pages create a false baseline, old work is dispatched, retries duplicate a job,
 // or a changed owner is dispatched without rereading the item and its root.
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -53,6 +53,152 @@ test("complete baseline, later first eligibility and replays use stable events a
     );
     assert.ok(calls.includes("later"));
     assert.deepEqual((await poll(tracker, pilot, path)).events, first.events);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("pending work is not replayed after reassignment", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-poll-"));
+  try {
+    let current = item("root");
+    const tracker: Tracker = {
+      async search() {
+        return {
+          metadata: { page: { offset: 0, total: 1, nextOffset: null } },
+          data: { items: [current], treeItems: [current] },
+        };
+      },
+      async detail() {
+        return { data: current };
+      },
+    };
+    const path = join(dir, "state.json");
+    await poll(tracker, pilot, path);
+    current = { ...current, ownerId: "me" };
+    assert.equal((await poll(tracker, pilot, path)).events.length, 1);
+    current = { ...current, ownerId: "other" };
+    const before = JSON.parse(readFileSync(path, "utf8"));
+    before.attempted = [before.events[0].id];
+    writeFileSync(path, JSON.stringify(before));
+    assert.equal((await poll(tracker, pilot, path)).blocked, true);
+    const state = JSON.parse(readFileSync(path, "utf8"));
+    assert.deepEqual(state.quarantined, [state.events[0].id]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("pending parent work is blocked if its descendant scope changes", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-poll-"));
+  try {
+    let root = item("root");
+    let child = item("child", { type: "TASK", rootId: "root", parentId: "root", categoryId: null, ownerId: "other" });
+    const tracker: Tracker = {
+      async search() {
+        return {
+          metadata: { page: { offset: 0, total: 1, nextOffset: null } },
+          data: { items: [root], treeItems: [root, child] },
+        };
+      },
+      async detail(id) {
+        return { data: id === "root" ? root : child };
+      },
+    };
+    const path = join(dir, "state.json");
+    await poll(tracker, pilot, path);
+    root = { ...root, ownerId: "me" };
+    assert.equal((await poll(tracker, pilot, path)).events.length, 1);
+    child = { ...child, ownerId: "me" };
+    const before = JSON.parse(readFileSync(path, "utf8"));
+    before.attempted = [before.events[0].id];
+    writeFileSync(path, JSON.stringify(before));
+    assert.equal((await poll(tracker, pilot, path)).blocked, true);
+    const state = JSON.parse(readFileSync(path, "utf8"));
+    assert.deepEqual(state.quarantined, [state.events[0].id]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a changed event that was never sent releases its scope for eligible descendants", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-poll-"));
+  try {
+    let root = item("root");
+    let child = item("child", { type: "TASK", rootId: "root", parentId: "root", categoryId: null, ownerId: null });
+    const tracker: Tracker = {
+      async search() {
+        return {
+          metadata: { page: { offset: 0, total: 1, nextOffset: null } },
+          data: { items: [root], treeItems: [root, child] },
+        };
+      },
+      async detail(id) {
+        return { data: id === "root" ? root : child };
+      },
+    };
+    const path = join(dir, "state.json");
+    await poll(tracker, pilot, path);
+    root = { ...root, ownerId: "me" };
+    assert.equal((await poll(tracker, pilot, path)).events[0].subject, "root");
+    child = { ...child, ownerId: "me" };
+    const result = await poll(tracker, pilot, path);
+    assert.equal(result.blocked, false);
+    assert.deepEqual(
+      result.events.map((event) => event.subject),
+      ["child"],
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("an unreadable item does not block other work and is not reread while its question is open", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-poll-"));
+  try {
+    let roots = [item("blocked"), item("valid")];
+    let reads = 0;
+    const tracker: Tracker = {
+      async search(offset) {
+        return {
+          metadata: {
+            page: { offset, total: roots.length, nextOffset: offset + 1 === roots.length ? null : offset + 1 },
+          },
+          data: { items: [roots[offset]], treeItems: [roots[offset]] },
+        };
+      },
+      async detail(id) {
+        return { data: roots.find((row) => row.id === id)! };
+      },
+    };
+    const assess = async (row: WorkItem) => {
+      if (row.id === "blocked") {
+        reads++;
+        return "unknown" as const;
+      }
+      return "yes" as const;
+    };
+    const path = join(dir, "state.json");
+    await poll(tracker, pilot, path, assess);
+    roots = roots.map((row) => ({ ...row, ownerId: "me" }));
+    const first = await poll(tracker, pilot, path, assess);
+    assert.equal(first.blocked, true);
+    assert.deepEqual(
+      first.events.map((event) => event.subject),
+      ["valid"],
+    );
+    const before = reads;
+    const next = await poll(tracker, pilot, path, assess, true);
+    assert.equal(reads, before);
+    assert.deepEqual(
+      next.events.map((event) => event.subject),
+      ["valid"],
+    );
+    roots = roots.map((row) => (row.id === "blocked" ? { ...row, ownerId: "other" } : row));
+    await poll(tracker, pilot, path, assess, true);
+    roots = roots.map((row) => (row.id === "blocked" ? { ...row, ownerId: "me" } : row));
+    await poll(tracker, pilot, path, assess, true);
+    assert.equal(reads, before);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -145,12 +291,46 @@ test("accepted descendants prevent later overlapping parent dispatch", async () 
       (await poll(tracker, pilot, path)).events.map((event) => event.subject),
       ["child"],
     );
+    const acknowledged = JSON.parse(readFileSync(path, "utf8"));
+    acknowledged.accepted.push("child");
+    acknowledged.events = [];
+    writeFileSync(path, JSON.stringify(acknowledged));
     root = { ...root, ownerId: "me" };
     child = { ...child, status: "COMPLETED" };
-    assert.deepEqual(
-      (await poll(tracker, pilot, path)).events.map((event) => event.subject),
-      ["child"],
-    );
+    assert.deepEqual((await poll(tracker, pilot, path)).events, []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a child newly eligible in detail blocks its parent until the next complete scan", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-poll-"));
+  try {
+    let root = item("root");
+    let liveChild = item("child", {
+      type: "TASK",
+      rootId: "root",
+      parentId: "root",
+      categoryId: null,
+      ownerId: "other",
+    });
+    const staleChild = liveChild;
+    const tracker: Tracker = {
+      async search() {
+        return {
+          metadata: { page: { offset: 0, total: 1, nextOffset: null } },
+          data: { items: [root], treeItems: [root, staleChild] },
+        };
+      },
+      async detail(id) {
+        return { data: id === "root" ? root : liveChild };
+      },
+    };
+    const path = join(dir, "state.json");
+    await poll(tracker, pilot, path);
+    root = { ...root, ownerId: "me" };
+    liveChild = { ...liveChild, ownerId: "me" };
+    assert.deepEqual((await poll(tracker, pilot, path)).events, []);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -211,10 +391,14 @@ test("a parent excludes a coworker's child from its covered range", async () => 
       (await poll(tracker, pilot, path)).events.map((event) => event.subject),
       ["root"],
     );
+    const acknowledged = JSON.parse(readFileSync(path, "utf8"));
+    acknowledged.accepted.push("root");
+    acknowledged.events = [];
+    writeFileSync(path, JSON.stringify(acknowledged));
     child = { ...child, ownerId: "me" };
     assert.deepEqual(
       (await poll(tracker, pilot, path)).events.map((event) => event.subject),
-      ["root", "child"],
+      ["child"],
     );
   } finally {
     rmSync(dir, { recursive: true, force: true });

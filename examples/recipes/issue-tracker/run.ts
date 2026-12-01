@@ -1,6 +1,10 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { readMessage } from "../../../worker/contract.ts";
+import { lockState } from "./lock.ts";
 import { publishPending } from "./publish.ts";
 
 const keyFile = process.env.ISSUE_TRACKER_SOURCE_KEY_FILE;
@@ -11,24 +15,53 @@ const key = readFileSync(keyFile, "utf8").trim();
 if (!key) throw new Error("Missing issue tracker source key");
 const environment = { ...process.env };
 delete environment.ISSUE_TRACKER_SOURCE_KEY_FILE;
-const run = spawnSync(
-  process.env.ISSUE_TRACKER_PI ?? "pi",
-  [
-    "--no-extensions",
-    "--no-skills",
-    "--no-prompt-templates",
-    "--no-context-files",
-    "--no-session",
-    "--no-tools",
-    "-e",
-    adapter,
-    "-e",
-    fileURLToPath(new URL("extension.ts", import.meta.url)),
-    "--mode",
-    "rpc",
-  ],
-  { encoding: "utf8", env: environment, timeout: 300_000, maxBuffer: 1024 * 1024 },
-);
-if (run.error || run.status !== 0) throw new Error("Issue tracker collection failed");
-if (existsSync("issue-tracker-state.json")) await publishPending(url, key, "issue-tracker-state.json");
-process.stdout.write(run.stdout);
+const unlock = lockState("issue-tracker-state.json");
+let receiptDir: string | undefined;
+try {
+  receiptDir = mkdtempSync(join(tmpdir(), "issue-tracker-receipt-"));
+  const receiptPath = join(receiptDir, "receipt.txt");
+  environment.ISSUE_TRACKER_RECEIPT_FILE = receiptPath;
+  const run = spawnSync(
+    process.env.ISSUE_TRACKER_PI ?? "pi",
+    [
+      "--no-extensions",
+      "--no-skills",
+      "--no-prompt-templates",
+      "--no-context-files",
+      "--no-session",
+      "--no-tools",
+      "-e",
+      adapter,
+      "-e",
+      fileURLToPath(new URL("extension.ts", import.meta.url)),
+      "--mode",
+      "rpc",
+    ],
+    { encoding: "utf8", env: environment, timeout: 300_000, maxBuffer: 1024 * 1024 },
+  );
+  if (run.error || run.status !== 0) throw new Error("Issue tracker collection failed");
+  let receipt = readFileSync(receiptPath, "utf8");
+  const message = readMessage(receipt);
+  if (message.problem || message.outcome === "failed") throw new Error("Invalid issue tracker collection receipt");
+  const asks = message.receipt?.ask;
+  const materialOnly =
+    Array.isArray(asks) && asks.every((ask) => ask && typeof ask === "object" && ask.key === "issue-material");
+  if (message.outcome !== "nothing" && (!asks || materialOnly) && existsSync("issue-tracker-state.json")) {
+    const unrouted = await publishPending(url, key, "issue-tracker-state.json");
+    if (unrouted) {
+      const routeQuestion = {
+        key: "issue-route",
+        title: "请检查工作项派单规则",
+        text: "有工作项已记录，但没有匹配的接收规则。请检查规则并人工处理这条记录。",
+        options: ["已处理", "稍后处理"],
+        recommend: 0,
+        about: "先核对中台事件和规则；已记录的事件不会因重发而重新派单。",
+      };
+      receipt = `待你处理：请检查工作项派单规则\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ...message.receipt, ask: [...(Array.isArray(asks) ? asks : []), routeQuestion] })}\n\`\`\`\n`;
+    }
+  }
+  process.stdout.write(receipt);
+} finally {
+  if (receiptDir) rmSync(receiptDir, { recursive: true, force: true });
+  unlock();
+}

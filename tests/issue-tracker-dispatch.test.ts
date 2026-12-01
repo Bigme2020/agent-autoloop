@@ -1,12 +1,12 @@
 // Failure modes: a qualified item is emitted but never reaches a worker, or its coworker exclusions
 // and unassigned range are lost while crossing the real hub protocol.
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { spawn } from "node:child_process";
+import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { setup } from "./helpers.ts";
-import { poll, type Tracker } from "../examples/recipes/issue-tracker/poll.ts";
-import { publishPending } from "../examples/recipes/issue-tracker/publish.ts";
 import { hubClient } from "../protocol/client.ts";
 import { parseRules } from "../protocol/rules.ts";
 import type { WorkItem } from "../examples/recipes/issue-tracker/eligibility.ts";
@@ -72,28 +72,55 @@ test("fake tracker to source endpoint to real worker carries exact scoped work",
   let current = root("other");
   const other = child("colleague", "other");
   const open = child("open", null);
-  const tracker: Tracker = {
-    async search() {
-      return {
-        metadata: { page: { offset: 0, total: 1, nextOffset: 1 } },
-        data: { items: [current], treeItems: [current, other, open] },
-      };
-    },
-    async detail(id) {
-      return { data: id === "root" ? current : id === "colleague" ? other : open };
-    },
-  };
-  const path = join(home, "state.json");
-  await poll(tracker, { categoryId: "avatar", memberId: "me" }, path);
+  const secondRoot = { ...root("other"), id: "second", rootId: "second" };
+  const fakePi = join(home, "fake-pi.mjs");
+  writeFileSync(
+    fakePi,
+    `#!${process.execPath}\nimport {readFileSync} from 'node:fs';\nimport extension from ${JSON.stringify(new URL("../examples/recipes/issue-tracker/extension.ts", import.meta.url).href)};\nconst rows = JSON.parse(readFileSync('tracker.json','utf8'));\nlet start; extension({events:{emit(_event, request) { const offset = request.args.metadata?.page.offset; const page = request.tool === 'issue_tracker_search' ? {metadata:{page:{offset,total:2,nextOffset:offset===0?1:null}},data:{items:[rows[offset===0?0:3]],treeItems:rows}} : {data:rows.find(row => row.id === request.args.data.target.id)}; request.result=Promise.resolve({ok:true,result:{details:{mcpResult:{structuredContent:page}}}}); }},on(_name, callback){start=callback}}); await start({}, {shutdown(){}});\n`,
+  );
+  chmodSync(fakePi, 0o700);
+  writeFileSync(
+    join(home, "issue-tracker.json"),
+    JSON.stringify({ categoryId: "avatar", memberId: "me", classifierModel: "fake" }),
+  );
+  const keyFile = join(home, "source.key");
+  writeFileSync(keyFile, sourceKey, { mode: 0o600 });
+  async function collect() {
+    writeFileSync(join(home, "tracker.json"), JSON.stringify([current, other, open, secondRoot]));
+    const result = await new Promise<{ code: number | null; stderr: string }>((resolve) => {
+      const child = spawn(process.execPath, [join(import.meta.dirname, "../examples/recipes/issue-tracker/run.ts")], {
+        cwd: home,
+        env: {
+          ...process.env,
+          ISSUE_TRACKER_PI: fakePi,
+          ISSUE_TRACKER_ADAPTER_EXTENSION: "/fake/adapter.ts",
+          ISSUE_TRACKER_HUB_URL: url,
+          ISSUE_TRACKER_SOURCE_KEY_FILE: keyFile,
+        },
+        stdio: ["ignore", "ignore", "pipe"],
+      });
+      let stderr = "";
+      child.stderr.on("data", (data) => {
+        stderr += data;
+      });
+      child.on("close", (code) => resolve({ code, stderr }));
+    });
+    assert.equal(result.code, 0, result.stderr);
+  }
+  await collect();
   current = root("me");
-  await poll(tracker, { categoryId: "avatar", memberId: "me" }, path);
-  await publishPending(url, sourceKey, path);
+  await collect();
+  await collect();
+  const state = JSON.parse(readFileSync(join(home, "issue-tracker-state.json"), "utf8"));
+  assert.deepEqual(state.accepted, ["root"]);
   const worker = createWorker({ hub: hubClient(url, workerKey), name: "w1", wait: 0 });
   await worker.tick();
   for (let i = 0; i < 100 && !existsSync(join(home, "claimed.json")); i++)
     await new Promise((resolve) => setTimeout(resolve, 20));
   assert.ok(existsSync(join(home, "claimed.json")), "fake agent did not receive a job");
   const context = JSON.parse(readFileSync(join(home, "claimed.json"), "utf8"));
+  assert.equal(context.events.length, 1);
+  assert.equal(context.events[0].id, createHash("sha256").update("issue-tracker:root").digest("hex"));
   assert.deepEqual(JSON.parse(context.events[0].detail), {
     id: "root",
     title: "Root",

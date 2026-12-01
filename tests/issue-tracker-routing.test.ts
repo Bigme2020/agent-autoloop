@@ -1,0 +1,74 @@
+// Failure mode: a routing problem hides an unrelated question that needs the owner.
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { readMessage } from "../worker/contract.ts";
+
+test("a routing problem preserves the material question and adds its own", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-route-"));
+  const pi = join(dir, "pi");
+  const material = {
+    key: "issue-material",
+    title: "请恢复工作项资料读取",
+    text: "请恢复访问。",
+    options: ["已恢复", "稍后处理"],
+    recommend: 0,
+    about: "恢复访问后继续。",
+  };
+  const receipt = `待你处理：恢复读取\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [material] })}\n\`\`\`\n`;
+  writeFileSync(
+    pi,
+    `#!${process.execPath}\nrequire('node:fs').writeFileSync(process.env.ISSUE_TRACKER_RECEIPT_FILE, ${JSON.stringify(receipt)});`,
+    { mode: 0o700 },
+  );
+  const server = createServer((_req, res) => {
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ event: 1, duplicate: false, routed: [] }));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    writeFileSync(join(dir, "source.key"), "fake", { mode: 0o600 });
+    writeFileSync(
+      join(dir, "issue-tracker-state.json"),
+      JSON.stringify({
+        accepted: [],
+        ancestry: {},
+        events: [{ id: "one", type: "issue.ready", subject: "one", summary: "ready", detail: '{"id":"one"}' }],
+      }),
+    );
+    const result = await new Promise<{ code: number | null; stdout: string }>((resolve) => {
+      const child = spawn(process.execPath, [join(import.meta.dirname, "../examples/recipes/issue-tracker/run.ts")], {
+        cwd: dir,
+        env: {
+          ...process.env,
+          ISSUE_TRACKER_PI: pi,
+          ISSUE_TRACKER_ADAPTER_EXTENSION: "/fake/adapter",
+          ISSUE_TRACKER_HUB_URL: `http://127.0.0.1:${address.port}`,
+          ISSUE_TRACKER_SOURCE_KEY_FILE: join(dir, "source.key"),
+        },
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      let stdout = "";
+      child.stdout.on("data", (data) => {
+        stdout += data;
+      });
+      child.on("close", (code) => resolve({ code, stdout }));
+    });
+    assert.equal(result.code, 0);
+    const asks = readMessage(result.stdout).receipt?.ask as { key: string }[];
+    assert.deepEqual(
+      asks.map((ask) => ask.key),
+      ["issue-material", "issue-route"],
+    );
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

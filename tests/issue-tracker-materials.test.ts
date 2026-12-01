@@ -33,7 +33,7 @@ test("document reader accepts only complete user-scoped pages", async () => {
     const good = command(
       dir,
       "good",
-      `const args=process.argv; const offset=Number(args[args.indexOf('--offset')+1]); console.log(JSON.stringify({ok:true,identity:'user',data:{doc_id:'doc',markdown:offset===0?'Pre':'view',has_more:offset===0,offset,next_offset:offset===0?200:311,total_length:311}}))`,
+      `const args=process.argv; const offset=Number(args[args.indexOf('--offset')+1]); console.log(JSON.stringify({ok:true,identity:'user',data:{doc_id:'doc',markdown:offset===0?'甲'.repeat(200):'乙'.repeat(111),has_more:offset===0,offset,next_offset:offset===0?200:311,total_length:311}}))`,
     );
     const partial = command(
       dir,
@@ -45,7 +45,13 @@ test("document reader accepts only complete user-scoped pages", async () => {
       "premature",
       `console.log(JSON.stringify({ok:true,identity:'user',data:{doc_id:'doc',markdown:'Preview',has_more:false,offset:0,next_offset:200,total_length:311}}))`,
     );
-    assert.equal(await documentReader(good)("https://example.com/doc"), "Preview");
+    const truncated = command(
+      dir,
+      "truncated",
+      `console.log(JSON.stringify({ok:true,identity:'user',data:{doc_id:'doc',markdown:'Preview',has_more:false,offset:0,next_offset:311,total_length:311}}))`,
+    );
+    assert.equal(await documentReader(good)("https://example.com/doc"), "甲".repeat(200) + "乙".repeat(111));
+    await assert.rejects(documentReader(truncated)("https://example.com/doc"));
     await assert.rejects(documentReader(partial)("https://example.com/doc"));
     await assert.rejects(documentReader(premature)("https://example.com/doc"));
   } finally {

@@ -46,6 +46,28 @@ test("accepts only child-bound coverage supported by a verbatim excerpt", async 
     "unknown",
   );
 });
+test("a description containing only its title document link requires reading that document", async () => {
+  const url = "https://example.com/doc";
+  for (const description of [
+    url,
+    `<${url}>`,
+    `[Document](${url})`,
+    `[Document](<${url}>)`,
+    `[Document](${url} "title")`,
+    `[Document](<${url}> "title")`,
+  ]) {
+    assert.equal(
+      await assessRequirements({ ...child, description, titleDocumentUrl: url }, [], {
+        read: async () => {
+          throw new Error("offline");
+        },
+        classify: async () => null,
+      }),
+      "unknown",
+    );
+  }
+});
+
 test("a blank child document can fall back to explicit parent requirements", async () => {
   const result = await assessRequirements({ ...child, titleDocumentUrl: "https://example.com/doc" }, [parent], {
     read: async () => " ",
