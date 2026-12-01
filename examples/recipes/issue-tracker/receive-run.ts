@@ -50,6 +50,13 @@ try {
           cwd: pending.cwd,
           openCommand: pending.openCommand,
         });
+        const sessionPath = join(
+          stateDir,
+          `${createHash("sha256").update(pending.itemId).digest("hex")}.alignment.json`,
+        );
+        const sessionTemp = `${sessionPath}.${process.pid}.tmp`;
+        writeFileSync(sessionTemp, JSON.stringify({ path: pending.cwd, entry: target }), { mode: 0o600 });
+        renameSync(sessionTemp, sessionPath);
         notifyAlignment(cmux, target);
         rmSync(notificationPath, { force: true });
       } catch {
@@ -274,7 +281,7 @@ try {
             about: `${reference}\n${typeof entry.about === "string" ? entry.about.slice(0, 3800) : "核对资料后继续需求对齐。"}`,
           };
         });
-        const finalReceipt = `${parsed.outcome === "nothing" ? `没事可做：${parsed.summary}` : parsed.summary || "待你处理：请确认需求范围"}\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ...receipt, ...(normalized.length ? { ask: normalized } : {}) })}\n\`\`\`\n`;
+        const finalReceipt = `${parsed.outcome === "nothing" ? `没事可做：${parsed.summary}` : parsed.summary || "待你处理：请确认需求范围"}\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ...receipt, ...(normalized.length ? { ask: normalized } : {}) }).replace(/`/g, "\\u0060")}\n\`\`\`\n`;
         if (resultFrom(readMessage(finalReceipt), {}).problem) throw new Error("Invalid rewritten alignment receipt");
         if (normalized.length)
           writeFileSync(

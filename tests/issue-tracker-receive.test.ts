@@ -364,13 +364,14 @@ test("only a claimed and freshly eligible item creates a persistent worktree", a
           ISSUE_TRACKER_CMUX: cmux,
           FAKE_CMUX_STATE: cmuxState,
           FAKE_PI_LOG: piLog,
-          FAKE_PI_OUTPUT: `请确认\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-material", title: "确认", text: "字".repeat(3990), options: ["是", "否"] }] })}\n\`\`\``,
+          FAKE_PI_OUTPUT: `请确认\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-material", title: "确认", text: "```" + "字".repeat(3987), options: ["是", "否"] }] }).replace(/`/g, "\\u0060")}\n\`\`\``,
         },
       },
     );
     const block = /```agent-autoloop\n([^\n]+)\n```/.exec(longQuestion.stdout);
     assert.ok(block);
     assert.ok([...JSON.parse(block[1]).ask[0].text].length <= 4000);
+    assert.match(JSON.parse(block[1]).ask[0].text, /```/);
     const result = await receive({ events: [event], answers: [] }, config, tracker);
     assert.equal(result.path, join(home, "hasaki-worktree-ABC-1-avatar"));
     assert.equal(readFileSync(join(result.path, "restored"), "utf8"), "ci --ignore-scripts");
