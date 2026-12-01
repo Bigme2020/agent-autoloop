@@ -127,19 +127,49 @@ export function alignmentEntry(options: {
     workspace = result.workspace_id;
     createdWorkspace = true;
   }
-  const surfaces = call("list-pane-surfaces", "--window", window, "--workspace", workspace).surfaces;
-  if (!Array.isArray(surfaces)) throw new Error("Missing cmux surface");
-  const selected =
-    (saved &&
+  const panes = call("list-panes", "--window", window, "--workspace", workspace).panes;
+  if (!Array.isArray(panes)) throw new Error("Missing cmux panes");
+  const surfaces = panes.flatMap((value: unknown) => {
+    const pane = object(value);
+    if (typeof pane.id !== "string") throw new Error("Invalid cmux pane");
+    const list = call("list-pane-surfaces", "--window", window, "--workspace", workspace, "--pane", pane.id).surfaces;
+    if (!Array.isArray(list)) throw new Error("Missing cmux surface");
+    return list;
+  });
+  let selected =
+    saved &&
     typeof saved === "object" &&
     "workspace" in saved &&
     saved.workspace === workspace &&
     "surface" in saved &&
     typeof saved.surface === "string"
       ? surfaces.find((row: unknown) => object(row).id === saved.surface)
-      : undefined) ??
-    surfaces.find((row: unknown) => object(row).title === "A · 需求对齐") ??
-    (createdWorkspace ? surfaces[0] : undefined);
+      : undefined;
+  if (!selected && !createdWorkspace) {
+    const expected = openCommand.replace(/\s/g, "");
+    const matching = surfaces.filter((value: unknown) => {
+      const row = object(value);
+      if (typeof row.id !== "string") return false;
+      try {
+        const text = call(
+          "read-screen",
+          "--window",
+          window,
+          "--workspace",
+          workspace,
+          "--surface",
+          row.id,
+          "--scrollback",
+        ).text;
+        return typeof text === "string" && text.replace(/\s/g, "").includes(expected);
+      } catch {
+        return false;
+      }
+    });
+    if (matching.length > 1) throw new Error("Duplicate alignment surface identity");
+    selected = matching[0];
+  }
+  if (!selected && createdWorkspace) selected = surfaces[0];
   let surface: string;
   if (selected) {
     const row = object(selected);
@@ -163,11 +193,11 @@ export function alignmentEntry(options: {
     if (typeof created.surface_id !== "string") throw new Error("Invalid cmux surface");
     surface = created.surface_id;
   }
-  call("rename-tab", "--window", window, "--workspace", workspace, "--surface", surface, "A · 需求对齐");
   const entry = { workspace, surface, session, window };
   const tmp = `${statePath}.${process.pid}.tmp`;
   writeFileSync(tmp, JSON.stringify(entry), { mode: 0o600 });
   renameSync(tmp, statePath);
+  call("rename-tab", "--window", window, "--workspace", workspace, "--surface", surface, "A · 需求对齐");
   return entry;
 }
 export function notifyAlignment(command: string, entry: Entry): void {

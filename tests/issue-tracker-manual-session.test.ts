@@ -22,6 +22,7 @@ test("manual resume uses the same lock and trusted Pi resources", () => {
     writeFileSync(
       config,
       JSON.stringify({
+        repo: dir,
         alignmentSkill: "/trusted/skill",
         alignmentTools: "read,bash,mcp",
         mcpConfig: "/trusted/mcp.json",
@@ -49,6 +50,7 @@ test("manual resume uses the same lock and trusted Pi resources", () => {
     assert.equal(spawnSync(process.execPath, args, opts).status, 0);
     assert.equal(JSON.parse(readFileSync(materials, "utf8")).tracker.fresh, true);
     const recorded = JSON.parse(readFileSync(log, "utf8"));
+    assert.ok(recorded.argv.includes("--no-approve"));
     assert.ok(recorded.argv.includes("--system-prompt"));
     assert.ok(recorded.argv.includes("--append-system-prompt"));
     assert.equal(recorded.argv[recorded.argv.indexOf("--tools") + 1], "read,bash,mcp");

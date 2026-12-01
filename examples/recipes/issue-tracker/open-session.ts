@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,7 +13,8 @@ const config = JSON.parse(readFileSync(configPath, "utf8"));
 if (
   typeof config.alignmentSkill !== "string" ||
   typeof config.alignmentTools !== "string" ||
-  typeof config.mcpConfig !== "string"
+  typeof config.mcpConfig !== "string" ||
+  typeof config.repo !== "string"
 )
   throw new Error("Invalid receiver configuration");
 const unlock = lockWorkspace(stateDir, `alignment:${itemId}`);
@@ -28,6 +29,7 @@ try {
       process.env.ISSUE_TRACKER_PI ?? "pi",
       [
         "--no-extensions",
+        "--no-approve",
         "--no-skills",
         "--no-prompt-templates",
         "--no-context-files",
@@ -47,6 +49,7 @@ try {
         "rpc",
       ],
       {
+        cwd: config.repo,
         env: { ...env, AGENT_AUTOLOOP_CONTEXT: materialPath, ISSUE_TRACKER_RECEIVER_OUTPUT: output },
         encoding: "utf8",
         timeout: 600_000,
@@ -54,7 +57,11 @@ try {
     );
     if (verify.error || verify.status !== 0) throw new Error("工作项核对失败，请恢复连接和权限后重试。");
     const result = JSON.parse(readFileSync(output, "utf8"));
-    if (result?.item?.id !== itemId || result.path !== process.cwd())
+    if (
+      result?.item?.id !== itemId ||
+      typeof result.path !== "string" ||
+      realpathSync(result.path) !== realpathSync(process.cwd())
+    )
       throw new Error("工作区或工作项不匹配，请检查后重试。");
     const context = JSON.parse(readFileSync(materialPath, "utf8"));
     const temp = `${materialPath}.${process.pid}.tmp`;
@@ -67,6 +74,7 @@ try {
     process.env.ISSUE_TRACKER_PI ?? "pi",
     [
       "--no-extensions",
+      "--no-approve",
       "--no-skills",
       "--no-prompt-templates",
       "--no-context-files",

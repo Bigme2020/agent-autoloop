@@ -37,7 +37,16 @@ try {
   const receiptsDir = join(stateDir, "receipts");
   mkdirSync(receiptsDir, { recursive: true, mode: 0o700 });
   const receiptPath = join(receiptsDir, `${turnKey}.txt`);
+  const notificationPath = `${receiptPath}.notify`;
   if (existsSync(receiptPath)) {
+    if (existsSync(notificationPath)) {
+      try {
+        notifyAlignment(cmux, JSON.parse(readFileSync(notificationPath, "utf8")));
+        rmSync(notificationPath, { force: true });
+      } catch {
+        process.stderr.write("issue receiver: cmux notification failed\n");
+      }
+    }
     process.stdout.write(readFileSync(receiptPath, "utf8"));
   } else {
     if (!adapter || !configPath) throw new Error("Missing receiver configuration");
@@ -89,6 +98,7 @@ try {
       pi,
       [
         "--no-extensions",
+        "--no-approve",
         "--no-skills",
         "--no-prompt-templates",
         "--no-context-files",
@@ -143,6 +153,7 @@ try {
         pi,
         [
           "--no-extensions",
+          "--no-approve",
           "--no-skills",
           "--no-prompt-templates",
           "--no-context-files",
@@ -176,13 +187,15 @@ try {
         },
       );
       if (agent.error || agent.status !== 0) throw new Error("Alignment session failed");
-      let parsed = readMessage(agent.stdout);
+      const originalMessage = readMessage(agent.stdout);
+      let parsed = originalMessage;
       let problem = resultFrom(parsed, {}).problem;
       for (let attempt = 0; problem && attempt < 2; attempt++) {
         const repaired = spawnSync(
           pi,
           [
             "--no-extensions",
+            "--no-approve",
             "--no-skills",
             "--no-prompt-templates",
             "--no-context-files",
@@ -200,17 +213,24 @@ try {
           ],
           { cwd: result.path, env, encoding: "utf8", timeout: 600_000, maxBuffer: 4 * 1024 * 1024 },
         );
-        if (repaired.error || repaired.status !== 0) break;
-        parsed = readMessage(repaired.stdout);
+        if (repaired.error || repaired.status !== 0 || !repaired.stdout.trim()) break;
+        const revised = readMessage(repaired.stdout);
+        if (revised.outcome === "failed" && originalMessage.outcome !== "failed") break;
+        parsed = revised;
         problem = resultFrom(parsed, {}).problem;
       }
       if (problem) {
         parsed = {
-          outcome: "done",
-          summary: "本轮回执无法读取，请打开会话核对",
+          ...originalMessage,
           receipt: { notice: [{ title: "请核对需求对齐会话", text: `回执无法读取，请打开会话核对：${openCommand}` }] },
         };
       }
+      parsed = {
+        ...parsed,
+        outcome: originalMessage.outcome,
+        summary: originalMessage.summary,
+        error: originalMessage.error,
+      };
       if (parsed.outcome === "failed") {
         process.stdout.write(`没跑成：${parsed.error ?? "请稍后重试"}\n`);
       } else {
@@ -228,6 +248,7 @@ try {
           };
         });
         const finalReceipt = `${parsed.outcome === "nothing" ? `没事可做：${parsed.summary}` : parsed.summary || "待你处理：请确认需求范围"}\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ...receipt, ...(normalized.length ? { ask: normalized } : {}) })}\n\`\`\`\n`;
+        if (normalized.length) writeFileSync(notificationPath, JSON.stringify(entry), { mode: 0o600 });
         const temporary = `${receiptPath}.${process.pid}.tmp`;
         writeFileSync(temporary, finalReceipt, { mode: 0o600 });
         renameSync(temporary, receiptPath);
@@ -247,6 +268,7 @@ try {
         if (normalized.length) {
           try {
             notifyAlignment(cmux, entry);
+            rmSync(notificationPath, { force: true });
           } catch {
             process.stderr.write("issue receiver: cmux notification failed\n");
           }

@@ -1,10 +1,12 @@
 // Failure modes: an unclaimed, stale, or reassigned tracker item creates a worktree; retries lose changes.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { workspaceStateDir } from "../examples/recipes/issue-tracker/workspace.ts";
 import { receive } from "../examples/recipes/issue-tracker/receive.ts";
 import type { WorkItem } from "../examples/recipes/issue-tracker/eligibility.ts";
 
@@ -95,7 +97,7 @@ test("only a claimed and freshly eligible item creates a persistent worktree", a
     const pi = join(home, "fake-pi.mjs");
     writeFileSync(
       pi,
-      `#!${process.execPath}\nimport {readFileSync,appendFileSync} from 'node:fs';\nimport extension from ${JSON.stringify(new URL("../examples/recipes/issue-tracker/receive-extension.ts", import.meta.url).href)};\nif(!process.argv.includes('rpc')) { appendFileSync(process.env.FAKE_PI_LOG,JSON.stringify(process.argv)+'\\n'); console.log(process.env.FAKE_PI_OUTPUT ?? '范围已整理\\n\\n\\x60\\x60\\x60agent-autoloop\\n{"ask":[{"key":"issue-material","title":"请确认","text":"核对范围","options":["继续","稍后"]}]}\\n\\x60\\x60\\x60'); } else { const item=JSON.parse(readFileSync(process.env.FAKE_ITEM,'utf8')); let start; extension({events:{emit(_name,r){const offset=r.args.metadata?.page.offset; const body=r.tool==='issue_tracker_search'?{metadata:{page:{offset,total:1,nextOffset:null}},data:{items:[item],treeItems:[item]}}:{data:item}; r.result=Promise.resolve({ok:true,result:{details:{mcpResult:{structuredContent:body}}}})}},on(_name,fn){start=fn}}); await start({}, {shutdown(){}}); }`,
+      `#!${process.execPath}\nimport {readFileSync,appendFileSync} from 'node:fs';\nimport extension from ${JSON.stringify(new URL("../examples/recipes/issue-tracker/receive-extension.ts", import.meta.url).href)};\nif(!process.argv.includes('rpc')) { appendFileSync(process.env.FAKE_PI_LOG,JSON.stringify(process.argv)+'\\n'); console.log(process.env.FAKE_REPAIR_EMPTY && process.argv.includes('--no-tools') ? '' : process.env.FAKE_PI_OUTPUT ?? '范围已整理\\n\\n\\x60\\x60\\x60agent-autoloop\\n{"ask":[{"key":"issue-material","title":"请确认","text":"核对范围","options":["继续","稍后"]}]}\\n\\x60\\x60\\x60'); } else { const item=JSON.parse(readFileSync(process.env.FAKE_ITEM,'utf8')); let start; extension({events:{emit(_name,r){const offset=r.args.metadata?.page.offset; const body=r.tool==='issue_tracker_search'?{metadata:{page:{offset,total:1,nextOffset:null}},data:{items:[item],treeItems:[item]}}:{data:item}; r.result=Promise.resolve({ok:true,result:{details:{mcpResult:{structuredContent:body}}}})}},on(_name,fn){start=fn}}); await start({}, {shutdown(){}}); }`,
       { mode: 0o700 },
     );
     const cmux = join(home, "cmux");
@@ -103,7 +105,7 @@ test("only a claimed and freshly eligible item creates a persistent worktree", a
     const piLog = join(home, "pi.log");
     writeFileSync(
       cmux,
-      `#!${process.execPath}\nimport fs from 'node:fs'; const p=process.env.FAKE_CMUX_STATE; const s=fs.existsSync(p)?JSON.parse(fs.readFileSync(p)):{workspaces:[],calls:[]}; const a=process.argv.slice(2); s.calls.push(a); let out={}; if(a.includes('workspace-group')) out={group:{id:'group-1'}}; else if(a.includes('list-windows')) out=[{id:'window-1',key:true}]; else if(a.includes('list-workspaces')) out={workspaces:s.workspaces}; else if(a.includes('new-workspace')) {s.workspaces=[{id:'workspace-1',description:a[a.indexOf('--description')+1]}]; out={workspace_id:'workspace-1'};} else if(a.includes('list-pane-surfaces')) out={surfaces:[{id:'surface-1'}]}; fs.writeFileSync(p,JSON.stringify(s)); if(a.includes('notify') && process.env.FAKE_FAIL_NOTIFY) process.exit(2); console.log(a.includes('ping')?'PONG':JSON.stringify(out));`,
+      `#!${process.execPath}\nimport fs from 'node:fs'; const p=process.env.FAKE_CMUX_STATE; const s=fs.existsSync(p)?JSON.parse(fs.readFileSync(p)):{workspaces:[],calls:[]}; const a=process.argv.slice(2); s.calls.push(a); let out={}; if(a.includes('workspace-group')) out={group:{id:'group-1'}}; else if(a.includes('list-windows')) out=[{id:'window-1',key:true}]; else if(a.includes('list-workspaces')) out={workspaces:s.workspaces}; else if(a.includes('new-workspace')) {s.workspaces=[{id:'workspace-1',description:a[a.indexOf('--description')+1]}]; out={workspace_id:'workspace-1'};} else if(a.includes('list-panes')) out={panes:[{id:'pane-1'}]}; else if(a.includes('list-pane-surfaces')) out={surfaces:[{id:'surface-1'}]}; fs.writeFileSync(p,JSON.stringify(s)); if(a.includes('notify') && process.env.FAKE_FAIL_NOTIFY) process.exit(2); console.log(a.includes('ping')?'PONG':JSON.stringify(out));`,
       { mode: 0o700 },
     );
     const contextPath = join(home, "context.json"),
@@ -163,7 +165,31 @@ test("only a claimed and freshly eligible item creates a persistent worktree", a
     assert.equal(readFileSync(piLog, "utf8").trim().split("\n").length, 1);
     assert.equal(
       JSON.parse(readFileSync(cmuxState, "utf8")).calls.filter((args: string[]) => args.includes("notify")).length,
-      1,
+      2,
+    );
+    const replayAgain = spawnSync(
+      process.execPath,
+      [join(import.meta.dirname, "../examples/recipes/issue-tracker/receive-run.ts")],
+      {
+        cwd: repo,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          ISSUE_TRACKER_PI: pi,
+          ISSUE_TRACKER_ADAPTER_EXTENSION: "/fake/adapter",
+          ISSUE_TRACKER_RECEIVER_CONFIG: configPath,
+          AGENT_AUTOLOOP_CONTEXT: contextPath,
+          FAKE_ITEM: itemPath,
+          ISSUE_TRACKER_CMUX: cmux,
+          FAKE_CMUX_STATE: cmuxState,
+          FAKE_PI_LOG: piLog,
+        },
+      },
+    );
+    assert.equal(replayAgain.stdout, run.stdout);
+    assert.equal(
+      JSON.parse(readFileSync(cmuxState, "utf8")).calls.filter((args: string[]) => args.includes("notify")).length,
+      2,
     );
     writeFileSync(contextPath, JSON.stringify({ events: [], answers: [{ about: reference, choice: 0 }] }));
     writeFileSync(itemPath, JSON.stringify({ ...item, ownerId: "other" }));
@@ -219,6 +245,35 @@ test("only a claimed and freshly eligible item creates a persistent worktree", a
       piCalls[0][piCalls[0].indexOf("--session-id") + 1],
       piCalls[1][piCalls[1].indexOf("--session-id") + 1],
     );
+    const stateDir = workspaceStateDir(repo);
+    const saved = JSON.parse(
+      readFileSync(join(stateDir, `${createHash("sha256").update("ABC-1").digest("hex")}.alignment.json`), "utf8"),
+    );
+    const manual = spawnSync(
+      process.execPath,
+      [
+        join(import.meta.dirname, "../examples/recipes/issue-tracker/open-session.ts"),
+        configPath,
+        "/fake/adapter",
+        stateDir,
+        "ABC-1",
+        saved.entry.session,
+        join(stateDir, "sessions"),
+      ],
+      {
+        cwd: saved.path,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          ISSUE_TRACKER_PI: pi,
+          ISSUE_TRACKER_ADAPTER_EXTENSION: "/fake/adapter",
+          ISSUE_TRACKER_RECEIVER_CONFIG: configPath,
+          FAKE_ITEM: itemPath,
+          FAKE_PI_LOG: piLog,
+        },
+      },
+    );
+    assert.equal(manual.status, 0, manual.stderr);
     const cmuxCalls = JSON.parse(readFileSync(cmuxState, "utf8")).calls;
     assert.equal(cmuxCalls.filter((args: string[]) => args.includes("new-workspace")).length, 1);
     assert.ok(cmuxCalls.some((args: string[]) => args.includes("notify") && args.includes("surface-1")));
@@ -245,6 +300,30 @@ test("only a claimed and freshly eligible item creates a persistent worktree", a
     );
     assert.match(nothing.stdout, /^没事可做：已经确认/);
     assert.doesNotMatch(nothing.stdout, /"ask"/);
+    writeFileSync(contextPath, JSON.stringify({ events: [{ ...event, id: "receipt-broken" }], answers: [] }));
+    const malformed = spawnSync(
+      process.execPath,
+      [join(import.meta.dirname, "../examples/recipes/issue-tracker/receive-run.ts")],
+      {
+        cwd: repo,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          ISSUE_TRACKER_PI: pi,
+          ISSUE_TRACKER_ADAPTER_EXTENSION: "/fake/adapter",
+          ISSUE_TRACKER_RECEIVER_CONFIG: configPath,
+          AGENT_AUTOLOOP_CONTEXT: contextPath,
+          FAKE_ITEM: itemPath,
+          ISSUE_TRACKER_CMUX: cmux,
+          FAKE_CMUX_STATE: cmuxState,
+          FAKE_PI_LOG: piLog,
+          FAKE_PI_OUTPUT: "范围已整理\n```agent-autoloop\n{\n```",
+          FAKE_REPAIR_EMPTY: "1",
+        },
+      },
+    );
+    assert.match(malformed.stdout, /^范围已整理/);
+    assert.match(malformed.stdout, /回执无法读取/);
     const result = await receive({ events: [event], answers: [] }, config, tracker);
     assert.equal(result.path, join(home, "hasaki-worktree-ABC-1-avatar"));
     assert.equal(readFileSync(join(result.path, "restored"), "utf8"), "ci --ignore-scripts");
