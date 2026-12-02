@@ -82,6 +82,9 @@ test("only a claimed and freshly eligible item creates a persistent worktree", a
       classifierModel: "fake",
       alignmentSkill: "/fake/grill/SKILL.md",
       alignmentTools: "read,bash,mcp",
+      alignmentMcpConfig: "/fake/narrow.json",
+      alignmentSessionDir: home,
+      developmentLauncher: join(home, "fake-launcher"),
       mcpConfig: "/fake/mcp.json",
     };
     await assert.rejects(receive({ events: [], answers: [] }, config, tracker));
@@ -94,6 +97,11 @@ test("only a claimed and freshly eligible item creates a persistent worktree", a
     await assert.rejects(receive({ events: [event], answers: [] }, config, tracker), /tree changed/i);
     assert.equal(existsSync(join(home, "hasaki-worktree-ABC-1-avatar")), false);
     race = false;
+    writeFileSync(
+      join(home, "fake-launcher"),
+      `#!${process.execPath}\nconst fs=require('node:fs'), cp=require('node:child_process'); const p=${JSON.stringify(join(home, "control.json"))}; const extra=fs.existsSync(p)?JSON.parse(fs.readFileSync(p)):{}; const r=cp.spawnSync(process.argv[3],process.argv.slice(4),{stdio:['inherit','inherit','inherit',process.argv.includes('--no-tools')?'ignore':3],env:{...process.env,...extra,FAKE_PI_LOG:${JSON.stringify(join(home, "pi.log"))}}}); process.exit(r.status ?? 1);`,
+      { mode: 0o700 },
+    );
     const pi = join(home, "fake-pi.mjs");
     writeFileSync(
       pi,
@@ -278,6 +286,7 @@ test("only a claimed and freshly eligible item creates a persistent worktree", a
     assert.equal(cmuxCalls.filter((args: string[]) => args.includes("new-workspace")).length, 1);
     assert.ok(cmuxCalls.some((args: string[]) => args.includes("notify") && args.includes("surface-1")));
     writeFileSync(contextPath, JSON.stringify({ events: [{ ...event, id: "another-event" }], answers: [] }));
+    writeFileSync(join(home, "control.json"), JSON.stringify({ FAKE_PI_OUTPUT: "没事可做：已经确认" }));
     const nothing = spawnSync(
       process.execPath,
       [join(import.meta.dirname, "../examples/recipes/issue-tracker/receive-run.ts")],
@@ -301,6 +310,10 @@ test("only a claimed and freshly eligible item creates a persistent worktree", a
     assert.match(nothing.stdout, /^没事可做：已经确认/);
     assert.doesNotMatch(nothing.stdout, /"ask"/);
     writeFileSync(contextPath, JSON.stringify({ events: [{ ...event, id: "receipt-broken" }], answers: [] }));
+    writeFileSync(
+      join(home, "control.json"),
+      JSON.stringify({ FAKE_PI_OUTPUT: "范围已整理\n```agent-autoloop\n{\n```", FAKE_REPAIR_EMPTY: "1" }),
+    );
     const malformed = spawnSync(
       process.execPath,
       [join(import.meta.dirname, "../examples/recipes/issue-tracker/receive-run.ts")],
@@ -325,6 +338,12 @@ test("only a claimed and freshly eligible item creates a persistent worktree", a
     assert.match(malformed.stdout, /^范围已整理/);
     assert.match(malformed.stdout, /回执无法读取/);
     writeFileSync(contextPath, JSON.stringify({ events: [{ ...event, id: "failed-notice" }], answers: [] }));
+    writeFileSync(
+      join(home, "control.json"),
+      JSON.stringify({
+        FAKE_PI_OUTPUT: '没跑成：暂时失败\n```agent-autoloop\n{"notice":[{"title":"请查看","text":"暂时失败"}]}\n```',
+      }),
+    );
     const failed = spawnSync(
       process.execPath,
       [join(import.meta.dirname, "../examples/recipes/issue-tracker/receive-run.ts")],
@@ -348,6 +367,12 @@ test("only a claimed and freshly eligible item creates a persistent worktree", a
     assert.match(failed.stdout, /^没跑成：暂时失败/);
     assert.match(failed.stdout, /"notice"/);
     writeFileSync(contextPath, JSON.stringify({ events: [{ ...event, id: "long-question" }], answers: [] }));
+    writeFileSync(
+      join(home, "control.json"),
+      JSON.stringify({
+        FAKE_PI_OUTPUT: `请确认\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-material", title: "确认", text: "```" + "字".repeat(3987), options: ["是", "否"] }] }).replace(/`/g, "\\u0060")}\n\`\`\``,
+      }),
+    );
     const longQuestion = spawnSync(
       process.execPath,
       [join(import.meta.dirname, "../examples/recipes/issue-tracker/receive-run.ts")],

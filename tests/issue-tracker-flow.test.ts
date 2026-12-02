@@ -1,7 +1,7 @@
 // Failure modes: a real claimed job never reaches alignment, or a card answer starts a different session.
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { after, test } from "node:test";
@@ -25,7 +25,9 @@ const pi = join(home, "fake-pi.mjs"),
   cmuxState = join(home, "cmux.json"),
   piLog = join(home, "pi.log"),
   configPath = join(home, "receiver.json"),
-  launcher = join(home, "fake-launcher.mjs");
+  launcher = join(home, "fake-launcher.mjs"),
+  launchLog = join(home, "launch.log"),
+  alignmentOutput = join(home, "alignment-output.txt");
 const item = {
   id: "ABC-1",
   rootId: "ABC-1",
@@ -52,6 +54,8 @@ writeFileSync(
     alignmentSkill: "/fake/skill",
     alignmentTools: "read,bash,mcp",
     mcpConfig: "/fake/mcp.json",
+    alignmentMcpConfig: "/fake/narrow.json",
+    alignmentSessionDir: home,
     developmentLauncher: launcher,
     developmentSkill: "/ship-logic",
     developmentTools: "read,write,bash",
@@ -60,12 +64,12 @@ writeFileSync(
 );
 writeFileSync(
   pi,
-  `#!${process.execPath}\nimport {readFileSync,appendFileSync} from 'node:fs'; import extension from ${JSON.stringify(new URL("../examples/recipes/issue-tracker/receive-extension.ts", import.meta.url).href)}; if(!process.argv.includes('rpc')) {if(!process.argv.includes('/ship-logic') && JSON.parse(readFileSync(process.env.AGENT_AUTOLOOP_CONTEXT,'utf8')).tracker.item.description!=='requirements') process.exit(8); appendFileSync(process.env.FAKE_PI_LOG,JSON.stringify(process.argv)+'\\n'); console.log(process.argv.includes('/ship-logic') ? '待你处理：开发等待' : process.env.FAKE_PI_OUTPUT ?? '范围已整理\\n\\n\\x60\\x60\\x60agent-autoloop\\n{"ask":[{"title":"请确认","text":"核对范围","options":["继续","稍后"]}]}\\n\\x60\\x60\\x60'); } else {const item=JSON.parse(readFileSync(process.env.FAKE_ITEM,'utf8')); let start; extension({events:{emit(_n,r){const offset=r.args.metadata?.page.offset; const body=r.tool==='issue_tracker_search'?{metadata:{page:{offset,total:1,nextOffset:null}},data:{items:[item],treeItems:[item]}}:{data:item}; r.result=Promise.resolve({ok:true,result:{details:{mcpResult:{structuredContent:body}}}})}},on(_n,fn){start=fn}}); await start({}, {shutdown(){}});}`,
+  `#!${process.execPath}\nimport {readFileSync,appendFileSync} from 'node:fs'; import extension from ${JSON.stringify(new URL("../examples/recipes/issue-tracker/receive-extension.ts", import.meta.url).href)}; if(!process.argv.includes('rpc')) {if(!process.argv.includes('/ship-logic') && JSON.parse(readFileSync(3,'utf8')).tracker.item.description!=='requirements') process.exit(8); appendFileSync(process.env.FAKE_PI_LOG,JSON.stringify(process.argv)+'\\n'); console.log(process.argv.includes('/ship-logic') ? '需要确认开发细节\\n\\n\\x60\\x60\\x60agent-autoloop\\n{"ask":[{"title":"开发问题","text":"请选择","options":["继续","稍后"]}]}\\n\\x60\\x60\\x60' : process.env.FAKE_PI_OUTPUT ?? '范围已整理\\n\\n\\x60\\x60\\x60agent-autoloop\\n{"ask":[{"title":"请确认","text":"核对范围","options":["继续","稍后"]}]}\\n\\x60\\x60\\x60'); } else {const item=JSON.parse(readFileSync(process.env.FAKE_ITEM,'utf8')); let start; extension({events:{emit(_n,r){const offset=r.args.metadata?.page.offset; const body=r.tool==='issue_tracker_search'?{metadata:{page:{offset,total:1,nextOffset:null}},data:{items:[item],treeItems:[item]}}:{data:item}; r.result=Promise.resolve({ok:true,result:{details:{mcpResult:{structuredContent:body}}}})}},on(_n,fn){start=fn}}); await start({}, {shutdown(){}});}`,
   { mode: 0o700 },
 );
 writeFileSync(
   launcher,
-  `#!${process.execPath}\nimport {spawnSync} from 'node:child_process'; import {readFileSync,writeFileSync} from 'node:fs'; if(process.env.ISSUE_TRACKER_RECEIVER_CONFIG || process.env.ISSUE_TRACKER_SOURCE_KEY_FILE) process.exit(9); writeFileSync(${JSON.stringify(join(home, "agreement.json"))},readFileSync(3)); const r=spawnSync(process.argv[2],process.argv.slice(3),{stdio:['inherit','inherit','inherit',3],env:{...process.env,FAKE_PI_LOG:${JSON.stringify(piLog)}}}); process.exit(r.status ?? 1);`,
+  `#!${process.execPath}\nimport {spawnSync} from 'node:child_process'; import {existsSync,readFileSync,writeFileSync,appendFileSync} from 'node:fs'; if(process.env.ISSUE_TRACKER_RECEIVER_CONFIG || process.env.ISSUE_TRACKER_SOURCE_KEY_FILE) process.exit(9); const phase=process.argv[2]; appendFileSync(${JSON.stringify(launchLog)},phase+'\\n'); if(phase==='development') writeFileSync(${JSON.stringify(join(home, "agreement.json"))},readFileSync(3)); const output=${JSON.stringify(alignmentOutput)}; const r=spawnSync(process.argv[3],process.argv.slice(4),{stdio:phase==='development'?['inherit','inherit','inherit',3,4]:['inherit','inherit','inherit',3],env:{...process.env,FAKE_PI_LOG:${JSON.stringify(piLog)},...(existsSync(output)?{FAKE_PI_OUTPUT:readFileSync(output,'utf8')}:{})}}); process.exit(r.status ?? 1);`,
   { mode: 0o700 },
 );
 writeFileSync(
@@ -135,6 +139,37 @@ async function drain() {
   }
   throw new Error("worker did not finish");
 }
+test("automatic alignment requires the launcher", () => {
+  const original = readFileSync(configPath, "utf8");
+  const config = JSON.parse(original);
+  delete config.developmentLauncher;
+  writeFileSync(configPath, JSON.stringify(config));
+  const context = join(home, "missing-launcher-context.json");
+  writeFileSync(
+    context,
+    JSON.stringify({
+      events: [
+        {
+          id: "missing",
+          source: "issue-tracker",
+          type: "issue.ready",
+          detail: JSON.stringify({ id: item.id, excluded: [], unassigned: [] }),
+        },
+      ],
+      answers: [],
+    }),
+  );
+  const result = spawnSync(
+    process.execPath,
+    [join(dirname(fileURLToPath(import.meta.url)), "../examples/recipes/issue-tracker/receive-run.ts")],
+    { cwd: repo, encoding: "utf8", env: { ...process.env, AGENT_AUTOLOOP_CONTEXT: context } },
+  );
+  writeFileSync(configPath, original);
+  assert.match(result.stdout, /待你处理/);
+  assert.equal(existsSync(piLog), false);
+  assert.equal(existsSync(cmuxState), false);
+});
+
 test("hub dispatch, answer and revalidation resume the same alignment session", async () => {
   assert.equal(existsSync(cmuxState), false);
   await source.event({
@@ -160,6 +195,7 @@ test("hub dispatch, answer and revalidation resume the same alignment session", 
     .split("\n")
     .map((line: string) => JSON.parse(line));
   assert.equal(calls.length, 2);
+  assert.deepEqual(readFileSync(launchLog, "utf8").trim().split("\n"), ["alignment", "alignment"]);
   assert.equal(calls[0][calls[0].indexOf("--session-id") + 1], calls[1][calls[1].indexOf("--session-id") + 1]);
   const cmuxCalls = JSON.parse(readFileSync(cmuxState, "utf8")).calls;
   assert.equal(cmuxCalls.filter((args: string[]) => args.includes("new-workspace")).length, 1);
@@ -169,16 +205,19 @@ test("hub dispatch, answer and revalidation resume the same alignment session", 
 test("confirmation of the complete agreement starts an independent development session", async () => {
   const next = { ...item, id: "ABC-2", rootId: "ABC-2" };
   writeFileSync(itemPath, JSON.stringify(next));
-  process.env.FAKE_PI_OUTPUT = `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({
-    ask: [
-      {
-        key: "issue-confirm",
-        title: "确认整份需求",
-        text: "范围：头像预览\n验收项：显示头像\n待验项：真机",
-        options: ["确认整份约定", "继续讨论"],
-      },
-    ],
-  })}\n\`\`\``;
+  writeFileSync(
+    alignmentOutput,
+    `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({
+      ask: [
+        {
+          key: "issue-confirm",
+          title: "确认整份需求",
+          text: "范围：头像预览\n验收项：显示头像\n待验项：真机",
+          options: ["确认整份约定", "继续讨论"],
+        },
+      ],
+    })}\n\`\`\``,
+  );
   await source.event({
     id: "two",
     type: "issue.ready",
@@ -213,5 +252,20 @@ test("confirmation of the complete agreement starts an independent development s
     JSON.parse(readFileSync(join(home, "agreement.json"), "utf8")).text,
     "范围：头像预览\n验收项：显示头像\n待验项：真机",
   );
-  delete process.env.FAKE_PI_OUTPUT;
+  const developmentCard = (await owner.state()).cards.find((c: { title: string }) => c.title === "开发问题");
+  assert.ok(developmentCard);
+  await owner.answer(developmentCard.id, { choice: 0 });
+  for (let i = 0; i < 150; i++) {
+    await worker.tick();
+    const lines = readFileSync(piLog, "utf8").trim().split("\n");
+    if (lines.length >= 5 && worker.entries().length === 0) break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  const resumed = readFileSync(piLog, "utf8")
+    .trim()
+    .split("\n")
+    .map((line: string) => JSON.parse(line));
+  assert.equal(resumed.length, 5);
+  assert.equal(resumed[3][resumed[3].indexOf("--session-id") + 1], resumed[4][resumed[4].indexOf("--session-id") + 1]);
+  rmSync(alignmentOutput);
 });
