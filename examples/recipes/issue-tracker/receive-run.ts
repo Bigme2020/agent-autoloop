@@ -13,9 +13,11 @@ import {
   mkdirSync,
   chmodSync,
   readdirSync,
+  realpathSync,
+  statSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { readMessage, repairPrompt, resultFrom } from "../../../worker/contract.ts";
 import { alignmentEntry, alignmentSession, completeWorkspace, developmentEntry, notifyAlignment } from "./cmux.ts";
@@ -24,6 +26,7 @@ import { workspaceStateDir } from "./workspace.ts";
 import { lockWorkspace } from "./workspace-lock.ts";
 import { preflight, protectedWorkspace } from "./launcher-preflight.ts";
 import { publishProgress } from "./progress.ts";
+import { readableScreenshot } from "./screenshot.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "issue-receiver-"));
 let reference = "";
@@ -536,6 +539,8 @@ try {
   }
   original.answers = original.answers.filter((answer: unknown) => !deferredContinuations.has(answer));
   const intentKey = restoredIntentKey ?? turnKey;
+  const invalidatedIntentPath = join(stateDir, "commit-intents-invalidated", `${intentKey}.json`);
+  if (existsSync(invalidatedIntentPath)) restoredIntentKey = undefined;
   const earlyIntentPath = join(stateDir, "commit-intents", `${intentKey}.json`);
   const earlyIntent = existsSync(earlyIntentPath) ? JSON.parse(readFileSync(earlyIntentPath, "utf8")) : undefined;
   const routeFor = (
@@ -556,7 +561,13 @@ try {
       route.session !== alignmentSession(`development:${itemId}:${route.hash}`) ||
       route.title !== answer.title ||
       JSON.stringify(route.options) !== JSON.stringify(answer.options) ||
-      !((route.kind === "agreement" && answer.choice === 0) || route.kind === "development")
+      !(
+        (route.kind === "design" && (answer.choice === 0 || answer.choice === 1)) ||
+        (route.kind === "agreement" &&
+          (answer.choice === 0 || (!route.binding && route.frontendSkill && answer.choice === 1))) ||
+        route.kind === "development" ||
+        (route.kind === "screenshot" && (answer.choice === 0 || answer.choice === 1))
+      )
     )
       return undefined;
     return route;
@@ -867,11 +878,31 @@ try {
     const developmentSessionFor = (hash: string) => alignmentSession(`development:${itemId}:${hash}`);
     const routesDir = join(stateDir, "agreement-routes");
     mkdirSync(routesDir, { recursive: true, mode: 0o700 });
-    const issueRoute = (kind: string, hash: string, title: unknown, options: unknown) => {
+    const issueRoute = (
+      kind: string,
+      hash: string,
+      title: unknown,
+      options: unknown,
+      binding?: { mode: string; skill: string },
+      screenshot?: { source: string; image: string; tree: string; head: string; nonce: string },
+    ) => {
       const token = randomBytes(32).toString("hex");
       writeFileSync(
         join(routesDir, `${token}.json`),
-        JSON.stringify({ kind, hash, reference, itemId, session: developmentSessionFor(hash), title, options }),
+        JSON.stringify({
+          kind,
+          hash,
+          reference,
+          itemId,
+          session: developmentSessionFor(hash),
+          title,
+          options,
+          ...(kind === "agreement" && typeof config.frontendSkill === "string" && config.frontendSkill
+            ? { frontendSkill: config.frontendSkill }
+            : {}),
+          ...(binding ? { binding } : {}),
+          ...(screenshot ? { screenshot } : {}),
+        }),
         { mode: 0o600, flag: "wx" },
       );
       return `${reference}\nissue-route:${token}`;
@@ -890,11 +921,105 @@ try {
     const previousDevelopment = existsSync(currentDevelopmentPath)
       ? JSON.parse(readFileSync(currentDevelopmentPath, "utf8"))
       : undefined;
-    preflight(config.developmentLauncher, route ? "development" : "alignment", result.path, protectedPaths);
+    preflight(
+      config.developmentLauncher,
+      route && route.kind !== "design" ? "development" : "alignment",
+      result.path,
+      protectedPaths,
+    );
     if (restoredIntentKey && !route) throw new Error("Missing commit intent agreement");
     if (route && routed.some((answerRoute: { hash: string }) => answerRoute.hash !== route.hash))
       throw new Error("Multiple development agreements");
-    if (route) {
+    if (route?.kind === "design") {
+      const answer = recovered.context.answers.find(
+        (candidate: { about?: unknown }) => JSON.stringify(routeFor(candidate, itemId)) === JSON.stringify(route),
+      );
+      const bindingPath = join(agreementDir, `${digest}.${route.hash}.binding.json`);
+      const choicePath = join(agreementDir, `${digest}.${route.hash}.design.json`);
+      const mode = answer?.choice === 0 ? "frontend" : "logic";
+      if (existsSync(choicePath)) {
+        const saved = JSON.parse(readFileSync(choicePath, "utf8"));
+        if (saved.mode !== mode) throw new Error("Design choice changed");
+      } else {
+        writeFileSync(choicePath, JSON.stringify({ mode }), { mode: 0o600, flag: "wx" });
+      }
+      const skill = mode === "frontend" ? config.frontendSkill : config.developmentSkill;
+      if (typeof skill !== "string" || !skill)
+        throw new Error(mode === "frontend" ? "Missing frontendSkill" : "Selected development skill is not configured");
+      const selected = { mode, skill };
+      if (existsSync(bindingPath)) {
+        const saved = JSON.parse(readFileSync(bindingPath, "utf8"));
+        if (saved.mode !== mode || saved.skill !== skill) throw new Error("Development binding changed");
+      } else {
+        writeFileSync(bindingPath, JSON.stringify(selected), { mode: 0o600, flag: "wx" });
+      }
+      const agreement = JSON.parse(readFileSync(join(agreementDir, `${digest}.${route.hash}.json`), "utf8"));
+      if (createHash("sha256").update(JSON.stringify(agreement)).digest("hex") !== route.hash)
+        throw new Error("Agreement content changed");
+      const options = [mode === "frontend" ? "确认前端设计开发" : "确认逻辑开发", "继续讨论"];
+      const ask = {
+        title: agreement.title,
+        text: agreement.text,
+        options,
+        about: issueRoute("agreement", route.hash, agreement.title, options, selected),
+      };
+      const outputText = withPendingTimer(
+        `待你处理：请确认需求范围\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [ask] }).replace(/`/g, "\\u0060")}\n\`\`\`\n`,
+      );
+      if (resultFrom(readMessage(outputText), {}).problem) throw new Error("Invalid confirmation receipt");
+      saveInventory();
+      const temporary = `${receiptPath}.${process.pid}.tmp`;
+      writeFileSync(temporary, outputText, { mode: 0o600 });
+      renameSync(temporary, receiptPath);
+      notifyAlignment(cmux, entry);
+      process.stdout.write(outputText);
+    } else if (route) {
+      const bindingPath = join(agreementDir, `${digest}.${route.hash}.binding.json`);
+      if (route.kind === "agreement" && !route.binding) {
+        const proposal = JSON.parse(readFileSync(join(agreementDir, `${digest}.${route.hash}.json`), "utf8"));
+        if (createHash("sha256").update(JSON.stringify(proposal)).digest("hex") !== route.hash)
+          throw new Error("Agreement content changed");
+        const designHash = createHash("sha256")
+          .update(
+            JSON.stringify({
+              title: proposal.title,
+              text: proposal.text,
+              options: ["有设计稿", "没有设计稿", "继续讨论"],
+            }),
+          )
+          .digest("hex");
+        const choicePath = join(agreementDir, `${digest}.${designHash}.design.json`);
+        if (existsSync(choicePath) && JSON.parse(readFileSync(choicePath, "utf8")).mode === "frontend")
+          throw new Error("Design choice requires a new confirmation");
+      }
+      const selectedAnswer = recovered.context.answers.find(
+        (answer: { about?: unknown }) => JSON.stringify(routeFor(answer, itemId)) === JSON.stringify(route),
+      );
+      const selected =
+        route.kind === "agreement"
+          ? (route.binding ?? {
+              mode: selectedAnswer?.choice === 1 ? "frontend" : "logic",
+              skill: selectedAnswer?.choice === 1 ? route.frontendSkill : config.developmentSkill,
+            })
+          : (route.binding ?? { mode: "logic", skill: config.developmentSkill });
+      if (
+        !selected ||
+        !["logic", "frontend"].includes(selected.mode) ||
+        typeof selected.skill !== "string" ||
+        !selected.skill
+      )
+        throw new Error("Invalid development binding");
+      if (existsSync(bindingPath)) {
+        const saved = JSON.parse(readFileSync(bindingPath, "utf8"));
+        if (
+          saved.mode !== selected.mode ||
+          (route.kind === "development" && route.binding && saved.skill !== selected.skill)
+        )
+          throw new Error("Development binding changed");
+        selected.skill = saved.skill;
+      } else {
+        writeFileSync(bindingPath, JSON.stringify(selected), { mode: 0o600, flag: "wx" });
+      }
       const developmentSession = developmentSessionFor(route.hash);
       const agreementPath = join(agreementDir, `${digest}.${route.hash}.json`);
       const agreement = JSON.parse(readFileSync(agreementPath, "utf8"));
@@ -905,7 +1030,11 @@ try {
         ? readFileSync(currentAgreementPath, "utf8")
         : undefined;
       if (!restoredIntentKey && !existsSync(join(stateDir, "commit-intents", `${turnKey}.json`))) {
-        if (route.kind === "development" && currentAgreement && currentAgreement !== route.hash)
+        if (
+          (route.kind === "development" || route.kind === "screenshot") &&
+          currentAgreement &&
+          currentAgreement !== route.hash
+        )
           throw new Error("Development agreement is no longer current");
         if (route.kind === "agreement" || !currentAgreement) {
           const temporary = `${currentAgreementPath}.${process.pid}.tmp`;
@@ -922,13 +1051,14 @@ try {
           `本地提交：${commit}\n已验证：开发检查通过\n${agreement.text}`,
           publish,
         );
-      rmSync(currentDevelopmentPath, { force: true });
+      if (!restoredIntentKey && !existsSync(join(stateDir, "commit-intents", `${turnKey}.json`)))
+        rmSync(currentDevelopmentPath, { force: true });
       {
         if (
           typeof config.developmentLauncher !== "string" ||
           !config.developmentLauncher ||
-          typeof config.developmentSkill !== "string" ||
-          !config.developmentSkill ||
+          typeof selected.skill !== "string" ||
+          !selected.skill ||
           typeof config.developmentTools !== "string" ||
           !config.developmentTools ||
           typeof config.developmentSessionDir !== "string" ||
@@ -963,6 +1093,88 @@ try {
           return value.stdout.trim();
         };
         const pinnedHead = directRef();
+        const screenshotCurrentPath = join(stateDir, `${digest}.screenshot-current.json`);
+        const screenshotTree = (head: string) => {
+          const index = join(dir, "screenshot-index");
+          rmSync(index, { force: true });
+          const filters = spawnSync("git", ["config", "--get-regexp", "^filter\\."], { cwd: result.path, env: gitEnv });
+          if (filters.error || filters.status !== 1) throw new Error("Git filters are not allowed");
+          const git = (...args: string[]) => {
+            const command = spawnSync(
+              "git",
+              [
+                ...hardenGit,
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.attributesFile=/dev/null",
+                ...args,
+              ],
+              {
+                cwd: result.path,
+                env: { ...gitEnv, GIT_INDEX_FILE: index },
+                encoding: "utf8",
+                timeout: 600_000,
+              },
+            );
+            if (command.error || command.status !== 0) throw new Error("Screenshot workspace verification failed");
+            return command.stdout.trim();
+          };
+          git("read-tree", head);
+          git("add", "-A");
+          return git("write-tree");
+        };
+        const screenshotSource = (name: string) => {
+          if (typeof name !== "string" || isAbsolute(name)) throw new Error("Invalid screenshot path");
+          const root = realpathSync(result.path);
+          const source = realpathSync(resolve(root, name));
+          const path = relative(root, source);
+          if (
+            !path ||
+            path === ".." ||
+            path.startsWith(`..${process.platform === "win32" ? "\\" : "/"}`) ||
+            isAbsolute(path)
+          )
+            throw new Error("Invalid screenshot path");
+          const stat = statSync(source);
+          if (!stat.isFile() || stat.size === 0 || stat.size > 20 * 1024 * 1024)
+            throw new Error("Invalid screenshot file");
+          const image = readFileSync(source);
+          if (!readableScreenshot(image)) throw new Error("Invalid screenshot file");
+          return image;
+        };
+        const checkScreenshot = (proof: {
+          source: string;
+          image: string;
+          tree: string;
+          head: string;
+          nonce: string;
+        }) => {
+          if (
+            !proof ||
+            typeof proof.source !== "string" ||
+            !/^[a-f0-9]{64}$/.test(proof.image) ||
+            !/^[a-f0-9]{40,64}$/.test(proof.tree) ||
+            !/^[a-f0-9]{40,64}$/.test(proof.head) ||
+            !/^[a-f0-9]{64}$/.test(proof.nonce)
+          )
+            throw new Error("Invalid screenshot proof");
+          const image = screenshotSource(proof.source);
+          const saved = readFileSync(join(stateDir, "screenshots", `${proof.image}.png`));
+          if (
+            createHash("sha256").update(image).digest("hex") !== proof.image ||
+            !saved.equals(image) ||
+            screenshotTree(proof.head) !== proof.tree ||
+            !existsSync(screenshotCurrentPath) ||
+            readFileSync(screenshotCurrentPath, "utf8") !== JSON.stringify(proof)
+          )
+            throw new Error("Screenshot evidence changed");
+        };
+        const screenshotAnswer = route.kind === "screenshot" ? selectedAnswer : undefined;
+        let approvedScreenshot =
+          selected.mode === "frontend" && screenshotAnswer?.choice === 0 ? route.screenshot : undefined;
         const refTransaction = (expected: string, next?: string) => {
           const check = (value: string) => {
             const headRef = spawnSync("git", ["symbolic-ref", "--no-recurse", "HEAD"], {
@@ -1006,8 +1218,100 @@ try {
           }
         };
         if (restoredIntentKey && !existsSync(intentPath)) throw new Error("Missing commit intent");
+        if (approvedScreenshot && !existsSync(intentPath)) {
+          try {
+            checkScreenshot(approvedScreenshot);
+          } catch (error) {
+            if (
+              !existsSync(screenshotCurrentPath) ||
+              readFileSync(screenshotCurrentPath, "utf8") !== JSON.stringify(approvedScreenshot)
+            )
+              throw error;
+            rmSync(screenshotCurrentPath);
+            approvedScreenshot = undefined;
+          }
+        }
+        if (existsSync(intentPath)) {
+          const pending = JSON.parse(readFileSync(intentPath, "utf8"));
+          if (selected.mode === "frontend" && approvedScreenshot) {
+            if (
+              pending.reference !== reference ||
+              pending.itemId !== itemId ||
+              pending.agreement !== route.hash ||
+              pending.path !== result.path ||
+              pending.ref !== pinnedRef ||
+              !/^[a-f0-9]{40,64}$/.test(pending.head) ||
+              ![undefined, "unattempted", "attempted"].includes(pending.installState) ||
+              !/^[a-f0-9]{40,64}$/.test(pending.commit) ||
+              !/^[a-f0-9]{40,64}$/.test(pending.tree) ||
+              typeof pending.receipt !== "string" ||
+              JSON.stringify(pending.screenshot) !== JSON.stringify(approvedScreenshot)
+            )
+              throw new Error("Invalid commit intent");
+            const message = readMessage(pending.receipt);
+            if (
+              resultFrom(message, {}).problem ||
+              message.outcome !== "done" ||
+              (Array.isArray(message.receipt?.ask) && message.receipt.ask.length)
+            )
+              throw new Error("Invalid commit intent");
+            const proof = spawnSync("git", ["show", "-s", "--format=%P%n%T%n%B", pending.commit], {
+              cwd: result.path,
+              env: gitEnv,
+              encoding: "utf8",
+            });
+            const receiptHash = createHash("sha256").update(pending.receipt).digest("hex");
+            if (
+              proof.error ||
+              proof.status !== 0 ||
+              proof.stdout.trim() !==
+                `${pending.head}\n${pending.tree}\nComplete ${itemId}\n\nReceipt-SHA256: ${receiptHash}`
+            )
+              throw new Error("Invalid commit intent");
+            if (pending.installed !== undefined && pending.installed !== pending.commit)
+              throw new Error("Invalid commit intent");
+            if (pending.installed === pending.commit && pinnedHead !== pending.commit)
+              throw new Error("Commit installation is ambiguous");
+            try {
+              // Installed intents retry tracker writeback without inspecting later edits.
+              if (pending.installed !== pending.commit) checkScreenshot(approvedScreenshot);
+            } catch (error) {
+              if (
+                !existsSync(screenshotCurrentPath) ||
+                readFileSync(screenshotCurrentPath, "utf8") !== JSON.stringify(approvedScreenshot)
+              )
+                throw error;
+              if (pending.head !== pinnedHead) throw new Error("Commit installation is ambiguous");
+              refTransaction(pending.head);
+              const reflog = spawnSync("git", ["reflog", "show", "--format=%H", pinnedRef], {
+                cwd: result.path,
+                env: gitEnv,
+                encoding: "utf8",
+              });
+              if (
+                reflog.error ||
+                reflog.status !== 0 ||
+                !reflog.stdout.trim() ||
+                reflog.stdout.split(/\s+/).includes(pending.commit)
+              )
+                throw new Error("Commit installation is ambiguous");
+              const invalidatedDir = join(stateDir, "commit-intents-invalidated");
+              mkdirSync(invalidatedDir, { recursive: true, mode: 0o700 });
+              renameSync(intentPath, join(invalidatedDir, `${restoredIntentKey ?? turnKey}.json`));
+              rmSync(screenshotCurrentPath);
+              restoredIntentKey = undefined;
+              restoredIntentRequired = false;
+              approvedScreenshot = undefined;
+            }
+          }
+        }
         if (existsSync(intentPath)) {
           const intent = JSON.parse(readFileSync(intentPath, "utf8"));
+          if (selected.mode === "frontend") {
+            if (!approvedScreenshot || JSON.stringify(intent.screenshot) !== JSON.stringify(approvedScreenshot))
+              throw new Error("Frontend screenshot approval required");
+            if (intent.installed !== intent.commit) checkScreenshot(approvedScreenshot);
+          }
           const intentMessage = typeof intent.receipt === "string" ? readMessage(intent.receipt) : undefined;
           if (
             intent.reference !== reference ||
@@ -1084,25 +1388,28 @@ try {
             git("show", "-s", "--format=%B", intent.commit) !== `Complete ${itemId}\n\nReceipt-SHA256: ${receiptHash}`
           )
             throw new Error("Invalid commit intent");
-          if (current === intent.head) {
-            workspace("read-tree", intent.head);
-            workspace("add", "-A");
-            if (workspace("write-tree") !== intent.tree) throw new Error("Checked content changed");
-          }
           refTransaction(current);
           if (intent.installed !== undefined && intent.installed !== intent.commit)
             throw new Error("Invalid commit intent");
           if (intent.installed === intent.commit) {
             if (current !== intent.commit) throw new Error("Task ref changed");
           } else {
+            if (current === intent.head) {
+              workspace("read-tree", intent.head);
+              workspace("add", "-A");
+              if (workspace("write-tree") !== intent.tree) throw new Error("Checked content changed");
+              if (readFileSync(currentAgreementPath, "utf8") !== intent.agreement)
+                throw new Error("Development agreement is no longer current");
+              if (approvedScreenshot) checkScreenshot(approvedScreenshot);
+            }
             const indexTree = git("write-tree");
-            if (
-              indexTree !== git("rev-parse", `${intent.head}^{tree}`) &&
-              indexTree !== git("rev-parse", `${intent.commit}^{tree}`)
-            )
+            if (indexTree !== git("rev-parse", `${intent.head}^{tree}`) && indexTree !== intent.tree)
               throw new Error("Workspace index changed");
-            if (current === intent.head && currentAgreement !== intent.agreement)
-              throw new Error("Development agreement is no longer current");
+            if (current === intent.head && intent.installState === "unattempted") {
+              const temporary = `${intentPath}.${process.pid}.tmp`;
+              writeFileSync(temporary, JSON.stringify({ ...intent, installState: "attempted" }), { mode: 0o600 });
+              renameSync(temporary, intentPath);
+            }
             refTransaction(current, current === intent.head ? intent.commit : undefined);
             git("read-tree", intent.commit);
             refTransaction(intent.commit);
@@ -1112,7 +1419,7 @@ try {
           refTransaction(intent.commit);
           completeWorkspace(cmux, entry, `${itemId} · ${result.item.title}`);
           const temporary = `${receiptPath}.${process.pid}.tmp`;
-          const recoveredReceipt = withPendingTimer(intent.receipt);
+          const recoveredReceipt = withPendingTimer(`检查通过，本地提交 ${intent.commit}；${intent.receipt}`);
           writeFileSync(temporary, recoveredReceipt, { mode: 0o600 });
           refTransaction(intent.commit);
           saveInventory();
@@ -1171,7 +1478,7 @@ try {
                 "--tools",
                 config.developmentTools,
                 "--skill",
-                config.developmentSkill,
+                selected.skill,
                 "--session-dir",
                 config.developmentSessionDir,
                 "--session-id",
@@ -1179,7 +1486,9 @@ try {
                 "--name",
                 `${itemId} · 开发`,
                 "-p",
-                "读取已确认的需求资料：/dev/fd/3；本轮回答资料：/dev/fd/4。按 ship-logic 开发；需要本人处理时结束本轮。",
+                selected.mode === "frontend"
+                  ? "读取已确认的需求资料：/dev/fd/3；本轮回答资料：/dev/fd/4。按已配置的 Skill 开发；截图保存为非隔行 8 位 PNG 到工作目录，用 issue-screenshot 问题卡片的 about 写截图相对路径，结束本轮。"
+                  : "读取已确认的需求资料：/dev/fd/3；本轮回答资料：/dev/fd/4。按已配置的 Skill 开发；需要本人处理时结束本轮。",
               ],
               {
                 cwd: result.path,
@@ -1331,6 +1640,7 @@ try {
                 checked = null;
               }
               if (
+                (selected.mode !== "frontend" || approvedScreenshot) &&
                 !check.error &&
                 check.status === 0 &&
                 checked &&
@@ -1347,6 +1657,11 @@ try {
                   throw new Error("Checked content changed");
                 if (tree === git("rev-parse", `${head}^{tree}`)) throw new Error("No changes to commit");
                 realIndex("diff", "--cached", "--quiet");
+                if (approvedScreenshot) {
+                  checkScreenshot(approvedScreenshot);
+                  if (approvedScreenshot.head !== head || approvedScreenshot.tree !== tree)
+                    throw new Error("Screenshot evidence changed");
+                }
                 const commitReceipt = `${parsed.summary}\n\n\`\`\`agent-autoloop\n${JSON.stringify(receipt).replace(/`/g, "\\u0060")}\n\`\`\`\n`;
                 if (resultFrom(readMessage(commitReceipt), {}).problem)
                   throw new Error("Invalid normalized development receipt");
@@ -1376,6 +1691,8 @@ try {
                     head,
                     tree,
                     commit,
+                    installState: "unattempted",
+                    ...(approvedScreenshot ? { screenshot: approvedScreenshot } : {}),
                     receipt: commitReceipt,
                   }),
                   { mode: 0o600 },
@@ -1391,6 +1708,17 @@ try {
                 git("add", "-A");
                 if (git("write-tree") !== tree) throw new Error("Checked content changed");
                 realIndex("diff", "--cached", "--quiet");
+                if (approvedScreenshot) {
+                  checkScreenshot(approvedScreenshot);
+                  if (readFileSync(currentAgreementPath, "utf8") !== route.hash)
+                    throw new Error("Development agreement is no longer current");
+                }
+                const installing = JSON.parse(readFileSync(intentPath, "utf8"));
+                const installingTemp = `${intentPath}.${process.pid}.tmp`;
+                writeFileSync(installingTemp, JSON.stringify({ ...installing, installState: "attempted" }), {
+                  mode: 0o600,
+                });
+                renameSync(installingTemp, intentPath);
                 refTransaction(head, commit);
                 realIndex("read-tree", commit);
                 refTransaction(commit);
@@ -1416,15 +1744,48 @@ try {
             ? receipt.ask.map((ask: unknown, index: number) => {
                 if (!ask || typeof ask !== "object") throw new Error("Invalid development question");
                 const question = ask as Record<string, unknown>;
+                let screenshot:
+                  { source: string; image: string; tree: string; head: string; nonce: string } | undefined;
+                if (selected.mode === "frontend" && question.key === "issue-screenshot") {
+                  if (typeof question.about !== "string") throw new Error("Invalid screenshot path");
+                  const image = screenshotSource(question.about);
+                  const images = join(stateDir, "screenshots");
+                  mkdirSync(images, { recursive: true, mode: 0o700 });
+                  const imageHash = createHash("sha256").update(image).digest("hex");
+                  const imagePath = join(images, `${imageHash}.png`);
+                  if (!existsSync(imagePath)) writeFileSync(imagePath, image, { mode: 0o600, flag: "wx" });
+                  if (!readFileSync(imagePath).equals(image)) throw new Error("Screenshot evidence changed");
+                  screenshot = {
+                    source: question.about,
+                    image: imageHash,
+                    tree: screenshotTree(pinnedHead),
+                    head: pinnedHead,
+                    nonce: randomBytes(32).toString("hex"),
+                  };
+                  const temporary = `${screenshotCurrentPath}.${process.pid}.tmp`;
+                  writeFileSync(temporary, JSON.stringify(screenshot), { mode: 0o600 });
+                  renameSync(temporary, screenshotCurrentPath);
+                  question.title = "验收截图";
+                  question.options = ["通过", "修改"];
+                  question.text = `请查看截图：${imagePath}`;
+                }
                 return {
                   ...question,
                   ...(question.key === undefined ? { key: `issue-question:${turnKey}:${index}`, once: true } : {}),
-                  about: issueRoute("development", route.hash, question.title, question.options),
+                  ...(screenshot ? { key: `issue-screenshot:${turnKey}:${index}`, once: true } : {}),
+                  about: issueRoute(
+                    screenshot ? "screenshot" : "development",
+                    route.hash,
+                    question.title,
+                    question.options,
+                    selected,
+                    screenshot,
+                  ),
                 };
               })
             : [];
           const outputText = withPendingTimer(
-            `${parsed.outcome === "failed" ? `没跑成：${parsed.error}` : parsed.outcome === "nothing" ? `没事可做：${parsed.summary}` : parsed.summary}\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ...receipt, ...(asks.length ? { ask: asks } : {}) }).replace(/`/g, "\\u0060")}\n\`\`\`\n`,
+            `${verifiedCommit ? `检查通过，本地提交 ${verifiedCommit}；` : ""}${parsed.outcome === "failed" ? `没跑成：${parsed.error}` : parsed.outcome === "nothing" ? `没事可做：${parsed.summary}` : parsed.summary}\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ...receipt, ...(asks.length ? { ask: asks } : {}) }).replace(/`/g, "\\u0060")}\n\`\`\`\n`,
           );
           if (resultFrom(readMessage(outputText), {}).problem)
             throw new Error("Invalid normalized development receipt");
@@ -1565,12 +1926,13 @@ try {
               JSON.stringify(entry.options) !== JSON.stringify(["确认整份约定", "继续讨论"])
             )
               throw new Error("Invalid complete agreement");
-            const agreement = { title: entry.title, text: entry.text, options: entry.options };
+            const options = ["有设计稿", "没有设计稿", "继续讨论"];
+            const agreement = { title: entry.title, text: entry.text, options };
             const hash = createHash("sha256").update(JSON.stringify(agreement)).digest("hex");
             const agreementPath = join(agreementDir, `${digest}.${hash}.json`);
             if (!existsSync(agreementPath))
               writeFileSync(agreementPath, JSON.stringify(agreement), { mode: 0o600, flag: "wx" });
-            return { ...entry, about: issueRoute("agreement", hash, entry.title, entry.options) };
+            return { ...entry, options, about: issueRoute("design", hash, entry.title, options) };
           }
           return {
             ...entry,
@@ -1720,9 +2082,14 @@ try {
     renameSync(indexTemp, indexPath);
     about = `${continuation.reference}\nissue-continuation:${token}`;
   }
-  const text = openCommand
-    ? `暂时无法核对资料或继续会话，请检查连接和权限。打开会话：${openCommand}`
-    : "暂时无法核对工作项或准备会话，请检查连接、权限和本地环境。";
+  const text =
+    error instanceof Error && error.message === "Missing frontendSkill"
+      ? "已选择有设计稿，请在接收配置中设置 frontendSkill，然后继续。"
+      : error instanceof Error && error.message === "Commit installation is ambiguous"
+        ? "无法确认先前的提交是否曾经安装，请检查任务分支和 reflog 后再继续。"
+        : openCommand
+          ? `暂时无法核对资料或继续会话，请检查连接和权限。打开会话：${openCommand}`
+          : "暂时无法核对工作项或准备会话，请检查连接、权限和本地环境。";
   process.stdout.write(
     `待你处理：请核对工作项和访问权限\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: continuation ? `issue-receiver:${createHash("sha256").update(continuation.reference).digest("hex")}` : "issue-receiver", title: "请核对工作项和访问权限", text, options: ["已恢复，继续", "稍后再说"], recommend: 0, about }] })}\n\`\`\`\n`,
   );
