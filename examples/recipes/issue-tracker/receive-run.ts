@@ -1037,7 +1037,11 @@ try {
       route &&
       !restoredIntentKey &&
       !existsSync(join(stateDir, "commit-intents", `${turnKey}.json`)) &&
-      (!route.materials || materialsChanged(route.materials, result.materials))
+      (!route.materials ||
+        materialsChanged(route.materials, result.materials) ||
+        (route.kind !== "design" &&
+          JSON.parse(readFileSync(join(agreementDir, `${digest}.${route.hash}.json`), "utf8")).materialSnapshot ===
+            undefined))
     ) {
       writeFileSync(
         materialTemp,
@@ -1329,14 +1333,13 @@ try {
         const intentsDir = join(stateDir, "commit-intents");
         mkdirSync(intentsDir, { recursive: true, mode: 0o700 });
         const intentPath = join(intentsDir, `${restoredIntentKey ?? turnKey}.json`);
+        const approvedMaterials = (fresh: typeof result) =>
+          agreement.materialSnapshot !== undefined &&
+          route?.materials &&
+          createHash("sha256").update(JSON.stringify(route.materials)).digest("hex") === agreement.materialSnapshot &&
+          !materialsChanged(route.materials, fresh.materials);
         const rejectChangedMaterials = (fresh: typeof result) => {
-          if (
-            agreement.materialSnapshot !== undefined &&
-            route?.materials &&
-            createHash("sha256").update(JSON.stringify(route.materials)).digest("hex") === agreement.materialSnapshot &&
-            !materialsChanged(route.materials, fresh.materials)
-          )
-            return;
+          if (approvedMaterials(fresh)) return;
           const intent = JSON.parse(readFileSync(intentPath, "utf8"));
           refTransaction(intent.head);
           const reflog = spawnSync("git", ["reflog", "show", "--format=%H", pinnedRef], {
@@ -1512,6 +1515,8 @@ try {
           const fresh = checkEligibility();
           if (fresh?.item?.id !== itemId || fresh.path !== result.path) throw new Error("Eligibility recheck failed");
           if (current === intent.head) rejectChangedMaterials(fresh);
+          else if (intent.installed !== intent.commit && !approvedMaterials(fresh))
+            throw new Error("Requirement materials changed");
           const checkIndex = join(dir, "recovery-index");
           const workspace = (...args: string[]) => {
             const command = spawnSync(
