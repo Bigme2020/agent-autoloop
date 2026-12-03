@@ -96,7 +96,7 @@ writeFileSync(
 );
 writeFileSync(
   cmux,
-  `#!${process.execPath}\nimport fs from 'node:fs'; const p=process.env.FAKE_CMUX_STATE; const s=fs.existsSync(p)?JSON.parse(fs.readFileSync(p)):{workspaces:[],calls:[]}; const a=process.argv.slice(2); s.calls.push(a); let out={}; if(a.includes('workspace-group')) out={group:{id:'group-1'}}; else if(a.includes('list-windows')) out=[{id:'window-1',key:true}]; else if(a.includes('list-workspaces')) out={workspaces:s.workspaces}; else if(a.includes('new-workspace')) {s.workspaces=[{id:'workspace-1',description:a[a.indexOf('--description')+1]}]; out={workspace_id:'workspace-1'};} else if(a.includes('list-panes')) out={panes:[{id:'pane-1'}]}; else if(a.includes('list-pane-surfaces')) out={surfaces:[{id:'surface-1'}]}; else if(a.includes('new-surface')) out={surface_id:'surface-2'}; fs.writeFileSync(p,JSON.stringify(s)); console.log(a.includes('ping')?'PONG':JSON.stringify(out));`,
+  `#!${process.execPath}\nimport fs from 'node:fs'; const p=process.env.FAKE_CMUX_STATE; const s=fs.existsSync(p)?JSON.parse(fs.readFileSync(p)):{workspaces:[],calls:[]}; const a=process.argv.slice(2); s.calls.push(a); let out={}; if(a.includes('workspace-group')) out={group:{id:'group-1'}}; else if(a.includes('list-windows')) out=[{id:'window-1',key:true}]; else if(a.includes('list-workspaces')) out={workspaces:s.workspaces}; else if(a.includes('new-workspace')) {s.workspaces=[{id:'workspace-1',description:a[a.indexOf('--description')+1]}]; out={workspace_id:'workspace-1'};} else if(a.includes('list-panes')) out={panes:[{id:'pane-1'}]}; else if(a.includes('list-pane-surfaces')) out={surfaces:s.closed?[]:[{id:'surface-1'}]}; else if(a.includes('new-surface')) out={surface_id:'surface-2'}; fs.writeFileSync(p,JSON.stringify(s)); console.log(a.includes('ping')?'PONG':JSON.stringify(out));`,
   { mode: 0o700 },
 );
 Object.assign(process.env, {
@@ -337,9 +337,10 @@ test("closed workspace rebuilds B with its original session and invalidates the 
   }
 });
 
-for (const legacy of [false, true])
-  test(`changed ${legacy ? "snapshot-less legacy" : "approved"} material returns to the original alignment session before resuming development`, async () => {
-    const id = legacy ? "ABC-197" : "ABC-97";
+for (const variant of ["normal", "snapshotless", "unbound"])
+  test(`changed ${variant} material returns to the original alignment session before resuming development`, async () => {
+    const legacy = variant === "snapshotless";
+    const id = variant === "unbound" ? "ABC-297" : legacy ? "ABC-197" : "ABC-97";
     const next = { ...item, id, rootId: id };
     const title = "确认变更前的需求";
     const originalPi = readFileSync(pi, "utf8");
@@ -448,7 +449,44 @@ for (const legacy of [false, true])
       }
       const updated = (await owner.state()).cards.find((c: { title: string }) => c.title === "确认变更后的需求");
       assert.ok(updated);
-      await approveAgreement(updated);
+      if (variant === "unbound") {
+        const confirmation = await chooseDesign(updated);
+        const routes = join(repo, ".git", "issue-tracker-workspaces", "agreement-routes");
+        for (const name of readdirSync(routes)) {
+          const path = join(routes, name);
+          const saved = JSON.parse(readFileSync(path, "utf8"));
+          if (saved.itemId === id && saved.kind === "agreement" && saved.title === confirmation.title) {
+            delete saved.baseAgreement;
+            writeFileSync(path, JSON.stringify(saved));
+          }
+        }
+        const before = readFileSync(launchLog, "utf8");
+        writeFileSync(
+          alignmentOutput,
+          `重新对齐\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-confirm", title: "升级后重新确认", text: "范围：头像和购买按钮\n验收项：显示购买按钮\n待验项：无", options: ["确认整份约定", "继续讨论"] }] })}\n\`\`\``,
+        );
+        await owner.answer(confirmation.id, { choice: 0 });
+        for (let i = 0; i < 150; i++) {
+          await worker.tick();
+          if (
+            (await owner.state()).cards.some(
+              (c: { title: string; state: string }) => c.title === "升级后重新确认" && c.state === "open",
+            ) &&
+            worker.entries().length === 0
+          )
+            break;
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        const fresh = (await owner.state()).cards.find(
+          (c: { title: string; state: string }) => c.title === "升级后重新确认" && c.state === "open",
+        );
+        assert.ok(fresh);
+        assert.equal(readFileSync(launchLog, "utf8"), `${before}alignment\n`);
+        assert.equal(readFileSync(join(worktree, "file"), "utf8"), "unfinished edit");
+        await approveAgreement(fresh);
+      } else {
+        await approveAgreement(updated);
+      }
       for (let i = 0; i < 150; i++) {
         await worker.tick();
         if (
@@ -4705,59 +4743,91 @@ test("identical agreement text after material change has a new identity and reje
   for (const path of [alignmentOutput, developmentOutput, cmuxState, piLog, launchLog]) rmSync(path, { force: true });
 });
 
-test("an older confirmation cannot replace a newer agreement with matching materials", async () => {
-  const next = { ...item, id: "ABC-197", rootId: "ABC-197" };
-  const proposal = (title: string, scope: string) =>
-    `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-confirm", title, text: `范围：${scope}\n验收项：显示\n待验项：无`, options: ["确认整份约定", "继续讨论"] }] })}\n\`\`\``;
-  const waitCard = async (title: string) => {
-    for (let i = 0; i < 200; i++) {
-      await worker.tick();
-      const card = (await owner.state()).cards.find(
-        (entry: { title: string; state: string }) => entry.title === title && entry.state === "open",
+for (const unbound of [false, true])
+  test(`${unbound ? "an unbound" : "an older"} confirmation cannot replace a newer agreement with matching materials`, async () => {
+    const next = { ...item, id: unbound ? "ABC-397" : "ABC-197", rootId: unbound ? "ABC-397" : "ABC-197" };
+    const proposal = (title: string, scope: string) =>
+      `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-confirm", title, text: `范围：${scope}\n验收项：显示\n待验项：无`, options: ["确认整份约定", "继续讨论"] }] })}\n\`\`\``;
+    const waitCard = async (title: string) => {
+      for (let i = 0; i < 200; i++) {
+        await worker.tick();
+        const card = (await owner.state()).cards.find(
+          (entry: { title: string; state: string }) => entry.title === title && entry.state === "open",
+        );
+        if (card && worker.entries().length === 0) return card;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      throw new Error(`Missing card ${title}`);
+    };
+    const send = async (id: string) =>
+      source.event({
+        id,
+        type: "issue.ready",
+        subject: next.id,
+        summary: "ready",
+        detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
+      });
+    try {
+      writeFileSync(itemPath, JSON.stringify(next));
+      const developmentTitle = `新开发问题-${next.id}`;
+      writeFileSync(
+        developmentOutput,
+        `需要确认\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ title: developmentTitle, text: "请选择", options: ["继续", "稍后"] }] })}\n\`\`\``,
       );
-      if (card && worker.entries().length === 0) return card;
-      await new Promise((resolve) => setTimeout(resolve, 20));
+      writeFileSync(alignmentOutput, proposal("旧确认", "旧"));
+      await send(`old-confirmation-first-${next.id}`);
+      const oldConfirmation = await chooseDesign(await waitCard("旧确认"));
+      if (unbound) {
+        const routes = join(repo, ".git", "issue-tracker-workspaces", "agreement-routes");
+        for (const name of readdirSync(routes)) {
+          const path = join(routes, name);
+          const saved = JSON.parse(readFileSync(path, "utf8"));
+          if (saved.itemId === next.id && saved.kind === "agreement" && saved.title === "旧确认") {
+            delete saved.baseAgreement;
+            writeFileSync(path, JSON.stringify(saved));
+          }
+        }
+      }
+      writeFileSync(alignmentOutput, proposal("新确认", "新"));
+      await send(`old-confirmation-second-${next.id}`);
+      await approveAgreement(await waitCard("新确认"));
+      await waitCard(developmentTitle);
+      const stateDir = join(repo, ".git", "issue-tracker-workspaces");
+      const digest = createHash("sha256").update(next.id).digest("hex");
+      const agreement = join(stateDir, `${digest}.agreement-current.json`);
+      const binding = join(stateDir, `${digest}.development-current.json`);
+      const currentAgreement = readFileSync(agreement, "utf8");
+      const currentBinding = readFileSync(binding, "utf8");
+      const launches = readFileSync(launchLog, "utf8");
+      const alignment = join(stateDir, `${digest}.alignment.json`);
+      const materials = join(stateDir, `${digest}.materials.json`);
+      const savedAlignment = readFileSync(alignment, "utf8");
+      const savedMaterials = readFileSync(materials, "utf8");
+      const cmuxBefore = JSON.parse(readFileSync(cmuxState, "utf8"));
+      if (!unbound) {
+        cmuxBefore.closed = true;
+        writeFileSync(cmuxState, JSON.stringify(cmuxBefore));
+      } else {
+        writeFileSync(alignmentOutput, proposal("延迟回答后重新确认", "新"));
+      }
+      await owner.answer(oldConfirmation.id, { choice: 0 });
+      if (unbound) {
+        await waitCard("延迟回答后重新确认");
+      } else {
+        await waitCard("请核对工作项和访问权限");
+        assert.equal(readFileSync(alignment, "utf8"), savedAlignment);
+        assert.equal(readFileSync(materials, "utf8"), savedMaterials);
+        assert.deepEqual(JSON.parse(readFileSync(cmuxState, "utf8")), cmuxBefore);
+      }
+      assert.equal(readFileSync(agreement, "utf8"), currentAgreement);
+      assert.equal(readFileSync(binding, "utf8"), currentBinding);
+      assert.equal(readFileSync(launchLog, "utf8"), unbound ? `${launches}alignment\n` : launches);
+    } finally {
+      writeFileSync(itemPath, JSON.stringify(item));
+      for (const path of [alignmentOutput, developmentOutput, cmuxState, piLog, launchLog])
+        rmSync(path, { force: true });
     }
-    throw new Error(`Missing card ${title}`);
-  };
-  const send = async (id: string) =>
-    source.event({
-      id,
-      type: "issue.ready",
-      subject: next.id,
-      summary: "ready",
-      detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
-    });
-  try {
-    writeFileSync(itemPath, JSON.stringify(next));
-    writeFileSync(
-      developmentOutput,
-      '需要确认\n\n```agent-autoloop\n{"ask":[{"title":"新开发问题","text":"请选择","options":["继续","稍后"]}]}\n```',
-    );
-    writeFileSync(alignmentOutput, proposal("旧确认", "旧"));
-    await send("old-confirmation-first");
-    const oldConfirmation = await chooseDesign(await waitCard("旧确认"));
-    writeFileSync(alignmentOutput, proposal("新确认", "新"));
-    await send("old-confirmation-second");
-    await approveAgreement(await waitCard("新确认"));
-    await waitCard("新开发问题");
-    const stateDir = join(repo, ".git", "issue-tracker-workspaces");
-    const digest = createHash("sha256").update(next.id).digest("hex");
-    const agreement = join(stateDir, `${digest}.agreement-current.json`);
-    const binding = join(stateDir, `${digest}.development-current.json`);
-    const currentAgreement = readFileSync(agreement, "utf8");
-    const currentBinding = readFileSync(binding, "utf8");
-    const launches = readFileSync(launchLog, "utf8");
-    await owner.answer(oldConfirmation.id, { choice: 0 });
-    await waitCard("请核对工作项和访问权限");
-    assert.equal(readFileSync(agreement, "utf8"), currentAgreement);
-    assert.equal(readFileSync(binding, "utf8"), currentBinding);
-    assert.equal(readFileSync(launchLog, "utf8"), launches);
-  } finally {
-    writeFileSync(itemPath, JSON.stringify(item));
-    for (const path of [alignmentOutput, developmentOutput, cmuxState, piLog, launchLog]) rmSync(path, { force: true });
-  }
-});
+  });
 
 for (const legacy of [false, true])
   test(`lost commit progress response preserves the ${legacy ? "legacy " : ""}installed commit and resumes after authorization returns`, async () => {
