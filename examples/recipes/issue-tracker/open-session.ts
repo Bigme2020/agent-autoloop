@@ -171,7 +171,7 @@ try {
     )
       throw new Error("工作区或工作项不匹配，请检查后重试。");
     const context = JSON.parse(readFileSync(materialPath, "utf8"));
-    const changed = agreementPath && previousMaterials && materialsChanged(previousMaterials, result.materials);
+    const changed = agreementPath && (!previousMaterials || materialsChanged(previousMaterials, result.materials));
     const temp = `${materialPath}.${process.pid}.tmp`;
     writeFileSync(
       temp,

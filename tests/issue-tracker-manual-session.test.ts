@@ -119,6 +119,16 @@ test("manual B resume requires the current matching route and starts the origina
     assert.notEqual(spawnSync(process.execPath, args, opts).status, 0, "stale agreement pointer must not launch");
     assert.throws(() => readFileSync(log));
     writeFileSync(agreementCurrentPath, hash);
+    const legacyRoute = { ...route, materials: undefined };
+    writeFileSync(routePath, JSON.stringify(legacyRoute));
+    writeFileSync(currentPath, JSON.stringify({ token, route: legacyRoute, entry }));
+    const legacy = spawnSync(process.execPath, args, opts);
+    assert.notEqual(legacy.status, 0, "snapshot-less approval must return to alignment");
+    assert.match(legacy.stderr, /需求对齐/);
+    assert.ok(legacy.stderr.includes(alignmentSession(item)));
+    assert.throws(() => readFileSync(log));
+    writeFileSync(routePath, JSON.stringify(route));
+    writeFileSync(currentPath, JSON.stringify({ token, route, entry }));
     const formatting = spawnSync(process.execPath, args, {
       ...opts,
       env: {

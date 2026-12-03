@@ -998,7 +998,12 @@ try {
       )
         throw new Error("Development agreement is no longer current");
     }
-    if (route?.materials && !restoredIntentKey && materialsChanged(route.materials, result.materials)) {
+    if (
+      route &&
+      !restoredIntentKey &&
+      !existsSync(join(stateDir, "commit-intents", `${turnKey}.json`)) &&
+      (!route.materials || materialsChanged(route.materials, result.materials))
+    ) {
       writeFileSync(
         materialTemp,
         JSON.stringify({ ...materialContext, previousTracker: route.materials, tracker: result.materials }),
@@ -1292,7 +1297,7 @@ try {
         mkdirSync(intentsDir, { recursive: true, mode: 0o700 });
         const intentPath = join(intentsDir, `${restoredIntentKey ?? turnKey}.json`);
         const rejectChangedMaterials = (fresh: typeof result) => {
-          if (!route?.materials || !materialsChanged(route.materials, fresh.materials)) return;
+          if (route?.materials && !materialsChanged(route.materials, fresh.materials)) return;
           const intent = JSON.parse(readFileSync(intentPath, "utf8"));
           refTransaction(intent.head);
           const reflog = spawnSync("git", ["reflog", "show", "--format=%H", pinnedRef], {
