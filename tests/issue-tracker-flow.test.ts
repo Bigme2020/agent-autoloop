@@ -41,6 +41,7 @@ const pi = join(home, "fake-pi.mjs"),
   developmentRefAction = join(home, "development-ref-action.json"),
   checkAction = join(home, "check-action.json"),
   trackerDown = join(home, "tracker-down"),
+  progressLog = join(home, "progress.log"),
   developmentContext = join(home, "development-context.json");
 const item = {
   id: "ABC-1",
@@ -79,7 +80,7 @@ writeFileSync(
 );
 writeFileSync(
   pi,
-  `#!${process.execPath}\nimport {readFileSync,appendFileSync,existsSync} from 'node:fs'; import extension from ${JSON.stringify(new URL("../examples/recipes/issue-tracker/receive-extension.ts", import.meta.url).href)}; if(!process.argv.includes('rpc')) {if(!process.argv.includes('/ship-logic') && JSON.parse(readFileSync(3,'utf8')).tracker.item.description!=='requirements') process.exit(8); appendFileSync(process.env.FAKE_PI_LOG,JSON.stringify(process.argv)+'\\n'); console.log(process.argv.includes('/ship-logic') ? process.env.FAKE_DEVELOPMENT_OUTPUT ?? '需要确认开发细节\\n\\n\\x60\\x60\\x60agent-autoloop\\n{"ask":[{"title":"开发问题","text":"请选择","options":["继续","稍后"]}]}\\n\\x60\\x60\\x60' : process.env.FAKE_PI_OUTPUT ?? '范围已整理\\n\\n\\x60\\x60\\x60agent-autoloop\\n{"ask":[{"title":"请确认","text":"核对范围","options":["继续","稍后"]}]}\\n\\x60\\x60\\x60'); } else {if(existsSync(${JSON.stringify(trackerDown)})) process.exit(7); const item=JSON.parse(readFileSync(process.env.FAKE_ITEM,'utf8')); let start; extension({events:{emit(_n,r){const offset=r.args.metadata?.page.offset; const body=r.tool==='issue_tracker_search'?{metadata:{page:{offset,total:1,nextOffset:null}},data:{items:[item],treeItems:[item]}}:{data:item}; r.result=Promise.resolve({ok:true,result:{details:{mcpResult:{structuredContent:body}}}})}},on(_n,fn){start=fn}}); await start({}, {shutdown(){}});}`,
+  `#!${process.execPath}\nimport {readFileSync,appendFileSync,existsSync,writeFileSync,rmSync} from 'node:fs'; import extension from ${JSON.stringify(new URL("../examples/recipes/issue-tracker/receive-extension.ts", import.meta.url).href)}; if(!process.argv.includes('rpc')) {if(!process.argv.includes('/ship-logic') && JSON.parse(readFileSync(3,'utf8')).tracker.item.description!=='requirements') process.exit(8); appendFileSync(process.env.FAKE_PI_LOG,JSON.stringify(process.argv)+'\\n'); console.log(process.argv.includes('/ship-logic') ? process.env.FAKE_DEVELOPMENT_OUTPUT ?? '需要确认开发细节\\n\\n\\x60\\x60\\x60agent-autoloop\\n{"ask":[{"title":"开发问题","text":"请选择","options":["继续","稍后"]}]}\\n\\x60\\x60\\x60' : process.env.FAKE_PI_OUTPUT ?? '范围已整理\\n\\n\\x60\\x60\\x60agent-autoloop\\n{"ask":[{"title":"请确认","text":"核对范围","options":["继续","稍后"]}]}\\n\\x60\\x60\\x60'); } else {if(existsSync(${JSON.stringify(trackerDown)})) process.exit(7); const item=JSON.parse(readFileSync(process.env.FAKE_ITEM,'utf8')); let start; extension({events:{emit(_n,r){if(r.tool==='issue_tracker_publish_activity') { appendFileSync(${JSON.stringify(progressLog)},JSON.stringify(r.args)+'\\n'); const ledger=${JSON.stringify(join(home, "progress-ledger.json"))}; const entries=existsSync(ledger)?JSON.parse(readFileSync(ledger,'utf8')):{}; entries[r.args.metadata.idempotencyKey] ??= r.args; writeFileSync(ledger,JSON.stringify(entries)); const lost=${JSON.stringify(join(home, "lose-progress"))}; if(existsSync(lost) && r.args.data.activity.content.startsWith('本地提交：')) { rmSync(lost); r.result=Promise.resolve({ok:false,error:new Error('response lost')}); return; }} const offset=r.args.metadata?.page?.offset; const body=r.tool==='issue_tracker_search'?{metadata:{page:{offset,total:1,nextOffset:null}},data:{items:[item],treeItems:[item]}}:{data:item}; r.result=Promise.resolve({ok:true,result:{details:{mcpResult:{structuredContent:body}}}})}},on(_n,fn){start=fn}}); await start({}, {shutdown(){}});}`,
   { mode: 0o700 },
 );
 writeFileSync(
@@ -1643,6 +1644,13 @@ test("confirmation of the complete agreement starts an independent development s
   );
   const developmentCard = (await owner.state()).cards.find((c: { title: string }) => c.title === "开发问题");
   assert.ok(developmentCard);
+  const beforeCommit = readFileSync(progressLog, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line))
+    .filter((entry) => entry.data.target.id === next.id);
+  assert.equal(beforeCommit.length, 1);
+  assert.match(beforeCommit[0].data.activity.content, /需求已确认/);
   await owner.answer(developmentCard.id, { choice: 0 });
   for (let i = 0; i < 150; i++) {
     await worker.tick();
@@ -1718,6 +1726,14 @@ test("approved agreement, passed checks and fresh eligibility produce one local 
   }
   const card = (await owner.state()).cards.find((c: { title: string }) => c.title === "确认第三份需求");
   assert.ok(card);
+  const writesBefore = existsSync(progressLog)
+    ? readFileSync(progressLog, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line))
+        .filter((entry) => entry.data.target.id === next.id)
+    : [];
+  assert.equal(writesBefore.length, 0);
   const worktree = join(home, "hasaki-worktree-ABC-3-avatar");
   const before = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
   writeFileSync(developmentEdit, "verified edit");
@@ -1734,6 +1750,18 @@ test("approved agreement, passed checks and fresh eligibility produce one local 
     "the check must use the restricted launcher",
   );
   assert.notEqual(after, before);
+  const writes = readFileSync(progressLog, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line))
+    .filter((entry) => entry.data.target.id === next.id);
+  assert.equal(writes.length, 2);
+  assert.notEqual(writes[0].metadata.idempotencyKey, writes[1].metadata.idempotencyKey);
+  assert.match(writes[0].data.activity.content, /需求已确认/);
+  assert.match(writes[1].data.activity.content, new RegExp(after));
+  assert.match(writes[1].data.activity.content, /已验证：开发检查通过/);
+  assert.match(writes[1].data.activity.content, /待验项：无/);
+  assert.equal(JSON.parse(readFileSync(itemPath, "utf8")).status, "TODO");
   assert.equal(
     execFileSync("git", ["rev-list", "--count", `${before}..HEAD`], { cwd: worktree, encoding: "utf8" }).trim(),
     "1",
@@ -3236,4 +3264,76 @@ test("an old development answer cannot reopen work after a newer agreement is ac
   assert.equal(existsSync(binding), false);
   writeFileSync(itemPath, JSON.stringify(item));
   for (const path of [alignmentOutput, developmentOutput, cmuxState, piLog, launchLog]) rmSync(path, { force: true });
+});
+
+test("lost commit progress response preserves the installed commit and resumes after authorization returns", async () => {
+  const next = { ...item, id: "ABC-700", rootId: "ABC-700" };
+  writeFileSync(itemPath, JSON.stringify(next));
+  writeFileSync(
+    alignmentOutput,
+    `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-confirm", title: "确认回写恢复", text: "范围：头像\n验收项：检查通过\n待验项：真机", options: ["确认整份约定", "继续讨论"] }] })}\n\`\`\``,
+  );
+  writeFileSync(developmentOutput, "已完成开发");
+  writeFileSync(developmentEdit, "recovery edit");
+  await source.event({
+    id: "progress-recovery",
+    type: "issue.ready",
+    subject: next.id,
+    summary: "ready",
+    detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
+  });
+  const waitCard = async (title: string) => {
+    for (let i = 0; i < 250; i++) {
+      await worker.tick();
+      const card = (await owner.state()).cards.find(
+        (c: { title: string; state: string }) => c.title === title && c.state === "open",
+      );
+      if (card && worker.entries().length === 0) return card;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    throw new Error(`missing card ${title}`);
+  };
+  try {
+    const card = await waitCard("确认回写恢复");
+    writeFileSync(join(home, "lose-progress"), "commit");
+    await owner.answer(card.id, { choice: 0 });
+    const recovery = await waitCard("请核对工作项和访问权限");
+    const worktree = join(home, "hasaki-worktree-ABC-700-avatar");
+    const commit = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
+    assert.equal(execFileSync("git", ["show", "HEAD:file"], { cwd: worktree, encoding: "utf8" }), "recovery edit");
+    writeFileSync(trackerDown, "denied");
+    await owner.answer(recovery.id, { choice: 0 });
+    const retry = await waitCard("请核对工作项和访问权限");
+    assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), commit);
+    rmSync(trackerDown);
+    await owner.answer(retry.id, { choice: 0 });
+    for (let i = 0; i < 250; i++) {
+      await worker.tick();
+      const attempts = readFileSync(progressLog, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line))
+        .filter((entry) => entry.data.target.id === next.id);
+      if (attempts.length === 3 && worker.entries().length === 0) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    const attempts = readFileSync(progressLog, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line))
+      .filter((entry) => entry.data.target.id === next.id);
+    assert.equal(attempts.length, 3);
+    assert.deepEqual(attempts[1], attempts[2]);
+    const ledger = Object.values(JSON.parse(readFileSync(join(home, "progress-ledger.json"), "utf8"))).filter(
+      (entry: any) => entry.data.target.id === next.id,
+    );
+    assert.equal(ledger.length, 2);
+    assert.notEqual(attempts[0].metadata.idempotencyKey, attempts[1].metadata.idempotencyKey);
+    assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), commit);
+    assert.equal(JSON.parse(readFileSync(itemPath, "utf8")).status, "TODO");
+  } finally {
+    for (const path of [alignmentOutput, developmentOutput, developmentEdit, trackerDown, join(home, "lose-progress")])
+      rmSync(path, { force: true });
+    writeFileSync(itemPath, JSON.stringify(item));
+  }
 });

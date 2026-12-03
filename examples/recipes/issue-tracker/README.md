@@ -4,11 +4,11 @@
 
 ## 启用前
 
-1. 在公司内网或 VPN 中配置 Pi 和 `pi-mcp-adapter`，在 Pi 里运行 `/mcp-auth tt-mcp`。登录账号需要 `issue-tracker` 权限及企业邮箱映射。配置只读可用的 `tt-mcp`，不要把凭据放进示例。
+1. 在公司内网或 VPN 中配置 Pi 和 `pi-mcp-adapter`，在 Pi 里运行 `/mcp-auth tt-mcp`。登录账号需要 `issue-tracker` 权限及企业邮箱映射。采集配置只开放只读工具；接收配置还需开放进展回写工具，不要把凭据放进示例。
 2. 安装并登录 `lark-cli` 本人身份，确认本人能读需要的飞书文档。工作项中的文档由 `lark-cli docs +fetch --as user` 分页读取。子任务没有自己的需求时，使用配置的 Pi 模型判断上级资料是否明确覆盖它；模型只能调用读取这一份私有资料的工具，不能执行命令、改文件或调用 MCP。
 3. 在安装目录的 `examples/recipes/issue-tracker/` 创建 `issue-tracker.json`，只填可信配置：`{"categoryId":"替换成头像市集分类ID","memberId":"替换成负责人成员ID","classifierModel":"替换成Pi模型ID"}`。不要提交真实配置或业务资料。存量和待发送事件保存在同目录 `issue-tracker-state.json`，文件含业务标识，限制目录为本人可读写。
 4. 采集和接收必须用不同的操作系统账号分别运行接单程序，工作目录也要分开；不要只给同一账号注册两个名字。为中台的 `issue-tracker` 来源创建单独的来源密钥，将密钥和采集配置保存在只有采集账号可读写的目录中，接收账号不得读取。只给采集程序的服务配置 `ISSUE_TRACKER_SOURCE_KEY_FILE` 为密钥文件绝对路径、`ISSUE_TRACKER_HUB_URL` 为中台地址、`ISSUE_TRACKER_ADAPTER_EXTENSION` 为已安装的 `pi-mcp-adapter/index.ts` 绝对路径。只读采集进程不会收到密钥文件路径或密钥。不要使用本人、通道或接单程序密钥代替来源密钥。
-5. 把 `rules.json` 的来源、Agent 和规则合并进自己的规则文件，替换接单电脑、可信试点仓库路径和已安装的 `receive-run.ts` 绝对路径。在接收账号可读的私有位置另建配置，例如 `{"repo":"试点仓库绝对路径","categoryId":"分类ID","memberId":"负责人成员ID","classifierModel":"Pi模型ID","alignmentSkill":"grill-with-docs 的 SKILL.md 绝对路径","alignmentTools":"read,bash,mcp","mcpConfig":"只读 MCP 配置的绝对路径"}`；给接收服务设置 `ISSUE_TRACKER_RECEIVER_CONFIG` 和 `ISSUE_TRACKER_ADAPTER_EXTENSION`。MCP 配置只放只读工作项和蓝湖工具，接收账号需要自己的只读工作项授权，不能读取采集来源密钥。`bash` 能调用本机命令，不提供文件系统隔离；按需用系统账号或沙箱限制。先用 `agent-autoloop check` 检查设置，再用临时中台、假服务和假命令验证。
+5. 把 `rules.json` 的来源、Agent 和规则合并进自己的规则文件，替换接单电脑、可信试点仓库路径和已安装的 `receive-run.ts` 绝对路径。在接收账号可读的私有位置另建配置，例如 `{"repo":"试点仓库绝对路径","categoryId":"分类ID","memberId":"负责人成员ID","classifierModel":"Pi模型ID","alignmentSkill":"grill-with-docs 的 SKILL.md 绝对路径","alignmentTools":"read,bash,mcp","mcpConfig":"工作项读取及进展回写 MCP 配置的绝对路径"}`；给接收服务设置 `ISSUE_TRACKER_RECEIVER_CONFIG` 和 `ISSUE_TRACKER_ADAPTER_EXTENSION`。MCP 配置只放工作项读取、进展回写和蓝湖工具，接收账号需要自己的工作项授权，不能读取采集来源密钥。`bash` 能调用本机命令，不提供文件系统隔离；按需用系统账号或沙箱限制。先用 `agent-autoloop check` 检查设置，再用临时中台、假服务和假命令验证。
 
 采集每次读完整工作区分页。资格取候选自身的负责人、状态和删除标记，分类取根事项；只作为协作者不会接单。优先接最细的合格子项；接父项时，事件资料列出同事负责而排除的子项，以及需在需求对齐时确认的未分配子项。已经接到的上级覆盖范围不会再自动接重叠的子项；已经接到的子项也不会让上级的剩余范围另开一单。
 
@@ -48,4 +48,6 @@ env -i PATH="$PATH" node reconcile.ts 事件编号 发送次数 unsent
 
 开发会话结束后，接收程序用可信配置的 `developmentCheck` 命令检查只读的待提交快照。命令从文件描述符 3 读取已确认的需求约定，须实际运行项目检查并核对核心验收项；只有退出码为 0 且输出 JSON `{"coreVerified":true}` 才能继续提交。检查失败、未配置或核心功能仍待验证时不提交。后端联调和真机验证只有在不妨碍判断核心功能、且已列入确认约定时才能留作待验。这个字段由检查命令负责判断，不能用固定值代替实际验收。
 
-这个示例的自动检查只使用假服务。启用真实连接前，仍需在本人环境核对内网、授权、文档读取、分类结果、cmux、接收规则和启动隔离。它不自动回写工作项、推送或上线。
+需求约定经本人确认后，接收程序向实际接到的工作项追加一条进展；本地提交实际安装后再追加一条，写明提交号、开发检查结果和确认过的待验项。两条进展分别使用稳定的幂等键，响应丢失时沿用原内容和原键；授权或连接受阻时保留约定、改动和提交，发卡片等待恢复。工作项状态仍由本人维护。
+
+这个示例的自动检查只使用假服务。启用真实连接前，仍需在本人环境核对内网、授权、文档读取、分类结果、cmux、接收规则和启动隔离。它不自动推送或上线。

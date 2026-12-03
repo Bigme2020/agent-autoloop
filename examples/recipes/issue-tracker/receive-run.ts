@@ -22,6 +22,7 @@ import { resumeDispatch } from "./resume.ts";
 import { workspaceStateDir } from "./workspace.ts";
 import { lockWorkspace } from "./workspace-lock.ts";
 import { preflight, protectedWorkspace } from "./launcher-preflight.ts";
+import { publishProgress } from "./progress.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "issue-receiver-"));
 let reference = "";
@@ -785,8 +786,9 @@ try {
       PI_MCP_CONFIG_MODE: "exclusive",
     };
     delete env.ISSUE_TRACKER_SOURCE_KEY_FILE;
+    delete env.ISSUE_TRACKER_PROGRESS_INPUT;
     const pi = process.env.ISSUE_TRACKER_PI ?? "pi";
-    const verify = () =>
+    const verify = (extraEnv: NodeJS.ProcessEnv = {}) =>
       spawnSync(
         pi,
         [
@@ -810,8 +812,17 @@ try {
           "--mode",
           "rpc",
         ],
-        { env, encoding: "utf8", timeout: 600_000, maxBuffer: 1024 * 1024 },
+        { env: { ...env, ...extraEnv }, encoding: "utf8", timeout: 600_000, maxBuffer: 1024 * 1024 },
       );
+    const publish = (request: { id: string; key: string; content: string }) => {
+      const progressPath = join(dir, "progress.json");
+      writeFileSync(progressPath, JSON.stringify(request), { mode: 0o600 });
+      rmSync(output, { force: true });
+      const response = verify({ ISSUE_TRACKER_PROGRESS_INPUT: progressPath });
+      if (response.error || response.status !== 0 || !existsSync(output)) throw new Error("Progress write failed");
+      const acknowledgement = JSON.parse(readFileSync(output, "utf8"));
+      if (acknowledgement?.acknowledged !== true) throw new Error("Progress write not acknowledged");
+    };
     const run = verify();
     if (run.error || run.status !== 0) throw new Error("Receiver verification failed");
     const result = JSON.parse(readFileSync(output, "utf8"));
@@ -901,6 +912,15 @@ try {
           renameSync(temporary, currentAgreementPath);
         }
       }
+      publishProgress(stateDir, itemId, "agreement", `需求已确认\n${agreement.text}`, publish);
+      const publishCommit = (commit: string) =>
+        publishProgress(
+          stateDir,
+          itemId,
+          "commit",
+          `本地提交：${commit}\n已验证：开发检查通过\n${agreement.text}`,
+          publish,
+        );
       rmSync(currentDevelopmentPath, { force: true });
       {
         if (
@@ -1057,6 +1077,8 @@ try {
             throw new Error("Development agreement is no longer current");
           refTransaction(current, current === intent.head ? intent.commit : undefined);
           git("read-tree", intent.commit);
+          refTransaction(intent.commit);
+          publishCommit(intent.commit);
           refTransaction(intent.commit);
           completeWorkspace(cmux, entry, `${itemId} · ${result.item.title}`);
           const temporary = `${receiptPath}.${process.pid}.tmp`;
@@ -1340,6 +1362,8 @@ try {
                 realIndex("diff", "--cached", "--quiet");
                 refTransaction(head, commit);
                 realIndex("read-tree", commit);
+                refTransaction(commit);
+                publishCommit(commit);
                 refTransaction(commit);
                 completeWorkspace(cmux, entry, `${itemId} · ${result.item.title}`);
                 verifiedCommit = commit;

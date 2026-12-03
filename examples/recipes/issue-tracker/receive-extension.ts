@@ -28,8 +28,30 @@ export default function extension(pi: Pi) {
       )
         throw new Error("Invalid receiver configuration");
       const input = JSON.parse(readFileSync(contextPath, "utf8"));
-      const result = await receive(input, config, trackerFromEvents(pi.events));
-      writeFileSync(output, JSON.stringify(result), { mode: 0o600 });
+      const tracker = trackerFromEvents(pi.events);
+      const progressPath = process.env.ISSUE_TRACKER_PROGRESS_INPUT;
+      if (progressPath) {
+        const progress: unknown = JSON.parse(readFileSync(progressPath, "utf8"));
+        if (
+          !progress ||
+          typeof progress !== "object" ||
+          !("id" in progress) ||
+          typeof progress.id !== "string" ||
+          !progress.id ||
+          !("key" in progress) ||
+          typeof progress.key !== "string" ||
+          !progress.key ||
+          !("content" in progress) ||
+          typeof progress.content !== "string" ||
+          !progress.content
+        )
+          throw new Error("Invalid progress request");
+        await tracker.publishActivity(progress.id, progress.key, progress.content);
+        writeFileSync(output, JSON.stringify({ acknowledged: true }), { mode: 0o600 });
+      } else {
+        const result = await receive(input, config, tracker);
+        writeFileSync(output, JSON.stringify(result), { mode: 0o600 });
+      }
     } finally {
       context.shutdown();
     }

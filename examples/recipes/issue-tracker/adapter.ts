@@ -37,7 +37,9 @@ function workItem(value: unknown): WorkItem {
     throw new Error("Invalid tracker item");
   return row as WorkItem;
 }
-export function trackerFromEvents(events: Events): Tracker {
+export function trackerFromEvents(events: Events): Tracker & {
+  publishActivity(id: string, key: string, content: string): Promise<void>;
+} {
   async function call(tool: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
     const request: Request = { version: 1, server: "tt-mcp", tool, args };
     events.emit("pi-mcp-adapter:runtime-tool-call:v1", request);
@@ -74,6 +76,12 @@ export function trackerFromEvents(events: Events): Tracker {
     return content;
   }
   return {
+    async publishActivity(id, key, content) {
+      await call("issue_tracker_publish_activity", {
+        metadata: { idempotencyKey: key },
+        data: { target: { id }, activity: { type: "PROGRESS_UPDATE", content } },
+      });
+    },
     async search(offset) {
       const result = await call("issue_tracker_search", {
         data: { filter: { scope: "WORKSPACE" } },
