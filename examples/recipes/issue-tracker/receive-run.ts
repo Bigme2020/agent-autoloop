@@ -949,6 +949,7 @@ try {
           GIT_CONFIG_NOSYSTEM: "1",
           GIT_CONFIG_GLOBAL: "/dev/null",
         };
+        const hardenGit = ["-c", "core.fsync=objects,reference,index", "-c", "core.fsyncMethod=fsync"];
         const directRef = () => {
           const symbolic = spawnSync("git", ["symbolic-ref", "-q", pinnedRef], { cwd: result.path, env: gitEnv });
           if (symbolic.error || symbolic.status !== 1) throw new Error("Task ref changed");
@@ -974,7 +975,7 @@ try {
           };
           check(expected);
           if (next) {
-            const command = spawnSync("git", ["update-ref", "--no-deref", pinnedRef, next, expected], {
+            const command = spawnSync("git", [...hardenGit, "update-ref", "--no-deref", pinnedRef, next, expected], {
               cwd: result.path,
               env: gitEnv,
               encoding: "utf8",
@@ -1026,7 +1027,7 @@ try {
           const git = (...args: string[]) => {
             const command = spawnSync(
               "git",
-              ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", ...args],
+              [...hardenGit, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", ...args],
               {
                 cwd: result.path,
                 env: { PATH: process.env.PATH, HOME: dir, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
@@ -1051,6 +1052,7 @@ try {
             const command = spawnSync(
               "git",
               [
+                ...hardenGit,
                 "-c",
                 "core.hooksPath=/dev/null",
                 "-c",
@@ -1227,6 +1229,7 @@ try {
                 const command = spawnSync(
                   "git",
                   [
+                    ...hardenGit,
                     "-c",
                     "core.hooksPath=/dev/null",
                     "-c",
@@ -1252,7 +1255,7 @@ try {
               const realIndex = (...args: string[]) => {
                 const command = spawnSync(
                   "git",
-                  ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", ...args],
+                  [...hardenGit, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", ...args],
                   { cwd: result.path, env: realIndexEnv, encoding: "utf8", timeout: 600_000 },
                 );
                 if (command.error || command.status !== 0) throw new Error("Workspace index changed");

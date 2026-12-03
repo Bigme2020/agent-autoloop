@@ -1,4 +1,4 @@
-// Failure modes: staged edits after an installed commit's lost writeback response are overwritten or block recovery; mixed and repeated wake-ups duplicate work or suppress unrelated questions; a completed claim loses wrapped pending timers; a pending bundle becomes unreachable after its claiming run expires while a late result remains valid; an old development answer restarts work after a newer agreement was accepted; distinct dispatches for one item lose recovery cards during an outage; a successful checked development result is rerun after a tracker outage; a failed development result is cached across hub retries; a cached receipt loses inputs merged into the same run; a claimed job loses its session or pending answers across separate outage turns and deferral; a fresh dispatch hides an agreement or development answer; batched dispatches are stranded or exceed the receipt timer limit; full receipts delay cancellation or moves of imminent timers; cached commit completions lack proof or use indirect HEAD refs.
+// Failure modes: Git objects, refs or the real index are not hardened before the installed checkpoint; staged edits after an installed commit's lost writeback response are overwritten or block recovery; mixed and repeated wake-ups duplicate work or suppress unrelated questions; a completed claim loses wrapped pending timers; a pending bundle becomes unreachable after its claiming run expires while a late result remains valid; an old development answer restarts work after a newer agreement was accepted; distinct dispatches for one item lose recovery cards during an outage; a successful checked development result is rerun after a tracker outage; a failed development result is cached across hub retries; a cached receipt loses inputs merged into the same run; a claimed job loses its session or pending answers across separate outage turns and deferral; a fresh dispatch hides an agreement or development answer; batched dispatches are stranded or exceed the receipt timer limit; full receipts delay cancellation or moves of imminent timers; cached commit completions lack proof or use indirect HEAD refs.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -2052,9 +2052,12 @@ test("receiver recovers a moved task ref without running development twice", asy
   mkdirSync(bin, { recursive: true });
   const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
   const marker = join(home, "interrupt-update-ref");
+  const gitLog = join(home, "hardening-git.log");
+  git("config", "core.fsync", "none");
+  git("config", "core.fsyncMethod", "writeout-only");
   writeFileSync(
     join(bin, "git"),
-    `#!${process.execPath}\nimport {spawnSync} from 'node:child_process'; import {existsSync,rmSync} from 'node:fs'; const r=spawnSync(${JSON.stringify(realGit)},process.argv.slice(2),{stdio:'inherit',env:process.env}); if(r.status===0 && process.argv.includes('update-ref') && existsSync(${JSON.stringify(marker)})) {rmSync(${JSON.stringify(marker)}); process.kill(process.ppid,'SIGKILL');} process.exit(r.status ?? 1);`,
+    `#!${process.execPath}\nimport {spawnSync} from 'node:child_process'; import {existsSync,rmSync,appendFileSync,readdirSync,readFileSync} from 'node:fs'; const args=process.argv.slice(2); let n=0; while(args[n]==='-c') n+=2; const cmd=args[n]; if(['add','write-tree','commit-tree','update-ref','read-tree'].includes(cmd)) { const config=(key)=>spawnSync(${JSON.stringify(realGit)},[...args.slice(0,n),'config','--get',key],{encoding:'utf8',env:process.env}).stdout.trim(); const dir=${JSON.stringify(join(stateDir, "commit-intents"))}; const installed=existsSync(dir) && readdirSync(dir).some(name=>{const intent=JSON.parse(readFileSync(dir+'/'+name,'utf8')); return intent.itemId===${JSON.stringify(next.id)} && intent.installed;}); appendFileSync(${JSON.stringify(gitLog)},JSON.stringify({cmd,fsync:config('core.fsync'),method:config('core.fsyncMethod'),index:process.env.GIT_INDEX_FILE ?? null,installed:!!installed})+'\\n'); } const r=spawnSync(${JSON.stringify(realGit)},args,{stdio:'inherit',env:process.env}); if(r.status===0 && args.includes('update-ref') && existsSync(${JSON.stringify(marker)})) {rmSync(${JSON.stringify(marker)}); process.kill(process.ppid,'SIGKILL');} process.exit(r.status ?? 1);`,
     { mode: 0o700 },
   );
   const receiver = join(dirname(fileURLToPath(import.meta.url)), "../examples/recipes/issue-tracker/receive-run.ts");
@@ -2162,6 +2165,28 @@ test("receiver recovers a moved task ref without running development twice", asy
   assert.equal(readFileSync(launchLog, "utf8"), calls);
   assert.equal(execFileSync(realGit, ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), committed);
   assert.equal(execFileSync(realGit, ["status", "--porcelain"], { cwd: worktree, encoding: "utf8" }), "");
+  const hardening = readFileSync(gitLog, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  const commitEntry = hardening.findIndex((entry) => entry.cmd === "commit-tree");
+  const refEntry = hardening.findIndex((entry, index) => index > commitEntry && entry.cmd === "update-ref");
+  const indexEntry = hardening.findIndex(
+    (entry, index) => index > refEntry && entry.cmd === "read-tree" && !entry.index,
+  );
+  assert.ok(commitEntry >= 0 && refEntry > commitEntry && indexEntry > refEntry);
+  for (const entry of [
+    ...hardening.filter((entry, index) => index <= commitEntry && ["add", "write-tree"].includes(entry.cmd)),
+    hardening[commitEntry],
+    hardening[refEntry],
+    hardening[indexEntry],
+  ]) {
+    assert.equal(entry.fsync, "objects,reference,index");
+    assert.equal(entry.method, "fsync");
+    assert.equal(entry.installed, false);
+  }
+  git("config", "--unset", "core.fsync");
+  git("config", "--unset", "core.fsyncMethod");
   writeFileSync(intentPath, JSON.stringify({ ...originalIntent, tree: before }));
   const invalidCached = spawnSync(process.execPath, [receiver], { cwd: repo, env, encoding: "utf8" });
   assert.doesNotMatch(invalidCached.stdout, /已完成开发/);
