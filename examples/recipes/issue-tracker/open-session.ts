@@ -90,6 +90,7 @@ try {
     ISSUE_TRACKER_RECEIVER_CONFIG: configPath,
   };
   delete env.ISSUE_TRACKER_SOURCE_KEY_FILE;
+  delete env.ISSUE_TRACKER_PROGRESS_INPUT;
   const materialPath = join(stateDir, `${createHash("sha256").update(itemId).digest("hex")}.materials.json`);
   const dir = mkdtempSync(join(tmpdir(), "issue-manual-verify-"));
   try {

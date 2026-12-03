@@ -1,4 +1,4 @@
-// Failure modes: milestone retries publish duplicate progress or target the wrong work item.
+// Failure modes: milestone retries publish duplicate progress, target the wrong work item, or acknowledge an error.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -28,6 +28,25 @@ test("tracker progress uses the supplied item and stable idempotency key", async
       },
     },
   ]);
+});
+
+test("tracker rejects malformed and business-error progress responses", async () => {
+  for (const response of [
+    { metadata: { error: { message: "denied" } }, data: null },
+    { data: null },
+    {},
+    { metadata: { error: "denied" }, data: {} },
+  ]) {
+    const tracker = trackerFromEvents({
+      emit(_name, request) {
+        request.result = Promise.resolve({
+          ok: true,
+          result: { details: { mcpResult: { structuredContent: response } } },
+        });
+      },
+    });
+    await assert.rejects(tracker.publishActivity("child-1", "key", "进展"));
+  }
 });
 
 test("lost acknowledgements retry the original progress while acknowledged milestones stay complete", () => {

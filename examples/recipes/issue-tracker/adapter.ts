@@ -73,14 +73,17 @@ export function trackerFromEvents(events: Events): Tracker & {
     if (result.isError === true) throw new Error("Tracker request failed");
     const content = object(result.structuredContent);
     if (content.omitted === true) throw new Error("Tracker response was truncated");
+    if (content.metadata !== undefined && object(content.metadata).error != null)
+      throw new Error("Tracker request failed");
     return content;
   }
   return {
     async publishActivity(id, key, content) {
-      await call("issue_tracker_publish_activity", {
+      const result = await call("issue_tracker_publish_activity", {
         metadata: { idempotencyKey: key },
         data: { target: { id }, activity: { type: "PROGRESS_UPDATE", content } },
       });
+      object(result.data);
     },
     async search(offset) {
       const result = await call("issue_tracker_search", {

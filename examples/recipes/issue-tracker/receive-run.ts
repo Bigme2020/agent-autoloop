@@ -1056,10 +1056,6 @@ try {
             encoding: "utf8",
           });
           if (filters.error || filters.status !== 1) throw new Error("Git filters are not allowed");
-          workspace("read-tree", intent.head);
-          workspace("add", "-A");
-          if (workspace("write-tree") !== intent.tree) throw new Error("Checked content changed");
-          refTransaction(current);
           const receiptHash = createHash("sha256").update(intent.receipt).digest("hex");
           if (
             git("rev-list", "--parents", "-n", "1", intent.commit) !== `${intent.commit} ${intent.head}` ||
@@ -1067,6 +1063,12 @@ try {
             git("show", "-s", "--format=%B", intent.commit) !== `Complete ${itemId}\n\nReceipt-SHA256: ${receiptHash}`
           )
             throw new Error("Invalid commit intent");
+          if (current === intent.head) {
+            workspace("read-tree", intent.head);
+            workspace("add", "-A");
+            if (workspace("write-tree") !== intent.tree) throw new Error("Checked content changed");
+          }
+          refTransaction(current);
           const indexTree = git("write-tree");
           if (
             indexTree !== git("rev-parse", `${intent.head}^{tree}`) &&

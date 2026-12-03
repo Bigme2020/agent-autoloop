@@ -1,4 +1,4 @@
-// Failure modes: manual resume races an automatic round or loads broader ambient Pi resources.
+// Failure modes: manual resume races an automatic round, inherits write mode, or loads broader ambient Pi resources.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
@@ -136,7 +136,7 @@ test("manual resume uses the same lock and trusted Pi resources", () => {
       launchLog = join(dir, "launch.json");
     writeFileSync(
       pi,
-      `#!${process.execPath}\nconst fs=require('node:fs'); if(process.argv.includes('rpc')) {if(process.env.FAKE_VERIFY_FAIL) process.exit(1); fs.writeFileSync(process.env.ISSUE_TRACKER_RECEIVER_OUTPUT,JSON.stringify({item:{id:'ABC-1'},path:process.cwd(),materials:{fresh:true}}));} else fs.writeFileSync(process.env.FAKE_LOG, JSON.stringify({argv:process.argv, mode:process.env.PI_MCP_CONFIG_MODE, cwd:process.cwd()}));`,
+      `#!${process.execPath}\nconst fs=require('node:fs'); if(process.argv.includes('rpc')) {if(process.env.ISSUE_TRACKER_PROGRESS_INPUT) fs.writeFileSync(${JSON.stringify(join(dir, "published"))}, 'published'); if(process.env.FAKE_VERIFY_FAIL) process.exit(1); fs.writeFileSync(process.env.ISSUE_TRACKER_RECEIVER_OUTPUT,JSON.stringify({item:{id:'ABC-1'},path:process.cwd(),materials:{fresh:true}}));} else fs.writeFileSync(process.env.FAKE_LOG, JSON.stringify({argv:process.argv, mode:process.env.PI_MCP_CONFIG_MODE, cwd:process.cwd()}));`,
       { mode: 0o700 },
     );
     writeFileSync(
@@ -186,7 +186,12 @@ test("manual resume uses the same lock and trusted Pi resources", () => {
         alignmentSessionDir: dir,
       }),
     );
-    assert.equal(spawnSync(process.execPath, args, opts).status, 0);
+    assert.equal(
+      spawnSync(process.execPath, args, { ...opts, env: { ...opts.env, ISSUE_TRACKER_PROGRESS_INPUT: "/inherited" } })
+        .status,
+      0,
+    );
+    assert.throws(() => readFileSync(join(dir, "published")));
     const launch = JSON.parse(readFileSync(launchLog, "utf8"));
     assert.equal(launch.args[2], "alignment");
     assert.equal(launch.secret, undefined);

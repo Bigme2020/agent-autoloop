@@ -3306,6 +3306,7 @@ test("lost commit progress response preserves the installed commit and resumes a
     const retry = await waitCard("请核对工作项和访问权限");
     assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), commit);
     rmSync(trackerDown);
+    writeFileSync(join(worktree, "file"), "later ordinary edit");
     await owner.answer(retry.id, { choice: 0 });
     for (let i = 0; i < 250; i++) {
       await worker.tick();
@@ -3330,6 +3331,7 @@ test("lost commit progress response preserves the installed commit and resumes a
     assert.equal(ledger.length, 2);
     assert.notEqual(attempts[0].metadata.idempotencyKey, attempts[1].metadata.idempotencyKey);
     assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), commit);
+    assert.equal(readFileSync(join(worktree, "file"), "utf8"), "later ordinary edit");
     assert.equal(JSON.parse(readFileSync(itemPath, "utf8")).status, "TODO");
   } finally {
     for (const path of [alignmentOutput, developmentOutput, developmentEdit, trackerDown, join(home, "lose-progress")])
