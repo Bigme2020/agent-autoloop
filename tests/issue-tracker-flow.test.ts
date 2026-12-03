@@ -209,6 +209,103 @@ async function drain() {
   }
   throw new Error("worker did not finish");
 }
+test("changed approved material returns to the original alignment session before resuming development", async () => {
+  const next = { ...item, id: "ABC-97", rootId: "ABC-97" };
+  const title = "确认变更前的需求";
+  const originalPi = readFileSync(pi, "utf8");
+  writeFileSync(
+    pi,
+    originalPi.replace(
+      ".tracker.item.description!=='requirements'",
+      ".tracker.item.description.startsWith('requirements')===false",
+    ),
+  );
+  writeFileSync(itemPath, JSON.stringify(next));
+  writeFileSync(
+    alignmentOutput,
+    `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({
+      ask: [
+        {
+          key: "issue-confirm",
+          title,
+          text: "范围：头像\n验收项：显示头像\n待验项：无",
+          options: ["确认整份约定", "继续讨论"],
+        },
+      ],
+    })}\n\`\`\``,
+  );
+  try {
+    await source.event({
+      id: "realign-97",
+      type: "issue.ready",
+      subject: next.id,
+      summary: "ready",
+      detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
+    });
+    for (let i = 0; i < 150; i++) {
+      await worker.tick();
+      if (
+        (await owner.state()).cards.some((c: { title: string }) => c.title === title) &&
+        worker.entries().length === 0
+      )
+        break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    const card = (await owner.state()).cards.find((c: { title: string }) => c.title === title);
+    assert.ok(card);
+    await approveAgreement(card);
+    for (let i = 0; i < 150; i++) {
+      await worker.tick();
+      if (
+        (await owner.state()).cards.some(
+          (c: { title: string; state: string }) => c.title === "开发问题" && c.state === "open",
+        ) &&
+        worker.entries().length === 0
+      )
+        break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    const development = (await owner.state()).cards.find(
+      (c: { title: string; state: string }) => c.title === "开发问题" && c.state === "open",
+    );
+    assert.ok(development);
+    const worktree = join(home, "hasaki-worktree-ABC-97-avatar");
+    writeFileSync(join(worktree, "file"), "unfinished edit");
+    writeFileSync(itemPath, JSON.stringify({ ...next, description: "requirements: show a purchase button" }));
+    writeFileSync(
+      alignmentOutput,
+      `重新对齐\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ title: "确认受影响范围", text: "购买按钮需要确认", options: ["继续", "稍后"] }] })}\n\`\`\``,
+    );
+    await owner.answer(development.id, { choice: 0 });
+    for (let i = 0; i < 150; i++) {
+      await worker.tick();
+      if (
+        (await owner.state()).cards.some((c: { title: string }) => c.title === "确认受影响范围") &&
+        worker.entries().length === 0
+      )
+        break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    const calls = readFileSync(piLog, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    assert.deepEqual(readFileSync(launchLog, "utf8").trim().split("\n"), ["alignment", "development", "alignment"]);
+    assert.equal(calls[0][calls[0].indexOf("--session-id") + 1], calls[2][calls[2].indexOf("--session-id") + 1]);
+    assert.equal(readFileSync(join(worktree, "file"), "utf8"), "unfinished edit");
+    const digest = createHash("sha256").update(next.id).digest("hex");
+    const materials = JSON.parse(
+      readFileSync(join(repo, ".git", "issue-tracker-workspaces", `${digest}.materials.json`), "utf8"),
+    );
+    assert.equal(materials.previousTracker.item.description, "requirements");
+    assert.equal(materials.tracker.item.description, "requirements: show a purchase button");
+  } finally {
+    writeFileSync(pi, originalPi);
+    writeFileSync(itemPath, JSON.stringify(item));
+    for (const path of [alignmentOutput, cmuxState, piLog, launchLog]) rmSync(path, { force: true });
+  }
+});
+
 test("batched dispatches stay ordered across bounded pending wake-ups", () => {
   const next = { ...item, id: "ABC-90", rootId: "ABC-90" };
   writeFileSync(itemPath, JSON.stringify(next));
