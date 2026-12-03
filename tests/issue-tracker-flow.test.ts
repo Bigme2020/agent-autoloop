@@ -286,6 +286,7 @@ test("changed approved material returns to the original alignment session before
         break;
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
+    assert.ok((await owner.state()).cards.some((c: { title: string }) => c.title === "确认受影响范围"));
     const calls = readFileSync(piLog, "utf8")
       .trim()
       .split("\n")
