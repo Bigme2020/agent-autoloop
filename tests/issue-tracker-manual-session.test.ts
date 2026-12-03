@@ -2,12 +2,21 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { lockWorkspace } from "../examples/recipes/issue-tracker/workspace-lock.ts";
-import { alignmentSession } from "../examples/recipes/issue-tracker/cmux.ts";
+import { alignmentSession, stopWorkspace } from "../examples/recipes/issue-tracker/cmux.ts";
 
 test("manual B resume requires the current matching route and starts the original isolated session", () => {
   const dir = mkdtempSync(join(tmpdir(), "issue-manual-b-"));
@@ -133,6 +142,15 @@ test("manual B resume requires the current matching route and starts the origina
     assert.notEqual(spawnSync(process.execPath, args, opts).status, 0);
     assert.throws(() => readFileSync(log));
     writeFileSync(routePath, JSON.stringify(route));
+    for (const verifier of ["process.exit(7)", "process.exit(0)"]) {
+      writeFileSync(pi, `#!${process.execPath}\n${verifier};`, { mode: 0o700 });
+      const unavailable = spawnSync(process.execPath, args, opts);
+      assert.notEqual(unavailable.status, 0);
+      assert.match(unavailable.stderr, /打开会话/);
+      for (const part of [session, "development", hash, token, entry.window, entry.workspace])
+        assert.ok(unavailable.stderr.includes(part), part);
+      assert.throws(() => readFileSync(log));
+    }
     const cmux = join(dir, "cmux");
     const cmuxLog = join(dir, "cmux.log");
     writeFileSync(
@@ -158,6 +176,41 @@ test("manual B resume requires the current matching route and starts the origina
       calls.some((args: string[]) => args.includes("rename-workspace") && args.some((arg) => arg.includes("已停止"))),
     );
     assert.deepEqual(JSON.parse(readFileSync(join(dir, "agreements", `${digest}.${hash}.json`), "utf8")), agreement);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("failed stop notification is retried and a long title retains its stopped suffix", () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-stop-notify-"));
+  try {
+    const id = "LONG-1",
+      digest = createHash("sha256").update(id).digest("hex");
+    writeFileSync(
+      join(dir, `${digest}.alignment.json`),
+      JSON.stringify({ entry: { window: "w", workspace: "ws", surface: "s" } }),
+    );
+    const cmux = join(dir, "cmux"),
+      log = join(dir, "calls"),
+      failure = join(dir, "fail");
+    writeFileSync(failure, "fail");
+    writeFileSync(
+      cmux,
+      `#!${process.execPath}\nconst fs=require('node:fs'); const a=process.argv.slice(2); fs.appendFileSync(${JSON.stringify(log)},JSON.stringify(a)+'\\n'); if(a[0]==='notify' && fs.existsSync(${JSON.stringify(failure)})) process.exit(1);`,
+      { mode: 0o700 },
+    );
+    assert.throws(() => stopWorkspace(cmux, dir, id, "长".repeat(400)));
+    assert.equal(existsSync(join(dir, `${digest}.stopped.json.notified`)), false);
+    unlinkSync(failure);
+    stopWorkspace(cmux, dir, id, "长".repeat(400));
+    stopWorkspace(cmux, dir, id, "长".repeat(400));
+    const calls: string[][] = readFileSync(log, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    assert.equal(calls.filter((args) => args[0] === "notify").length, 2);
+    for (const args of calls.filter((args) => args[0] === "rename-workspace"))
+      assert.ok(args.at(-1)?.endsWith("已停止"));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

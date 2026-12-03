@@ -896,6 +896,10 @@ try {
     )
       throw new Error("Receiver verification failed");
     unlock = lockWorkspace(stateDir, `alignment:${result.item.id}`);
+    if (existsSync(stoppedPath)) {
+      stoppedTitle = JSON.parse(readFileSync(stoppedPath, "utf8")).title;
+      throw new Error("Work item no longer eligible");
+    }
     const protectedPaths = protectedWorkspace(result.path, stateDir);
     mkdirSync(sessions, { recursive: true, mode: 0o700 });
     openCommand = commandFor(result.path);

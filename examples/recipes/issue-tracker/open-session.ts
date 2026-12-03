@@ -148,7 +148,11 @@ try {
         timeout: 600_000,
       },
     );
-    if (verify.error || verify.status !== 0) throw new Error("工作项核对失败，请恢复连接和权限后重试。");
+    if (verify.error || verify.status !== 0 || !existsSync(output)) {
+      const quote = (value: string) => `'${value.replace(/'/g, "'\\''")}'`;
+      const reopen = `cd ${quote(process.cwd())} && ${[process.execPath, ...process.argv.slice(1)].map(quote).join(" ")}`;
+      throw new Error(`工作项核对失败，请恢复连接和权限后重试。打开会话：${reopen}`);
+    }
     const result = JSON.parse(readFileSync(output, "utf8"));
     if (result?.ineligible === true && result.item?.id === itemId && typeof result.item?.title === "string") {
       stopWorkspace(process.env.ISSUE_TRACKER_CMUX ?? "cmux", stateDir, itemId, result.item.title);

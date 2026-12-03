@@ -293,9 +293,11 @@ export function stopWorkspace(command: string, stateDir: string, itemId: string,
     typeof entry.surface !== "string"
   )
     throw new Error("Invalid alignment entry");
-  const label = `${itemId} · ${title} · 已停止`
-    .replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, "")
-    .slice(0, 300);
+  const suffix = " · 已停止";
+  const label =
+    `${itemId} · ${title}`
+      .replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, "")
+      .slice(0, 300 - suffix.length) + suffix;
   const renamed = spawnSync(
     command,
     ["rename-workspace", "--window", entry.window, "--workspace", entry.workspace, label],
@@ -304,8 +306,7 @@ export function stopWorkspace(command: string, stateDir: string, itemId: string,
   if (renamed.error || renamed.status !== 0) throw new Error("cmux workspace update failed");
   const notified = `${stopped}.notified`;
   if (!existsSync(notified)) {
-    writeFileSync(notified, "done\n", { mode: 0o600, flag: "wx" });
-    spawnSync(
+    const notification = spawnSync(
       command,
       [
         "notify",
@@ -322,6 +323,8 @@ export function stopWorkspace(command: string, stateDir: string, itemId: string,
       ],
       { stdio: "ignore", timeout: 15000 },
     );
+    if (notification.error || notification.status !== 0) throw new Error("cmux notification failed");
+    writeFileSync(notified, "done\n", { mode: 0o600, flag: "wx" });
   }
 }
 

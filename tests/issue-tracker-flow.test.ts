@@ -2500,6 +2500,76 @@ test("failed checks, changed content and lost eligibility never install a commit
   rmSync(developmentEdit);
 });
 
+test("manual stop between verification and lock prevents approved development and installation", async () => {
+  const next = { ...item, id: "RACE-STOP-05", rootId: "RACE-STOP-05" };
+  const title = "并发停止前确认需求";
+  writeFileSync(itemPath, JSON.stringify(next));
+  writeFileSync(
+    alignmentOutput,
+    `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-confirm", title, text: "范围：头像\n验收项：显示\n待验项：无", options: ["确认整份约定", "继续讨论"] }] })}\n\`\`\``,
+  );
+  await source.event({
+    id: "race-stop-approved",
+    type: "issue.ready",
+    subject: next.id,
+    summary: "ready",
+    detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
+  });
+  for (let i = 0; i < 200; i++) {
+    await worker.tick();
+    if (
+      (await owner.state()).cards.some((card: { title: string }) => card.title === title) &&
+      worker.entries().length === 0
+    )
+      break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  const card = (await owner.state()).cards.find((entry: { title: string }) => entry.title === title);
+  assert.ok(card);
+  const confirmation = await chooseDesign(card);
+  const stateDir = join(repo, ".git", "issue-tracker-workspaces");
+  const digest = createHash("sha256").update(next.id).digest("hex");
+  const saved = JSON.parse(readFileSync(join(stateDir, `${digest}.alignment.json`), "utf8"));
+  const stoppedPi = join(home, "race-stopped-pi"),
+    racePi = join(home, "race-approved-pi");
+  writeFileSync(
+    stoppedPi,
+    `#!${process.execPath}\nrequire('node:fs').writeFileSync(process.env.ISSUE_TRACKER_RECEIVER_OUTPUT,JSON.stringify({ineligible:true,item:{id:${JSON.stringify(next.id)},title:'Avatar'}}));`,
+    { mode: 0o700 },
+  );
+  const manualArgs = [
+    join(dirname(fileURLToPath(import.meta.url)), "../examples/recipes/issue-tracker/open-session.ts"),
+    configPath,
+    "/fake/adapter",
+    stateDir,
+    next.id,
+    saved.entry.session,
+    join(stateDir, "sessions"),
+  ];
+  writeFileSync(
+    racePi,
+    `#!${process.execPath}\nconst cp=require('node:child_process'); const r=cp.spawnSync(${JSON.stringify(pi)},process.argv.slice(2),{env:process.env,stdio:'inherit'}); if(r.status!==0) process.exit(r.status ?? 1); const m=cp.spawnSync(process.execPath,${JSON.stringify(manualArgs)},{cwd:${JSON.stringify(saved.path)},env:{...process.env,ISSUE_TRACKER_PI:${JSON.stringify(stoppedPi)}},stdio:'ignore'}); if(m.status===0) process.exit(9);`,
+    { mode: 0o700 },
+  );
+  const before = execFileSync("git", ["rev-parse", "HEAD"], { cwd: saved.path, encoding: "utf8" });
+  const launches = readFileSync(launchLog, "utf8");
+  try {
+    process.env.ISSUE_TRACKER_PI = racePi;
+    await owner.answer(confirmation.id, { choice: 0 });
+    for (let i = 0; i < 200; i++) {
+      await worker.tick();
+      if (existsSync(join(stateDir, `${digest}.stopped.json`)) && worker.entries().length === 0) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok(existsSync(join(stateDir, `${digest}.stopped.json`)));
+    assert.equal(readFileSync(launchLog, "utf8"), launches);
+    assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: saved.path, encoding: "utf8" }), before);
+  } finally {
+    process.env.ISSUE_TRACKER_PI = pi;
+    rmSync(alignmentOutput, { force: true });
+  }
+});
+
 test("a reassigned item stops before resuming an approved session", async () => {
   const next = { ...item, id: "STOP-205", rootId: "STOP-205" };
   const title = "停止前确认需求";
