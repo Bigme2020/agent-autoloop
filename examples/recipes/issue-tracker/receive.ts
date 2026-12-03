@@ -116,7 +116,19 @@ export async function receive(
     throw new IneligibleItem(item);
   }
   const deps = dependencies ?? { read: documentReader(), classify: classifier("pi", config.classifierModel ?? "") };
-  if ((await assessRequirements(item, parents(item), deps)) !== "yes")
+  const documents: { url: string; text: string }[] = [];
+  for (const source of [item, ...parents(item)]) {
+    const url = source.titleDocumentUrl?.trim();
+    if (url && !documents.some((document) => document.url === url)) documents.push({ url, text: await deps.read(url) });
+  }
+  const snapshotDeps = {
+    ...deps,
+    read: async (url: string) => {
+      const document = documents.find((entry) => entry.url === url);
+      return document ? document.text : deps.read(url);
+    },
+  };
+  if ((await assessRequirements(item, parents(item), snapshotDeps)) !== "yes")
     throw new Error("Work item requirements unavailable");
   const descendants = [...rows.values()].filter(
     (entry) =>
@@ -165,7 +177,7 @@ export async function receive(
       if (result.error || result.status !== 0) throw new Error("Dependency restore failed");
       writeFileSync(restored, "done\n", { mode: 0o600 });
     }
-    return { path, item, materials: { item, parents: parents(item), excluded, unassigned } };
+    return { path, item, materials: { item, parents: parents(item), excluded, unassigned, documents } };
   } finally {
     unlock();
   }

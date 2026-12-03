@@ -453,6 +453,20 @@ test("only a claimed and freshly eligible item creates a persistent worktree", a
     assert.equal(readFileSync(join(result.path, "restored"), "utf8"), "ci --ignore-scripts");
     writeFileSync(join(result.path, "file"), "edit");
     assert.equal((await receive({ events: [event], answers: [] }, config, tracker)).path, result.path);
+    item.titleDocumentUrl = "https://example.invalid/spec";
+    const deps = { read: async () => "Avatar requirements", classify: async () => ({}) };
+    const withDocument = await receive({ events: [event], answers: [] }, config, tracker, deps);
+    assert.deepEqual(withDocument.materials.documents, [{ url: item.titleDocumentUrl, text: "Avatar requirements" }]);
+    await assert.rejects(
+      receive({ events: [event], answers: [] }, config, tracker, {
+        ...deps,
+        read: async () => {
+          throw new Error("offline");
+        },
+      }),
+      /offline/,
+    );
+    assert.equal(readFileSync(join(result.path, "file"), "utf8"), "edit");
   } finally {
     delete process.env.FAKE_DESKTOP_LOG;
     process.env.PATH = originalPath;
