@@ -1594,6 +1594,7 @@ test("hub dispatch, answer and revalidation resume the same alignment session", 
 test("trusted frontend confirmation selects its skill and cannot create a commit", async () => {
   const next = { ...item, id: "FRONT-1", rootId: "FRONT-1" };
   const originalPi = readFileSync(pi, "utf8");
+  const originalLog = readFileSync(piLog);
   writeFileSync(
     pi,
     originalPi.replaceAll(
@@ -1645,6 +1646,133 @@ test("trusted frontend confirmation selects its skill and cannot create a commit
   rmSync(developmentEdit);
   writeFileSync(configPath, JSON.stringify(config));
   writeFileSync(pi, originalPi);
+  writeFileSync(piLog, originalLog);
+});
+
+test("frontend screenshots wait for the human before committing", async () => {
+  const next = { ...item, id: "SHOT-1", rootId: "SHOT-1" };
+  const originalPi = readFileSync(pi, "utf8");
+  const logs = [piLog, launchLog, cmuxState].map((path) => ({
+    path,
+    content: existsSync(path) ? readFileSync(path) : undefined,
+  }));
+  const config = JSON.parse(readFileSync(configPath, "utf8"));
+  try {
+    writeFileSync(
+      pi,
+      originalPi.replaceAll(
+        "process.argv.includes('/ship-logic')",
+        "process.argv.some(arg => arg.startsWith('/ship-logic'))",
+      ),
+    );
+    writeFileSync(itemPath, JSON.stringify(next));
+    writeFileSync(configPath, JSON.stringify({ ...config, frontendSkill: "/ship-logic-frontend" }));
+    writeFileSync(
+      alignmentOutput,
+      `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-confirm", title: "确认截图需求", text: "范围：头像\n验收项：显示头像\n待验项：无", options: ["确认整份约定", "继续讨论"] }] })}\n\`\`\``,
+    );
+    writeFileSync(developmentEdit, "frontend screenshot edit");
+    writeFileSync(
+      developmentOutput,
+      `请验收截图\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-screenshot", title: "验收截图", text: "请查看截图", options: ["通过", "修改"], about: "screenshot.png" }] })}\n\`\`\``,
+    );
+    await source.event({
+      id: "screenshot-one",
+      type: "issue.ready",
+      subject: next.id,
+      summary: "ready",
+      detail: JSON.stringify({ id: next.id, title: next.title, excluded: [], unassigned: [] }),
+    });
+    const waitCard = async (title: string) => {
+      for (let i = 0; i < 200; i++) {
+        await worker.tick();
+        const card = (await owner.state()).cards.find(
+          (entry: { title: string; state: string }) => entry.title === title && entry.state === "open",
+        );
+        if (card && worker.entries().length === 0) return card;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      throw new Error(`missing card ${title}`);
+    };
+    const agreement = await waitCard("确认截图需求");
+    const worktree = join(home, "hasaki-worktree-SHOT-1-avatar");
+    writeFileSync(join(worktree, "screenshot.png"), Buffer.from("89504e470d0a1a0a", "hex"));
+    const before = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
+    await owner.answer(agreement.id, { choice: 1 });
+    const invalidImage = await waitCard("请核对工作项和访问权限");
+    assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), before);
+    writeFileSync(
+      join(worktree, "screenshot.png"),
+      Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==",
+        "base64",
+      ),
+    );
+    await owner.answer(invalidImage.id, { choice: 0 });
+    const screenshot = await waitCard("验收截图");
+    assert.match(screenshot.text, /截图/);
+    assert.match(screenshot.text, /(?:\/|file:).*\.png/);
+    assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), before);
+    const calls = JSON.parse(readFileSync(cmuxState, "utf8")).calls;
+    assert.ok(calls.some((args: string[]) => args.includes("notify") && args.includes("surface-2")));
+    await owner.answer(screenshot.id, { choice: 1 });
+    const second = await waitCard("验收截图");
+    assert.notEqual(second.id, screenshot.id);
+    assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), before);
+    const sessions = readFileSync(piLog, "utf8")
+      .trim()
+      .split("\n")
+      .map((line: string) => JSON.parse(line))
+      .filter((args: string[]) => args.includes("/ship-logic-frontend"));
+    assert.equal(
+      sessions.at(-1)[sessions.at(-1).indexOf("--session-id") + 1],
+      sessions.at(-2)[sessions.at(-2).indexOf("--session-id") + 1],
+    );
+    writeFileSync(join(worktree, "file"), "changed after screenshot");
+    await owner.answer(second.id, { choice: 0 });
+    const replacement = await waitCard("验收截图");
+    assert.notEqual(replacement.id, second.id);
+    assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), before);
+    writeFileSync(developmentOutput, "已完成开发");
+    writeFileSync(trackerDown, "down");
+    await owner.answer(replacement.id, { choice: 0 });
+    const outage = await waitCard("请核对工作项和访问权限");
+    assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), before);
+    rmSync(trackerDown);
+    writeFileSync(recoveryMarker, "1");
+    await owner.answer(outage.id, { choice: 0 });
+    const recovery = await waitCard("请核对工作项和访问权限");
+    assert.notEqual(recovery.id, outage.id);
+    const interruptedCommit = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
+    assert.notEqual(interruptedCommit, before);
+    await owner.answer(recovery.id, { choice: 0 });
+    for (let i = 0; i < 250; i++) {
+      await worker.tick();
+      if (
+        execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim() !== before &&
+        worker.entries().length === 0
+      )
+        break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.equal(
+      execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(),
+      interruptedCommit,
+      "recovery must retain the already installed commit",
+    );
+  } finally {
+    rmSync(trackerDown, { force: true });
+    rmSync(recoveryMarker, { force: true });
+    rmSync(alignmentOutput, { force: true });
+    rmSync(developmentOutput, { force: true });
+    rmSync(developmentEdit, { force: true });
+    writeFileSync(configPath, JSON.stringify(config));
+    writeFileSync(pi, originalPi);
+    for (const { path, content } of logs) {
+      if (content) writeFileSync(path, content);
+      else rmSync(path, { force: true });
+    }
+  }
 });
 
 test("confirmation of the complete agreement starts an independent development session", async () => {

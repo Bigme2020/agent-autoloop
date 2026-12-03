@@ -12,9 +12,11 @@ import {
   mkdirSync,
   chmodSync,
   readdirSync,
+  realpathSync,
+  statSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { readMessage, repairPrompt, resultFrom } from "../../../worker/contract.ts";
 import { alignmentEntry, alignmentSession, completeWorkspace, developmentEntry, notifyAlignment } from "./cmux.ts";
@@ -22,6 +24,7 @@ import { resumeDispatch } from "./resume.ts";
 import { workspaceStateDir } from "./workspace.ts";
 import { lockWorkspace } from "./workspace-lock.ts";
 import { preflight, protectedWorkspace } from "./launcher-preflight.ts";
+import { readableScreenshot } from "./screenshot.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "issue-receiver-"));
 let reference = "";
@@ -556,7 +559,8 @@ try {
       JSON.stringify(route.options) !== JSON.stringify(answer.options) ||
       !(
         (route.kind === "agreement" && (answer.choice === 0 || (route.frontendSkill && answer.choice === 1))) ||
-        route.kind === "development"
+        route.kind === "development" ||
+        (route.kind === "screenshot" && (answer.choice === 0 || answer.choice === 1))
       )
     )
       return undefined;
@@ -864,6 +868,7 @@ try {
       title: unknown,
       options: unknown,
       binding?: { mode: string; skill: string },
+      screenshot?: { source: string; image: string; tree: string; head: string; nonce: string },
     ) => {
       const token = randomBytes(32).toString("hex");
       writeFileSync(
@@ -880,6 +885,7 @@ try {
             ? { frontendSkill: config.frontendSkill }
             : {}),
           ...(binding ? { binding } : {}),
+          ...(screenshot ? { screenshot } : {}),
         }),
         { mode: 0o600, flag: "wx" },
       );
@@ -943,7 +949,11 @@ try {
         ? readFileSync(currentAgreementPath, "utf8")
         : undefined;
       if (!restoredIntentKey && !existsSync(join(stateDir, "commit-intents", `${turnKey}.json`))) {
-        if (route.kind === "development" && currentAgreement && currentAgreement !== route.hash)
+        if (
+          (route.kind === "development" || route.kind === "screenshot") &&
+          currentAgreement &&
+          currentAgreement !== route.hash
+        )
           throw new Error("Development agreement is no longer current");
         if (route.kind === "agreement" || !currentAgreement) {
           const temporary = `${currentAgreementPath}.${process.pid}.tmp`;
@@ -991,6 +1001,87 @@ try {
           return value.stdout.trim();
         };
         const pinnedHead = directRef();
+        const screenshotCurrentPath = join(stateDir, `${digest}.screenshot-current.json`);
+        const screenshotTree = (head: string) => {
+          const index = join(dir, "screenshot-index");
+          rmSync(index, { force: true });
+          const filters = spawnSync("git", ["config", "--get-regexp", "^filter\\."], { cwd: result.path, env: gitEnv });
+          if (filters.error || filters.status !== 1) throw new Error("Git filters are not allowed");
+          const git = (...args: string[]) => {
+            const command = spawnSync(
+              "git",
+              [
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.attributesFile=/dev/null",
+                ...args,
+              ],
+              {
+                cwd: result.path,
+                env: { ...gitEnv, GIT_INDEX_FILE: index },
+                encoding: "utf8",
+                timeout: 600_000,
+              },
+            );
+            if (command.error || command.status !== 0) throw new Error("Screenshot workspace verification failed");
+            return command.stdout.trim();
+          };
+          git("read-tree", head);
+          git("add", "-A");
+          return git("write-tree");
+        };
+        const screenshotSource = (name: string) => {
+          if (typeof name !== "string" || isAbsolute(name)) throw new Error("Invalid screenshot path");
+          const root = realpathSync(result.path);
+          const source = realpathSync(resolve(root, name));
+          const path = relative(root, source);
+          if (
+            !path ||
+            path === ".." ||
+            path.startsWith(`..${process.platform === "win32" ? "\\" : "/"}`) ||
+            isAbsolute(path)
+          )
+            throw new Error("Invalid screenshot path");
+          const stat = statSync(source);
+          if (!stat.isFile() || stat.size === 0 || stat.size > 20 * 1024 * 1024)
+            throw new Error("Invalid screenshot file");
+          const image = readFileSync(source);
+          if (!readableScreenshot(image)) throw new Error("Invalid screenshot file");
+          return image;
+        };
+        const checkScreenshot = (proof: {
+          source: string;
+          image: string;
+          tree: string;
+          head: string;
+          nonce: string;
+        }) => {
+          if (
+            !proof ||
+            typeof proof.source !== "string" ||
+            !/^[a-f0-9]{64}$/.test(proof.image) ||
+            !/^[a-f0-9]{40,64}$/.test(proof.tree) ||
+            !/^[a-f0-9]{40,64}$/.test(proof.head) ||
+            !/^[a-f0-9]{64}$/.test(proof.nonce)
+          )
+            throw new Error("Invalid screenshot proof");
+          const image = screenshotSource(proof.source);
+          const saved = readFileSync(join(stateDir, "screenshots", `${proof.image}.png`));
+          if (
+            createHash("sha256").update(image).digest("hex") !== proof.image ||
+            !saved.equals(image) ||
+            screenshotTree(proof.head) !== proof.tree ||
+            !existsSync(screenshotCurrentPath) ||
+            readFileSync(screenshotCurrentPath, "utf8") !== JSON.stringify(proof)
+          )
+            throw new Error("Screenshot evidence changed");
+        };
+        const screenshotAnswer = route.kind === "screenshot" ? selectedAnswer : undefined;
+        let approvedScreenshot =
+          selected.mode === "frontend" && screenshotAnswer?.choice === 0 ? route.screenshot : undefined;
         const refTransaction = (expected: string, next?: string) => {
           const check = (value: string) => {
             const headRef = spawnSync("git", ["symbolic-ref", "--no-recurse", "HEAD"], {
@@ -1016,9 +1107,26 @@ try {
         mkdirSync(intentsDir, { recursive: true, mode: 0o700 });
         const intentPath = join(intentsDir, `${restoredIntentKey ?? turnKey}.json`);
         if (restoredIntentKey && !existsSync(intentPath)) throw new Error("Missing commit intent");
+        if (approvedScreenshot && !existsSync(intentPath)) {
+          try {
+            checkScreenshot(approvedScreenshot);
+          } catch (error) {
+            if (
+              !existsSync(screenshotCurrentPath) ||
+              readFileSync(screenshotCurrentPath, "utf8") !== JSON.stringify(approvedScreenshot)
+            )
+              throw error;
+            rmSync(screenshotCurrentPath);
+            approvedScreenshot = undefined;
+          }
+        }
         if (existsSync(intentPath)) {
-          if (selected.mode === "frontend") throw new Error("Frontend verification is not available");
           const intent = JSON.parse(readFileSync(intentPath, "utf8"));
+          if (selected.mode === "frontend") {
+            if (!approvedScreenshot || JSON.stringify(intent.screenshot) !== JSON.stringify(approvedScreenshot))
+              throw new Error("Frontend screenshot approval required");
+            checkScreenshot(approvedScreenshot);
+          }
           const intentMessage = typeof intent.receipt === "string" ? readMessage(intent.receipt) : undefined;
           if (
             intent.reference !== reference ||
@@ -1104,7 +1212,7 @@ try {
             indexTree !== git("rev-parse", `${intent.commit}^{tree}`)
           )
             throw new Error("Workspace index changed");
-          if (current === intent.head && currentAgreement !== intent.agreement)
+          if (current === intent.head && readFileSync(currentAgreementPath, "utf8") !== intent.agreement)
             throw new Error("Development agreement is no longer current");
           refTransaction(current, current === intent.head ? intent.commit : undefined);
           git("read-tree", intent.commit);
@@ -1178,7 +1286,9 @@ try {
                 "--name",
                 `${itemId} · 开发`,
                 "-p",
-                "读取已确认的需求资料：/dev/fd/3；本轮回答资料：/dev/fd/4。按已配置的 Skill 开发；需要本人处理时结束本轮。",
+                selected.mode === "frontend"
+                  ? "读取已确认的需求资料：/dev/fd/3；本轮回答资料：/dev/fd/4。按已配置的 Skill 开发；截图保存为非隔行 8 位 PNG 到工作目录，用 issue-screenshot 问题卡片的 about 写截图相对路径，结束本轮。"
+                  : "读取已确认的需求资料：/dev/fd/3；本轮回答资料：/dev/fd/4。按已配置的 Skill 开发；需要本人处理时结束本轮。",
               ],
               {
                 cwd: result.path,
@@ -1329,7 +1439,7 @@ try {
                 checked = null;
               }
               if (
-                selected.mode !== "frontend" &&
+                (selected.mode !== "frontend" || approvedScreenshot) &&
                 !check.error &&
                 check.status === 0 &&
                 checked &&
@@ -1346,6 +1456,11 @@ try {
                   throw new Error("Checked content changed");
                 if (tree === git("rev-parse", `${head}^{tree}`)) throw new Error("No changes to commit");
                 realIndex("diff", "--cached", "--quiet");
+                if (approvedScreenshot) {
+                  checkScreenshot(approvedScreenshot);
+                  if (approvedScreenshot.head !== head || approvedScreenshot.tree !== tree)
+                    throw new Error("Screenshot evidence changed");
+                }
                 const commitReceipt = `${parsed.summary}\n\n\`\`\`agent-autoloop\n${JSON.stringify(receipt).replace(/`/g, "\\u0060")}\n\`\`\`\n`;
                 if (resultFrom(readMessage(commitReceipt), {}).problem)
                   throw new Error("Invalid normalized development receipt");
@@ -1375,6 +1490,7 @@ try {
                     head,
                     tree,
                     commit,
+                    ...(approvedScreenshot ? { screenshot: approvedScreenshot } : {}),
                     receipt: commitReceipt,
                   }),
                   { mode: 0o600 },
@@ -1390,6 +1506,11 @@ try {
                 git("add", "-A");
                 if (git("write-tree") !== tree) throw new Error("Checked content changed");
                 realIndex("diff", "--cached", "--quiet");
+                if (approvedScreenshot) {
+                  checkScreenshot(approvedScreenshot);
+                  if (readFileSync(currentAgreementPath, "utf8") !== route.hash)
+                    throw new Error("Development agreement is no longer current");
+                }
                 refTransaction(head, commit);
                 realIndex("read-tree", commit);
                 refTransaction(commit);
@@ -1412,10 +1533,43 @@ try {
             ? receipt.ask.map((ask: unknown, index: number) => {
                 if (!ask || typeof ask !== "object") throw new Error("Invalid development question");
                 const question = ask as Record<string, unknown>;
+                let screenshot:
+                  { source: string; image: string; tree: string; head: string; nonce: string } | undefined;
+                if (selected.mode === "frontend" && question.key === "issue-screenshot") {
+                  if (typeof question.about !== "string") throw new Error("Invalid screenshot path");
+                  const image = screenshotSource(question.about);
+                  const images = join(stateDir, "screenshots");
+                  mkdirSync(images, { recursive: true, mode: 0o700 });
+                  const imageHash = createHash("sha256").update(image).digest("hex");
+                  const imagePath = join(images, `${imageHash}.png`);
+                  if (!existsSync(imagePath)) writeFileSync(imagePath, image, { mode: 0o600, flag: "wx" });
+                  if (!readFileSync(imagePath).equals(image)) throw new Error("Screenshot evidence changed");
+                  screenshot = {
+                    source: question.about,
+                    image: imageHash,
+                    tree: screenshotTree(pinnedHead),
+                    head: pinnedHead,
+                    nonce: randomBytes(32).toString("hex"),
+                  };
+                  const temporary = `${screenshotCurrentPath}.${process.pid}.tmp`;
+                  writeFileSync(temporary, JSON.stringify(screenshot), { mode: 0o600 });
+                  renameSync(temporary, screenshotCurrentPath);
+                  question.title = "验收截图";
+                  question.options = ["通过", "修改"];
+                  question.text = `请查看截图：${imagePath}`;
+                }
                 return {
                   ...question,
                   ...(question.key === undefined ? { key: `issue-question:${turnKey}:${index}`, once: true } : {}),
-                  about: issueRoute("development", route.hash, question.title, question.options, selected),
+                  ...(screenshot ? { key: `issue-screenshot:${turnKey}:${index}`, once: true } : {}),
+                  about: issueRoute(
+                    screenshot ? "screenshot" : "development",
+                    route.hash,
+                    question.title,
+                    question.options,
+                    selected,
+                    screenshot,
+                  ),
                 };
               })
             : [];
