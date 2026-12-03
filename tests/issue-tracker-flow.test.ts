@@ -4217,7 +4217,19 @@ test("an old development answer cannot reopen work after a newer agreement is ac
   writeFileSync(alignmentOutput, proposal("新约定", "范围：新\n验收项：新\n待验项：无"));
   await send("stale-second");
   await approveAgreement(await waitCard("新约定"));
-  await waitCard("请核对工作项和访问权限");
+  await waitCard("旧开发问题");
+  for (let i = 0; i < 150; i++) {
+    await worker.tick();
+    if (
+      readFileSync(launchLog, "utf8")
+        .trim()
+        .split("\n")
+        .filter((line) => line === "development").length === 2 &&
+      worker.entries().length === 0
+    )
+      break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
   const before = readFileSync(launchLog, "utf8")
     .trim()
     .split("\n")
@@ -4225,7 +4237,8 @@ test("an old development answer cannot reopen work after a newer agreement is ac
   const stateDir = join(repo, ".git", "issue-tracker-workspaces");
   const digest = createHash("sha256").update(next.id).digest("hex");
   const binding = join(stateDir, `${digest}.development-current.json`);
-  assert.equal(existsSync(binding), false);
+  assert.equal(before, 2);
+  const currentBinding = readFileSync(binding, "utf8");
   await owner.answer(oldQuestion.id, { choice: 0 });
   for (let i = 0; i < 150; i++) {
     await worker.tick();
@@ -4245,7 +4258,7 @@ test("an old development answer cannot reopen work after a newer agreement is ac
       .filter((line) => line === "development").length,
     before,
   );
-  assert.equal(existsSync(binding), false);
+  assert.equal(readFileSync(binding, "utf8"), currentBinding);
   writeFileSync(itemPath, JSON.stringify(item));
   for (const path of [alignmentOutput, developmentOutput, cmuxState, piLog, launchLog]) rmSync(path, { force: true });
 });
