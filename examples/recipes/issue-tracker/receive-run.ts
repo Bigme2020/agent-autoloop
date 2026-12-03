@@ -17,10 +17,17 @@ import {
   statSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { readMessage, repairPrompt, resultFrom } from "../../../worker/contract.ts";
-import { alignmentEntry, alignmentSession, completeWorkspace, developmentEntry, notifyAlignment } from "./cmux.ts";
+import {
+  alignmentEntry,
+  alignmentSession,
+  completeWorkspace,
+  developmentEntry,
+  notifyAlignment,
+  stopWorkspace,
+} from "./cmux.ts";
 import { resumeDispatch } from "./resume.ts";
 import { workspaceStateDir } from "./workspace.ts";
 import { lockWorkspace } from "./workspace-lock.ts";
@@ -37,6 +44,9 @@ let openCommand = "";
 let cmuxEntry: ReturnType<typeof alignmentEntry> | undefined;
 let restoredIntentRequired = false;
 let recoveryCardOpen = false;
+let stoppedPath = "";
+let stoppedItem = "";
+let stoppedTitle = "";
 type PendingTimer = { key: string; at: string; about: string; once?: boolean };
 const pendingTimers = new Map<string, PendingTimer>();
 const recoveredTimerKeys = new Set<string>();
@@ -682,6 +692,13 @@ try {
   reference = recovered.reference;
   const recoveredDetail = JSON.parse(recovered.context.events.find(trackerDispatch).detail);
   if (typeof recoveredDetail?.id !== "string" || !recoveredDetail.id) throw new Error("Invalid tracker dispatch");
+  stoppedItem = recoveredDetail.id;
+  stoppedPath = join(stateDir, `${createHash("sha256").update(stoppedItem).digest("hex")}.stopped.json`);
+  if (existsSync(stoppedPath)) {
+    const saved = JSON.parse(readFileSync(stoppedPath, "utf8"));
+    stoppedTitle = saved.title;
+    throw new Error("Work item no longer eligible");
+  }
   continuationIndex = join(
     stateDir,
     "continuations",
@@ -859,7 +876,18 @@ try {
     };
     const run = verify();
     if (run.error || run.status !== 0) throw new Error("Receiver verification failed");
-    const result = JSON.parse(readFileSync(output, "utf8"));
+    const checkEligibility = () => {
+      const fresh = JSON.parse(readFileSync(output, "utf8"));
+      if (fresh?.ineligible === true && fresh.item?.id === itemId && typeof fresh.item?.title === "string") {
+        stoppedTitle = fresh.item.title;
+        if (!unlock) unlock = lockWorkspace(stateDir, `alignment:${itemId}`);
+        if (!existsSync(stoppedPath))
+          writeFileSync(stoppedPath, JSON.stringify({ title: stoppedTitle }), { mode: 0o600, flag: "wx" });
+        throw new Error("Work item no longer eligible");
+      }
+      return fresh;
+    };
+    const result = checkEligibility();
     if (
       typeof result?.path !== "string" ||
       typeof result?.item?.id !== "string" ||
@@ -1371,7 +1399,7 @@ try {
           const recheck = verify();
           if (recheck.error || recheck.status !== 0 || !existsSync(output))
             throw new Error("Eligibility recheck failed");
-          const fresh = JSON.parse(readFileSync(output, "utf8"));
+          const fresh = checkEligibility();
           if (fresh?.item?.id !== itemId || fresh.path !== result.path) throw new Error("Eligibility recheck failed");
           const checkIndex = join(dir, "recovery-index");
           const workspace = (...args: string[]) => {
@@ -1726,7 +1754,7 @@ try {
                 const recheck = verify();
                 if (recheck.error || recheck.status !== 0 || !existsSync(output))
                   throw new Error("Eligibility recheck failed");
-                const fresh = JSON.parse(readFileSync(output, "utf8"));
+                const fresh = checkEligibility();
                 if (fresh?.item?.id !== itemId || fresh.path !== result.path)
                   throw new Error("Eligibility recheck failed");
                 git("add", "-A");
@@ -2031,92 +2059,102 @@ try {
     }
   }
 } catch (error) {
-  process.stderr.write(`issue receiver: ${error instanceof Error ? error.message : "unknown error"}\n`);
-  if (cmuxEntry) {
+  if (error instanceof Error && error.message === "Work item no longer eligible" && stoppedPath) {
+    if (!unlock) unlock = lockWorkspace(dirname(stoppedPath), `alignment:${stoppedItem}`);
     try {
-      notifyAlignment(cmux, cmuxEntry);
+      stopWorkspace(cmux, dirname(stoppedPath), stoppedItem, stoppedTitle);
     } catch {
-      process.stderr.write("issue receiver: cmux notification failed\n");
+      process.stderr.write("issue receiver: cmux workspace update failed\n");
     }
+    process.stdout.write(withPendingTimer("工作项已停止，已有改动和会话已保留。\n"));
+  } else {
+    process.stderr.write(`issue receiver: ${error instanceof Error ? error.message : "unknown error"}\n`);
+    if (cmuxEntry) {
+      try {
+        notifyAlignment(cmux, cmuxEntry);
+      } catch {
+        process.stderr.write("issue receiver: cmux notification failed\n");
+      }
+    }
+    if (openCommand)
+      spawnSync(
+        "osascript",
+        [
+          "-e",
+          'on run argv\ndisplay notification (item 1 of argv) with title "工作项需要处理"\nend run',
+          "--",
+          `请恢复资料访问，打开会话：${openCommand}`,
+        ],
+        { stdio: "ignore" },
+      );
+    let about = reference ? `${reference}\n重新核对工作项并继续需求对齐。` : "重新核对工作项并继续需求对齐。";
+    if (continuation) {
+      const directory = join(continuation.stateDir, "continuations");
+      mkdirSync(directory, { recursive: true, mode: 0o700 });
+      const indexPath = join(directory, `${createHash("sha256").update(continuation.reference).digest("hex")}.open`);
+      const token =
+        recoveryCardOpen && existsSync(indexPath) ? readFileSync(indexPath, "utf8") : randomBytes(32).toString("hex");
+      if (!/^[a-f0-9]{64}$/.test(token)) throw new Error("Invalid continuation token");
+      const path = join(directory, `${token}.json`);
+      const previous = recoveryCardOpen && existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : undefined;
+      if (previous && (previous.reference !== continuation.reference || !Array.isArray(previous.answers)))
+        throw new Error("Invalid continuation");
+      const answers = [...(previous?.answers ?? []), ...continuation.answers].filter(
+        (answer, index, all) => all.findIndex((other) => other.card === answer.card) === index,
+      );
+      if (previous?.pendingOperations !== undefined) {
+        if (!Array.isArray(previous.pendingOperations)) throw new Error("Invalid pending timer operations");
+        pendingOperations.unshift(...previous.pendingOperations);
+      }
+      if (previous?.pendingTimer !== undefined) addPendingTimer(previous.pendingTimer);
+      if (previous?.pendingTimers !== undefined) {
+        if (!Array.isArray(previous.pendingTimers)) throw new Error("Invalid pending dispatch continuation");
+        for (const timer of previous.pendingTimers) addPendingTimer(timer);
+        restoreRecoveredTimers(previous.recovered, previous.pendingTimers);
+      }
+      const intentKey = previous?.intentKey ?? continuation.intentKey;
+      if (previous?.intentKey && restoredIntentRequired && previous.intentKey !== continuation.intentKey)
+        throw new Error("Conflicting continuation intent");
+      const temporary = `${path}.${process.pid}.tmp`;
+      writeFileSync(
+        temporary,
+        JSON.stringify({
+          reference: continuation.reference,
+          answers,
+          ...(pendingOperations.length ? { pendingOperations } : {}),
+          ...(pendingTimers.size
+            ? {
+                pendingTimers: [...pendingTimers.values()].sort((a, b) => a.key.localeCompare(b.key)),
+                recovered: [...pendingTimers.keys()].filter((key) => recoveredTimerKeys.has(key)).sort(),
+              }
+            : {}),
+          ...(intentKey &&
+          (previous?.intentKey ||
+            restoredIntentRequired ||
+            existsSync(join(continuation.stateDir, "commit-intents", `${intentKey}.json`)))
+            ? { intentKey }
+            : {}),
+        }),
+        { mode: 0o600 },
+      );
+      renameSync(temporary, path);
+      const indexTemp = `${indexPath}.${process.pid}.tmp`;
+      writeFileSync(indexTemp, token, { mode: 0o600 });
+      renameSync(indexTemp, indexPath);
+      about = `${continuation.reference}\nissue-continuation:${token}`;
+    }
+    const text =
+      error instanceof Error && error.message === "Missing frontendSkill"
+        ? "已选择有设计稿，请在接收配置中设置 frontendSkill，然后继续。"
+        : error instanceof Error && error.message === "Commit installation is ambiguous"
+          ? "无法确认先前的提交是否曾经安装，请检查任务分支和 reflog 后再继续。"
+          : openCommand
+            ? `暂时无法核对资料或继续会话，请检查连接和权限。打开会话：${openCommand}`
+            : "暂时无法核对工作项或准备会话，请检查连接、权限和本地环境。";
+    process.stdout.write(
+      `待你处理：请核对工作项和访问权限\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: continuation ? `issue-receiver:${createHash("sha256").update(continuation.reference).digest("hex")}` : "issue-receiver", title: "请核对工作项和访问权限", text, options: ["已恢复，继续", "稍后再说"], recommend: 0, about }] })}\n\`\`\`\n`,
+    );
   }
-  if (openCommand)
-    spawnSync(
-      "osascript",
-      [
-        "-e",
-        'on run argv\ndisplay notification (item 1 of argv) with title "工作项需要处理"\nend run',
-        "--",
-        `请恢复资料访问，打开会话：${openCommand}`,
-      ],
-      { stdio: "ignore" },
-    );
-  let about = reference ? `${reference}\n重新核对工作项并继续需求对齐。` : "重新核对工作项并继续需求对齐。";
-  if (continuation) {
-    const directory = join(continuation.stateDir, "continuations");
-    mkdirSync(directory, { recursive: true, mode: 0o700 });
-    const indexPath = join(directory, `${createHash("sha256").update(continuation.reference).digest("hex")}.open`);
-    const token =
-      recoveryCardOpen && existsSync(indexPath) ? readFileSync(indexPath, "utf8") : randomBytes(32).toString("hex");
-    if (!/^[a-f0-9]{64}$/.test(token)) throw new Error("Invalid continuation token");
-    const path = join(directory, `${token}.json`);
-    const previous = recoveryCardOpen && existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : undefined;
-    if (previous && (previous.reference !== continuation.reference || !Array.isArray(previous.answers)))
-      throw new Error("Invalid continuation");
-    const answers = [...(previous?.answers ?? []), ...continuation.answers].filter(
-      (answer, index, all) => all.findIndex((other) => other.card === answer.card) === index,
-    );
-    if (previous?.pendingOperations !== undefined) {
-      if (!Array.isArray(previous.pendingOperations)) throw new Error("Invalid pending timer operations");
-      pendingOperations.unshift(...previous.pendingOperations);
-    }
-    if (previous?.pendingTimer !== undefined) addPendingTimer(previous.pendingTimer);
-    if (previous?.pendingTimers !== undefined) {
-      if (!Array.isArray(previous.pendingTimers)) throw new Error("Invalid pending dispatch continuation");
-      for (const timer of previous.pendingTimers) addPendingTimer(timer);
-      restoreRecoveredTimers(previous.recovered, previous.pendingTimers);
-    }
-    const intentKey = previous?.intentKey ?? continuation.intentKey;
-    if (previous?.intentKey && restoredIntentRequired && previous.intentKey !== continuation.intentKey)
-      throw new Error("Conflicting continuation intent");
-    const temporary = `${path}.${process.pid}.tmp`;
-    writeFileSync(
-      temporary,
-      JSON.stringify({
-        reference: continuation.reference,
-        answers,
-        ...(pendingOperations.length ? { pendingOperations } : {}),
-        ...(pendingTimers.size
-          ? {
-              pendingTimers: [...pendingTimers.values()].sort((a, b) => a.key.localeCompare(b.key)),
-              recovered: [...pendingTimers.keys()].filter((key) => recoveredTimerKeys.has(key)).sort(),
-            }
-          : {}),
-        ...(intentKey &&
-        (previous?.intentKey ||
-          restoredIntentRequired ||
-          existsSync(join(continuation.stateDir, "commit-intents", `${intentKey}.json`)))
-          ? { intentKey }
-          : {}),
-      }),
-      { mode: 0o600 },
-    );
-    renameSync(temporary, path);
-    const indexTemp = `${indexPath}.${process.pid}.tmp`;
-    writeFileSync(indexTemp, token, { mode: 0o600 });
-    renameSync(indexTemp, indexPath);
-    about = `${continuation.reference}\nissue-continuation:${token}`;
-  }
-  const text =
-    error instanceof Error && error.message === "Missing frontendSkill"
-      ? "已选择有设计稿，请在接收配置中设置 frontendSkill，然后继续。"
-      : error instanceof Error && error.message === "Commit installation is ambiguous"
-        ? "无法确认先前的提交是否曾经安装，请检查任务分支和 reflog 后再继续。"
-        : openCommand
-          ? `暂时无法核对资料或继续会话，请检查连接和权限。打开会话：${openCommand}`
-          : "暂时无法核对工作项或准备会话，请检查连接、权限和本地环境。";
-  process.stdout.write(
-    `待你处理：请核对工作项和访问权限\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: continuation ? `issue-receiver:${createHash("sha256").update(continuation.reference).digest("hex")}` : "issue-receiver", title: "请核对工作项和访问权限", text, options: ["已恢复，继续", "稍后再说"], recommend: 0, about }] })}\n\`\`\`\n`,
-  );
 } finally {
   if (unlock) unlock();
   if (unlockPending) unlockPending();

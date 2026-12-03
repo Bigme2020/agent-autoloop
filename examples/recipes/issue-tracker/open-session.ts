@@ -16,7 +16,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { lockWorkspace } from "./workspace-lock.ts";
 import { preflight, protectedWorkspace } from "./launcher-preflight.ts";
-import { alignmentSession } from "./cmux.ts";
+import { alignmentSession, stopWorkspace } from "./cmux.ts";
 
 const [configPath, adapter, stateDir, itemId, session, sessions, phase, hash, token, window, workspace] =
   process.argv.slice(2);
@@ -39,6 +39,12 @@ if (
 const unlock = lockWorkspace(stateDir, `alignment:${itemId}`);
 try {
   const digest = createHash("sha256").update(itemId).digest("hex");
+  const stopped = join(stateDir, `${digest}.stopped.json`);
+  if (existsSync(stopped)) {
+    const saved = JSON.parse(readFileSync(stopped, "utf8"));
+    stopWorkspace(process.env.ISSUE_TRACKER_CMUX ?? "cmux", stateDir, itemId, saved.title);
+    throw new Error("工作项已停止，已有改动和会话已保留。");
+  }
   let agreementPath: string | undefined;
   let developmentSkill = config.developmentSkill;
   if (phase !== undefined) {
@@ -144,6 +150,10 @@ try {
     );
     if (verify.error || verify.status !== 0) throw new Error("工作项核对失败，请恢复连接和权限后重试。");
     const result = JSON.parse(readFileSync(output, "utf8"));
+    if (result?.ineligible === true && result.item?.id === itemId && typeof result.item?.title === "string") {
+      stopWorkspace(process.env.ISSUE_TRACKER_CMUX ?? "cmux", stateDir, itemId, result.item.title);
+      throw new Error("工作项已停止，已有改动和会话已保留。");
+    }
     if (
       result?.item?.id !== itemId ||
       typeof result.path !== "string" ||

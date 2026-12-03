@@ -1,4 +1,4 @@
-// Failure modes: manual resume races an automatic round, uses a missing or stale agreement, changes the accepted skill, inherits write mode, or loads broader ambient Pi resources.
+// Failure modes: confirmed loss allows a manual resume or repeats the stop notification; manual resume races an automatic round, uses a missing or stale agreement, changes the accepted skill, inherits write mode, or loads broader ambient Pi resources.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
@@ -132,6 +132,32 @@ test("manual B resume requires the current matching route and starts the origina
     unlinkSync(routePath);
     assert.notEqual(spawnSync(process.execPath, args, opts).status, 0);
     assert.throws(() => readFileSync(log));
+    writeFileSync(routePath, JSON.stringify(route));
+    const cmux = join(dir, "cmux");
+    const cmuxLog = join(dir, "cmux.log");
+    writeFileSync(
+      cmux,
+      `#!${process.execPath}\nrequire('node:fs').appendFileSync(${JSON.stringify(cmuxLog)}, JSON.stringify(process.argv.slice(2))+'\\n');`,
+      { mode: 0o700 },
+    );
+    writeFileSync(
+      pi,
+      `#!${process.execPath}\nrequire('node:fs').writeFileSync(process.env.ISSUE_TRACKER_RECEIVER_OUTPUT, JSON.stringify({ineligible:true,item:{id:'ABC-1',title:'Avatar'}}));`,
+      { mode: 0o700 },
+    );
+    const stoppedOpts = { ...opts, env: { ...opts.env, ISSUE_TRACKER_CMUX: cmux } };
+    assert.notEqual(spawnSync(process.execPath, args, stoppedOpts).status, 0);
+    assert.notEqual(spawnSync(process.execPath, args, stoppedOpts).status, 0);
+    assert.throws(() => readFileSync(log));
+    const calls = readFileSync(cmuxLog, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    assert.equal(calls.filter((args: string[]) => args.includes("notify")).length, 1);
+    assert.ok(
+      calls.some((args: string[]) => args.includes("rename-workspace") && args.some((arg) => arg.includes("已停止"))),
+    );
+    assert.deepEqual(JSON.parse(readFileSync(join(dir, "agreements", `${digest}.${hash}.json`), "utf8")), agreement);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

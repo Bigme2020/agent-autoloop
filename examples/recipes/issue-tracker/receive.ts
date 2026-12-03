@@ -11,6 +11,13 @@ import { prepareWorkspace, workspaceStateDir } from "./workspace.ts";
 
 type Context = { events: { source: string; type: string; detail: string }[]; answers: unknown[] };
 type Config = { repo: string; categoryId: string; memberId: string; classifierModel?: string };
+export class IneligibleItem extends Error {
+  readonly item: WorkItem;
+  constructor(item: WorkItem) {
+    super("Work item no longer eligible");
+    this.item = item;
+  }
+}
 export async function receive(
   context: Context,
   config: Config,
@@ -100,7 +107,14 @@ export async function receive(
       entry.ownerId === config.memberId
     );
   };
-  if (!eligible(item)) throw new Error("Work item no longer eligible");
+  if (
+    !eligible(item) ||
+    parents(item).some((parent) => parent.deletedAt !== null || !["TODO", "IN_PROGRESS"].includes(parent.status))
+  ) {
+    const rootNow = (await tracker.detail(initial.rootId)).data;
+    if (!("treeVersion" in rootNow) || rootNow.treeVersion !== treeVersion) throw new Error("Tracker tree changed");
+    throw new IneligibleItem(item);
+  }
   const deps = dependencies ?? { read: documentReader(), classify: classifier("pi", config.classifierModel ?? "") };
   if ((await assessRequirements(item, parents(item), deps)) !== "yes")
     throw new Error("Work item requirements unavailable");

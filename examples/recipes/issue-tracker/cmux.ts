@@ -279,6 +279,52 @@ export function developmentEntry(
   return result;
 }
 
+export function stopWorkspace(command: string, stateDir: string, itemId: string, title: string): void {
+  const hash = createHash("sha256").update(itemId).digest("hex");
+  const stopped = join(stateDir, `${hash}.stopped.json`);
+  if (!existsSync(stopped)) writeFileSync(stopped, JSON.stringify({ title }), { mode: 0o600, flag: "wx" });
+  const sessionPath = join(stateDir, `${hash}.alignment.json`);
+  if (!existsSync(sessionPath)) return;
+  const entry = JSON.parse(readFileSync(sessionPath, "utf8")).entry;
+  if (
+    !entry ||
+    typeof entry.window !== "string" ||
+    typeof entry.workspace !== "string" ||
+    typeof entry.surface !== "string"
+  )
+    throw new Error("Invalid alignment entry");
+  const label = `${itemId} · ${title} · 已停止`
+    .replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, "")
+    .slice(0, 300);
+  const renamed = spawnSync(
+    command,
+    ["rename-workspace", "--window", entry.window, "--workspace", entry.workspace, label],
+    { stdio: "ignore", timeout: 15000 },
+  );
+  if (renamed.error || renamed.status !== 0) throw new Error("cmux workspace update failed");
+  const notified = `${stopped}.notified`;
+  if (!existsSync(notified)) {
+    writeFileSync(notified, "done\n", { mode: 0o600, flag: "wx" });
+    spawnSync(
+      command,
+      [
+        "notify",
+        "--window",
+        entry.window,
+        "--workspace",
+        entry.workspace,
+        "--surface",
+        entry.surface,
+        "--title",
+        "工作项已停止",
+        "--body",
+        "资格已变化，已有改动和会话已保留。",
+      ],
+      { stdio: "ignore", timeout: 15000 },
+    );
+  }
+}
+
 export function completeWorkspace(command: string, entry: Entry, title: string): void {
   const label = `${title} · 已完成`
     .replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, "")

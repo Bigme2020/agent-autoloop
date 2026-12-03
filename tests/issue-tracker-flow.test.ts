@@ -1,4 +1,4 @@
-// Failure modes: frontend selection can be forged or lost, or commit activity can bypass screenshot approval and actual installation; Git objects, refs or the real index are not hardened before the installed checkpoint; staged edits after an installed commit's lost writeback response are overwritten or block recovery; mixed and repeated wake-ups duplicate work or suppress unrelated questions; a completed claim loses wrapped pending timers; a pending bundle becomes unreachable after its claiming run expires while a late result remains valid; an old development answer restarts work after a newer agreement was accepted; distinct dispatches for one item lose recovery cards during an outage; a successful checked development result is rerun after a tracker outage; a failed development result is cached across hub retries; a cached receipt loses inputs merged into the same run; a claimed job loses its session or pending answers across separate outage turns and deferral; a fresh dispatch hides an agreement or development answer; batched dispatches are stranded or exceed the receipt timer limit; full receipts delay cancellation or moves of imminent timers; cached commit completions lack proof or use indirect HEAD refs.
+// Failure modes: confirmed eligibility loss is mistaken for an access outage or replayed into new work; frontend selection can be forged or lost, or commit activity can bypass screenshot approval and actual installation; Git objects, refs or the real index are not hardened before the installed checkpoint; staged edits after an installed commit's lost writeback response are overwritten or block recovery; mixed and repeated wake-ups duplicate work or suppress unrelated questions; a completed claim loses wrapped pending timers; a pending bundle becomes unreachable after its claiming run expires while a late result remains valid; an old development answer restarts work after a newer agreement was accepted; distinct dispatches for one item lose recovery cards during an outage; a successful checked development result is rerun after a tracker outage; a failed development result is cached across hub retries; a cached receipt loses inputs merged into the same run; a claimed job loses its session or pending answers across separate outage turns and deferral; a fresh dispatch hides an agreement or development answer; batched dispatches are stranded or exceed the receipt timer limit; full receipts delay cancellation or moves of imminent timers; cached commit completions lack proof or use indirect HEAD refs.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -2449,11 +2449,122 @@ test("failed checks, changed content and lost eligibility never install a commit
       before,
       failure,
     );
+    if (failure === "eligibility") {
+      assert.equal(readFileSync(join(worktree, "file"), "utf8"), "candidate");
+      const calls = JSON.parse(readFileSync(cmuxState, "utf8")).calls as string[][];
+      assert.ok(calls.some((args) => args.includes("rename-workspace") && args.some((arg) => arg.includes("已停止"))));
+      const beforeLaunch = readFileSync(launchLog, "utf8");
+      const notices = calls.filter(
+        (args) => args.includes("notify") && args.some((arg) => arg.includes("已停止")),
+      ).length;
+      assert.equal(notices, 1);
+      const context = join(home, "stopped-replay.json");
+      writeFileSync(
+        context,
+        JSON.stringify({
+          events: [
+            {
+              id: `replay-${id}`,
+              source: "issue-tracker",
+              type: "issue.ready",
+              detail: JSON.stringify({ id, excluded: [], unassigned: [] }),
+            },
+          ],
+          answers: [],
+        }),
+      );
+      const receiver = join(
+        dirname(fileURLToPath(import.meta.url)),
+        "../examples/recipes/issue-tracker/receive-run.ts",
+      );
+      const replay = spawnSync(process.execPath, [receiver], {
+        cwd: repo,
+        env: { ...process.env, AGENT_AUTOLOOP_CONTEXT: context },
+        encoding: "utf8",
+      });
+      assert.equal(replay.status, 0, replay.stderr);
+      assert.match(replay.stdout, /已停止/);
+      assert.equal(readFileSync(launchLog, "utf8"), beforeLaunch);
+      assert.equal(
+        JSON.parse(readFileSync(cmuxState, "utf8")).calls.filter(
+          (args: string[]) => args.includes("notify") && args.some((arg) => arg.includes("已停止")),
+        ).length,
+        1,
+      );
+      assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), before);
+    }
     rmSync(checkAction);
   }
   rmSync(alignmentOutput);
   rmSync(developmentOutput);
   rmSync(developmentEdit);
+});
+
+test("a reassigned item stops before resuming an approved session", async () => {
+  const next = { ...item, id: "STOP-205", rootId: "STOP-205" };
+  const title = "停止前确认需求";
+  writeFileSync(itemPath, JSON.stringify(next));
+  writeFileSync(
+    alignmentOutput,
+    `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-confirm", title, text: "范围：头像\n验收项：显示\n待验项：无", options: ["确认整份约定", "继续讨论"] }] })}\n\`\`\``,
+  );
+  await source.event({
+    id: "stop-before-resume",
+    type: "issue.ready",
+    subject: next.id,
+    summary: "ready",
+    detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
+  });
+  for (let i = 0; i < 200; i++) {
+    await worker.tick();
+    if (
+      (await owner.state()).cards.some((card: { title: string }) => card.title === title) &&
+      worker.entries().length === 0
+    )
+      break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  const card = (await owner.state()).cards.find((entry: { title: string }) => entry.title === title);
+  assert.ok(card);
+  const worktree = join(home, "hasaki-worktree-STOP-205-avatar");
+  writeFileSync(join(worktree, "file"), "existing edits");
+  const before = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
+  const launches = readFileSync(launchLog, "utf8");
+  const priorNotices = (JSON.parse(readFileSync(cmuxState, "utf8")).calls as string[][]).filter(
+    (args) => args.includes("notify") && args.some((arg) => arg.includes("工作项已停止")),
+  ).length;
+  writeFileSync(itemPath, JSON.stringify({ ...next, status: "COMPLETED" }));
+  await owner.answer(card.id, { choice: 1 });
+  for (let i = 0; i < 200; i++) {
+    await worker.tick();
+    const calls = JSON.parse(readFileSync(cmuxState, "utf8")).calls as string[][];
+    if (
+      calls.some(
+        (args) =>
+          args.includes("rename-workspace") && args.some((arg) => arg.includes("STOP-205") && arg.includes("已停止")),
+      ) &&
+      worker.entries().length === 0
+    )
+      break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(readFileSync(launchLog, "utf8"), launches);
+  assert.equal(readFileSync(join(worktree, "file"), "utf8"), "existing edits");
+  assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), before);
+  const calls = JSON.parse(readFileSync(cmuxState, "utf8")).calls as string[][];
+  assert.ok(
+    calls.some(
+      (args) =>
+        args.includes("rename-workspace") && args.some((arg) => arg.includes("STOP-205") && arg.includes("已停止")),
+    ),
+  );
+  assert.equal(
+    calls.filter((args) => args.includes("notify") && args.some((arg) => arg.includes("工作项已停止"))).length,
+    priorNotices + 1,
+  );
+  const stateDir = join(repo, ".git", "issue-tracker-workspaces");
+  assert.ok(existsSync(join(stateDir, `${createHash("sha256").update(next.id).digest("hex")}.alignment.json`)));
+  rmSync(alignmentOutput);
 });
 
 test("a question mentioning agreement sections cannot authorize development", async () => {

@@ -7,8 +7,59 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { workspaceStateDir } from "../examples/recipes/issue-tracker/workspace.ts";
-import { receive } from "../examples/recipes/issue-tracker/receive.ts";
+import { IneligibleItem, receive } from "../examples/recipes/issue-tracker/receive.ts";
 import type { WorkItem } from "../examples/recipes/issue-tracker/eligibility.ts";
+
+test("confirmed loss on a relevant ancestor stops the child; unreadable detail stays recoverable", async () => {
+  const root: WorkItem & { treeVersion: number } = {
+    id: "root",
+    rootId: "root",
+    parentId: null,
+    title: "Root",
+    type: "ITEM",
+    categoryId: "avatar",
+    ownerId: "me",
+    collaborators: [],
+    description: "requirements",
+    titleDocumentUrl: null,
+    status: "COMPLETED",
+    deletedAt: null,
+    treeVersion: 1,
+  };
+  const child: WorkItem = { ...root, id: "child", rootId: "root", parentId: "root", type: "TASK", status: "TODO" };
+  const tracker = {
+    async detail(id: string) {
+      return { data: id === "root" ? root : child };
+    },
+    async search() {
+      return {
+        metadata: { page: { offset: 0, total: 1, nextOffset: null } },
+        data: { items: [root], treeItems: [root, child] },
+      };
+    },
+  };
+  const context = {
+    events: [
+      {
+        source: "issue-tracker",
+        type: "issue.ready",
+        detail: JSON.stringify({ id: "child", excluded: [], unassigned: [] }),
+      },
+    ],
+    answers: [],
+  };
+  const config = { repo: "/unused", categoryId: "avatar", memberId: "me" };
+  await assert.rejects(receive(context, config, tracker), IneligibleItem);
+  await assert.rejects(
+    receive(context, config, {
+      ...tracker,
+      async detail() {
+        throw new Error("offline");
+      },
+    }),
+    /offline/,
+  );
+});
 
 test("only a claimed and freshly eligible item creates a persistent worktree", async () => {
   const home = mkdtempSync(join(tmpdir(), "issue-receive-"));
@@ -200,7 +251,7 @@ test("only a claimed and freshly eligible item creates a persistent worktree", a
       4,
     );
     writeFileSync(contextPath, JSON.stringify({ events: [], answers: [{ about: reference, choice: 0 }] }));
-    writeFileSync(itemPath, JSON.stringify({ ...item, ownerId: "other" }));
+    rmSync(itemPath);
     const blocked = spawnSync(
       process.execPath,
       [join(import.meta.dirname, "../examples/recipes/issue-tracker/receive-run.ts")],

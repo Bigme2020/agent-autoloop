@@ -1,6 +1,6 @@
 import { readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { trackerFromEvents } from "./adapter.ts";
-import { receive } from "./receive.ts";
+import { IneligibleItem, receive } from "./receive.ts";
 
 type Events = Parameters<typeof trackerFromEvents>[0];
 type Pi = {
@@ -49,8 +49,13 @@ export default function extension(pi: Pi) {
         await tracker.publishActivity(progress.id, progress.key, progress.content);
         writeFileSync(output, JSON.stringify({ acknowledged: true }), { mode: 0o600 });
       } else {
-        const result = await receive(input, config, tracker);
-        writeFileSync(output, JSON.stringify(result), { mode: 0o600 });
+        try {
+          const result = await receive(input, config, tracker);
+          writeFileSync(output, JSON.stringify(result), { mode: 0o600 });
+        } catch (error) {
+          if (!(error instanceof IneligibleItem)) throw error;
+          writeFileSync(output, JSON.stringify({ ineligible: true, item: error.item }), { mode: 0o600 });
+        }
       }
     } finally {
       context.shutdown();
