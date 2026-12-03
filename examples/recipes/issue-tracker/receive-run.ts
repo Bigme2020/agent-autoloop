@@ -1315,7 +1315,13 @@ try {
         mkdirSync(intentsDir, { recursive: true, mode: 0o700 });
         const intentPath = join(intentsDir, `${restoredIntentKey ?? turnKey}.json`);
         const rejectChangedMaterials = (fresh: typeof result) => {
-          if (route?.materials && !materialsChanged(route.materials, fresh.materials)) return;
+          if (
+            agreement.materialSnapshot !== undefined &&
+            route?.materials &&
+            createHash("sha256").update(JSON.stringify(route.materials)).digest("hex") === agreement.materialSnapshot &&
+            !materialsChanged(route.materials, fresh.materials)
+          )
+            return;
           const intent = JSON.parse(readFileSync(intentPath, "utf8"));
           refTransaction(intent.head);
           const reflog = spawnSync("git", ["reflog", "show", "--format=%H", pinnedRef], {
@@ -1433,6 +1439,7 @@ try {
                 reflog.stdout.split(/\s+/).includes(pending.commit)
               )
                 throw new Error("Commit installation is ambiguous");
+              rejectChangedMaterials(result);
               const invalidatedDir = join(stateDir, "commit-intents-invalidated");
               mkdirSync(invalidatedDir, { recursive: true, mode: 0o700 });
               renameSync(intentPath, join(invalidatedDir, `${restoredIntentKey ?? turnKey}.json`));
