@@ -1,4 +1,4 @@
-// Failure modes: manual resume races an automatic round, changes the accepted skill, or loads broader ambient Pi resources.
+// Failure modes: manual resume races an automatic round, uses a missing or stale agreement, changes the accepted skill, or loads broader ambient Pi resources.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
@@ -90,6 +90,13 @@ test("manual B resume requires the current matching route and starts the origina
       encoding: "utf8" as const,
       env: { ...process.env, ISSUE_TRACKER_PI: pi, ISSUE_TRACKER_SOURCE_KEY_FILE: "secret" },
     };
+    const agreementCurrentPath = join(dir, `${digest}.agreement-current.json`);
+    assert.notEqual(spawnSync(process.execPath, args, opts).status, 0, "missing agreement pointer must not launch");
+    assert.throws(() => readFileSync(log));
+    writeFileSync(agreementCurrentPath, "d".repeat(64));
+    assert.notEqual(spawnSync(process.execPath, args, opts).status, 0, "stale agreement pointer must not launch");
+    assert.throws(() => readFileSync(log));
+    writeFileSync(agreementCurrentPath, hash);
     assert.equal(spawnSync(process.execPath, args, opts).status, 0);
     const launch = JSON.parse(readFileSync(log, "utf8"));
     assert.equal(launch.args[2], "development");
