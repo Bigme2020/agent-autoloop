@@ -421,6 +421,64 @@ test("material changed during checks cannot be installed", async () => {
   }
 });
 
+test("pre-install recovery rechecks changed material before moving the branch", async () => {
+  const next = { ...item, id: "ABC-99", rootId: "ABC-99" };
+  writeFileSync(itemPath, JSON.stringify(next));
+  writeFileSync(
+    alignmentOutput,
+    `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-confirm", title: "确认恢复前需求", text: "范围：头像\n验收项：显示头像\n待验项：无", options: ["确认整份约定", "继续讨论"] }] })}\n\`\`\``,
+  );
+  writeFileSync(developmentOutput, "已完成开发");
+  writeFileSync(developmentEdit, "verified edit");
+  writeFileSync(checkAction, JSON.stringify({ path: trackerDown, value: "down" }));
+  try {
+    await source.event({
+      id: "recovery-material-99",
+      type: "issue.ready",
+      subject: next.id,
+      summary: "ready",
+      detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
+    });
+    const waitCard = async (title: string) => {
+      for (let i = 0; i < 200; i++) {
+        await worker.tick();
+        const card = (await owner.state()).cards.find(
+          (c: { title: string; state: string }) => c.title === title && c.state === "open",
+        );
+        if (card && worker.entries().length === 0) return card;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      throw new Error(`Missing card ${title}`);
+    };
+    const card = await waitCard("确认恢复前需求");
+    const worktree = join(home, "hasaki-worktree-ABC-99-avatar");
+    const before = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
+    await approveAgreement(card);
+    const outage = await waitCard("请核对工作项和访问权限");
+    writeFileSync(itemPath, JSON.stringify({ ...next, description: "requirements changed during outage" }));
+    rmSync(trackerDown);
+    rmSync(checkAction);
+    await owner.answer(outage.id, { choice: 0 });
+    await waitCard("请核对工作项和访问权限");
+    assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), before);
+    assert.equal(readFileSync(join(worktree, "file"), "utf8"), "verified edit");
+  } finally {
+    writeFileSync(itemPath, JSON.stringify(item));
+    for (const path of [
+      alignmentOutput,
+      developmentOutput,
+      developmentEdit,
+      trackerDown,
+      checkAction,
+      checkLog,
+      cmuxState,
+      piLog,
+      launchLog,
+    ])
+      rmSync(path, { force: true });
+  }
+});
+
 test("batched dispatches stay ordered across bounded pending wake-ups", () => {
   const next = { ...item, id: "ABC-90", rootId: "ABC-90" };
   writeFileSync(itemPath, JSON.stringify(next));
