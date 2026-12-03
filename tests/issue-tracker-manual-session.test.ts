@@ -1,4 +1,4 @@
-// Failure modes: manual resume races an automatic round or loads broader ambient Pi resources.
+// Failure modes: manual resume races an automatic round, changes the accepted skill, or loads broader ambient Pi resources.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
@@ -99,6 +99,11 @@ test("manual B resume requires the current matching route and starts the origina
     assert.equal(launch.env.ISSUE_TRACKER_SOURCE_KEY_FILE, undefined);
     assert.equal(launch.env.ISSUE_TRACKER_RECEIVER_CONFIG, undefined);
     assert.deepEqual(JSON.parse(launch.agreement), agreement);
+    const binding = { mode: "frontend", skill: "/trusted/frontend" };
+    writeFileSync(join(dir, "agreements", `${digest}.${hash}.binding.json`), JSON.stringify(binding));
+    assert.equal(spawnSync(process.execPath, args, opts).status, 0);
+    const boundLaunch = JSON.parse(readFileSync(log, "utf8"));
+    assert.equal(boundLaunch.args[boundLaunch.args.indexOf("--skill") + 1], binding.skill);
     unlinkSync(log);
     const unlock = lockWorkspace(dir, `alignment:${item}`);
     assert.notEqual(spawnSync(process.execPath, args, opts).status, 0);

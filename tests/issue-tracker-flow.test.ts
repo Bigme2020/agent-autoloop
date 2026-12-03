@@ -1,4 +1,4 @@
-// Failure modes: mixed and repeated wake-ups duplicate work or suppress unrelated questions; a completed claim loses wrapped pending timers; a pending bundle becomes unreachable after its claiming run expires while a late result remains valid; an old development answer restarts work after a newer agreement was accepted; distinct dispatches for one item lose recovery cards during an outage; a successful checked development result is rerun after a tracker outage; a failed development result is cached across hub retries; a cached receipt loses inputs merged into the same run; a claimed job loses its session or pending answers across separate outage turns and deferral; a fresh dispatch hides an agreement or development answer; batched dispatches are stranded or exceed the receipt timer limit; full receipts delay cancellation or moves of imminent timers; cached commit completions lack proof or use indirect HEAD refs.
+// Failure modes: frontend selection can be forged or lost, or commit without screenshot verification; mixed and repeated wake-ups duplicate work or suppress unrelated questions; a completed claim loses wrapped pending timers; a pending bundle becomes unreachable after its claiming run expires while a late result remains valid; an old development answer restarts work after a newer agreement was accepted; distinct dispatches for one item lose recovery cards during an outage; a successful checked development result is rerun after a tracker outage; a failed development result is cached across hub retries; a cached receipt loses inputs merged into the same run; a claimed job loses its session or pending answers across separate outage turns and deferral; a fresh dispatch hides an agreement or development answer; batched dispatches are stranded or exceed the receipt timer limit; full receipts delay cancellation or moves of imminent timers; cached commit completions lack proof or use indirect HEAD refs.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -1589,6 +1589,62 @@ test("hub dispatch, answer and revalidation resume the same alignment session", 
   const cmuxCalls = JSON.parse(readFileSync(cmuxState, "utf8")).calls;
   assert.equal(cmuxCalls.filter((args: string[]) => args.includes("new-workspace")).length, 1);
   assert.ok(cmuxCalls.some((args: string[]) => args.includes("notify") && args.includes("surface-1")));
+});
+
+test("trusted frontend confirmation selects its skill and cannot create a commit", async () => {
+  const next = { ...item, id: "FRONT-1", rootId: "FRONT-1" };
+  const originalPi = readFileSync(pi, "utf8");
+  writeFileSync(
+    pi,
+    originalPi.replaceAll(
+      "process.argv.includes('/ship-logic')",
+      "process.argv.some(arg => arg.startsWith('/ship-logic'))",
+    ),
+  );
+  writeFileSync(itemPath, JSON.stringify(next));
+  const config = JSON.parse(readFileSync(configPath, "utf8"));
+  writeFileSync(configPath, JSON.stringify({ ...config, frontendSkill: "/ship-logic-frontend" }));
+  writeFileSync(
+    alignmentOutput,
+    `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-confirm", title: "确认前端需求", text: "范围：头像\n验收项：显示头像\n待验项：无", options: ["确认整份约定", "继续讨论"] }] })}\n\`\`\``,
+  );
+  writeFileSync(developmentOutput, "已完成开发");
+  writeFileSync(developmentEdit, "frontend edit");
+  await source.event({
+    id: "frontend-one",
+    type: "issue.ready",
+    subject: next.id,
+    summary: "ready",
+    detail: JSON.stringify({ id: next.id, title: next.title, excluded: [], unassigned: [] }),
+  });
+  for (let i = 0; i < 150; i++) {
+    await worker.tick();
+    if ((await owner.state()).cards.some((c: { title: string }) => c.title === "确认前端需求")) break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  const card = (await owner.state()).cards.find((c: { title: string }) => c.title === "确认前端需求");
+  assert.deepEqual(card.options, ["确认逻辑开发", "确认前端设计开发", "继续讨论"]);
+  const worktree = join(home, "hasaki-worktree-FRONT-1-avatar");
+  const before = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
+  await owner.answer(card.id, { choice: 1 });
+  for (let i = 0; i < 150; i++) {
+    await worker.tick();
+    if (readFileSync(launchLog, "utf8").includes("development") && worker.entries().length === 0) break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  const calls = readFileSync(piLog, "utf8")
+    .trim()
+    .split("\n")
+    .map((line: string) => JSON.parse(line));
+  assert.ok(calls.some((call: string[]) => call.includes("/ship-logic-frontend")));
+  assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), before);
+  assert.equal(readFileSync(join(worktree, "file"), "utf8"), "frontend edit");
+  assert.ok((await owner.state()).cards.some((c: { title: string }) => c.title === "开发结果待验证"));
+  rmSync(alignmentOutput);
+  rmSync(developmentOutput);
+  rmSync(developmentEdit);
+  writeFileSync(configPath, JSON.stringify(config));
+  writeFileSync(pi, originalPi);
 });
 
 test("confirmation of the complete agreement starts an independent development session", async () => {
