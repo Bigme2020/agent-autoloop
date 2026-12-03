@@ -553,6 +553,16 @@ try {
   if (existsSync(invalidatedIntentPath)) restoredIntentKey = undefined;
   const earlyIntentPath = join(stateDir, "commit-intents", `${intentKey}.json`);
   const earlyIntent = existsSync(earlyIntentPath) ? JSON.parse(readFileSync(earlyIntentPath, "utf8")) : undefined;
+  const developmentSessionFor = (itemId: string, hash: string) => {
+    const digest = createHash("sha256").update(itemId).digest("hex");
+    const path = join(stateDir, `${digest}.development.json`);
+    if (existsSync(path)) {
+      const saved = JSON.parse(readFileSync(path, "utf8"));
+      if (typeof saved.session === "string" && /^[a-f0-9-]{36}$/.test(saved.session)) return saved.session;
+      throw new Error("Invalid development entry");
+    }
+    return alignmentSession(`development:${itemId}:${hash}`);
+  };
   const routeFor = (
     answer: { about?: unknown; title?: unknown; options?: unknown; choice?: unknown },
     itemId: string,
@@ -568,7 +578,7 @@ try {
       route.itemId !== itemId ||
       typeof route.hash !== "string" ||
       !/^[a-f0-9]{64}$/.test(route.hash) ||
-      route.session !== alignmentSession(`development:${itemId}:${route.hash}`) ||
+      route.session !== developmentSessionFor(itemId, route.hash) ||
       route.title !== answer.title ||
       JSON.stringify(route.options) !== JSON.stringify(answer.options) ||
       !(
@@ -819,7 +829,7 @@ try {
             /^[a-f0-9]{64}$/.test(current.token) &&
             current.entry?.workspace === saved.entry.workspace &&
             current.entry?.window === saved.entry.window &&
-            current.entry?.session === alignmentSession(`development:${itemId}:${current.route.hash}`) &&
+            current.entry?.session === developmentSessionFor(itemId, current.route.hash) &&
             typeof current.entry?.surface === "string"
           ) {
             openCommand = `cd ${quote(saved.path)} && ${[process.execPath, fileURLToPath(new URL("open-session.ts", import.meta.url)), configPath, adapter, stateDir, itemId, current.entry.session, sessions, "development", current.route.hash, current.token, saved.entry.window, saved.entry.workspace].map(quote).join(" ")}`;
@@ -929,7 +939,6 @@ try {
     const digest = createHash("sha256").update(itemId).digest("hex");
     const agreementDir = join(stateDir, "agreements");
     mkdirSync(agreementDir, { recursive: true, mode: 0o700 });
-    const developmentSessionFor = (hash: string) => alignmentSession(`development:${itemId}:${hash}`);
     const routesDir = join(stateDir, "agreement-routes");
     mkdirSync(routesDir, { recursive: true, mode: 0o700 });
     const issueRoute = (
@@ -948,7 +957,7 @@ try {
           hash,
           reference,
           itemId,
-          session: developmentSessionFor(hash),
+          session: developmentSessionFor(itemId, hash),
           title,
           options,
           materials: kind === "design" ? result.materials : (route?.materials ?? result.materials),
@@ -1103,7 +1112,7 @@ try {
       } else {
         writeFileSync(bindingPath, JSON.stringify(selected), { mode: 0o600, flag: "wx" });
       }
-      const developmentSession = developmentSessionFor(route.hash);
+      const developmentSession = developmentSessionFor(itemId, route.hash);
       const agreementPath = join(agreementDir, `${digest}.${route.hash}.json`);
       const agreement = JSON.parse(readFileSync(agreementPath, "utf8"));
       if (createHash("sha256").update(JSON.stringify(agreement)).digest("hex") !== route.hash)

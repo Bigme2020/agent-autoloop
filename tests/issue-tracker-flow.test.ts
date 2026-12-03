@@ -300,6 +300,58 @@ test("changed approved material returns to the original alignment session before
     );
     assert.equal(materials.previousTracker.item.description, "requirements");
     assert.equal(materials.tracker.item.description, "requirements: show a purchase button");
+    const affected = (await owner.state()).cards.find((c: { title: string }) => c.title === "确认受影响范围");
+    writeFileSync(
+      alignmentOutput,
+      `重新对齐\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-confirm", title: "确认变更后的需求", text: "范围：头像和购买按钮\n验收项：显示购买按钮\n待验项：无", options: ["确认整份约定", "继续讨论"] }] })}\n\`\`\``,
+    );
+    await owner.answer(affected.id, { choice: 0 });
+    for (let i = 0; i < 150; i++) {
+      await worker.tick();
+      if (
+        (await owner.state()).cards.some((c: { title: string }) => c.title === "确认变更后的需求") &&
+        worker.entries().length === 0
+      )
+        break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    const updated = (await owner.state()).cards.find((c: { title: string }) => c.title === "确认变更后的需求");
+    assert.ok(updated);
+    await approveAgreement(updated);
+    for (let i = 0; i < 150; i++) {
+      await worker.tick();
+      if (
+        readFileSync(launchLog, "utf8")
+          .trim()
+          .split("\n")
+          .filter((phase) => phase === "development").length === 2 &&
+        worker.entries().length === 0
+      )
+        break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    const allCalls = readFileSync(piLog, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    const developmentCalls = allCalls.filter(
+      (args: string[]) => args.includes("--skill") && args.includes("/ship-logic"),
+    );
+    assert.equal(
+      developmentCalls.length,
+      2,
+      JSON.stringify({
+        calls: allCalls,
+        cards: (await owner.state()).cards,
+        launches: readFileSync(launchLog, "utf8"),
+      }),
+    );
+    assert.equal(
+      developmentCalls[0][developmentCalls[0].indexOf("--session-id") + 1],
+      developmentCalls[1][developmentCalls[1].indexOf("--session-id") + 1],
+    );
+    assert.match(JSON.parse(readFileSync(join(home, "agreement.json"), "utf8")).text, /购买按钮/);
+    assert.equal(readFileSync(join(worktree, "file"), "utf8"), "unfinished edit");
   } finally {
     writeFileSync(pi, originalPi);
     writeFileSync(itemPath, JSON.stringify(item));

@@ -16,7 +16,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { lockWorkspace } from "./workspace-lock.ts";
 import { preflight, protectedWorkspace } from "./launcher-preflight.ts";
-import { alignmentSession, stopWorkspace } from "./cmux.ts";
+import { stopWorkspace } from "./cmux.ts";
 
 const [configPath, adapter, stateDir, itemId, session, sessions, phase, hash, token, window, workspace] =
   process.argv.slice(2);
@@ -73,7 +73,6 @@ try {
       readFileSync(join(stateDir, `${digest}.agreement-current.json`), "utf8") !== hash ||
       !["agreement", "development"].includes(route.kind) ||
       route.session !== session ||
-      session !== alignmentSession(`development:${itemId}:${hash}`) ||
       entry.session !== session ||
       entry.window !== window ||
       entry.workspace !== workspace ||
