@@ -579,7 +579,8 @@ try {
       route.itemId !== itemId ||
       typeof route.hash !== "string" ||
       !/^[a-f0-9]{64}$/.test(route.hash) ||
-      route.session !== developmentSessionFor(itemId, route.hash) ||
+      (route.session !== developmentSessionFor(itemId, route.hash) &&
+        route.session !== alignmentSession(`development:${itemId}:${route.hash}`)) ||
       route.title !== answer.title ||
       JSON.stringify(route.options) !== JSON.stringify(answer.options) ||
       !(
@@ -942,6 +943,8 @@ try {
     mkdirSync(agreementDir, { recursive: true, mode: 0o700 });
     const routesDir = join(stateDir, "agreement-routes");
     mkdirSync(routesDir, { recursive: true, mode: 0o700 });
+    const currentAgreementPath = join(stateDir, `${digest}.agreement-current.json`);
+    const currentAgreement = existsSync(currentAgreementPath) ? readFileSync(currentAgreementPath, "utf8") : undefined;
     const issueRoute = (
       kind: string,
       hash: string,
@@ -962,6 +965,8 @@ try {
           title,
           options,
           materials: kind === "design" ? result.materials : (route?.materials ?? result.materials),
+          ...(kind === "design" ? { baseAgreement: currentAgreement ?? null } : {}),
+          ...(kind === "agreement" ? { baseAgreement: route?.baseAgreement ?? null } : {}),
           ...(kind === "agreement" && typeof config.frontendSkill === "string" && config.frontendSkill
             ? { frontendSkill: config.frontendSkill }
             : {}),
@@ -982,6 +987,17 @@ try {
       },
     );
     let route = routed[0];
+    if (route && !restoredIntentKey && !existsSync(join(stateDir, "commit-intents", `${turnKey}.json`))) {
+      if (
+        ((route.kind === "development" || route.kind === "screenshot") &&
+          currentAgreement &&
+          currentAgreement !== route.hash) ||
+        (route.kind === "agreement" &&
+          (currentAgreement ?? null) !== (route.baseAgreement ?? null) &&
+          currentAgreement !== route.hash)
+      )
+        throw new Error("Development agreement is no longer current");
+    }
     if (route?.materials && !restoredIntentKey && materialsChanged(route.materials, result.materials)) {
       writeFileSync(
         materialTemp,
@@ -1111,17 +1127,7 @@ try {
           createHash("sha256").update(JSON.stringify(route.materials)).digest("hex") !== agreement.materialSnapshot)
       )
         throw new Error("Agreement content changed");
-      const currentAgreementPath = join(stateDir, `${digest}.agreement-current.json`);
-      const currentAgreement = existsSync(currentAgreementPath)
-        ? readFileSync(currentAgreementPath, "utf8")
-        : undefined;
       if (!restoredIntentKey && !existsSync(join(stateDir, "commit-intents", `${turnKey}.json`))) {
-        if (
-          (route.kind === "development" || route.kind === "screenshot") &&
-          currentAgreement &&
-          currentAgreement !== route.hash
-        )
-          throw new Error("Development agreement is no longer current");
         if (route.kind === "agreement" || !currentAgreement) {
           const temporary = `${currentAgreementPath}.${process.pid}.tmp`;
           writeFileSync(temporary, route.hash, { mode: 0o600 });
