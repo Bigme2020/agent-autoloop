@@ -3,6 +3,7 @@ import { createHash, randomBytes } from "node:crypto";
 import {
   closeSync,
   existsSync,
+  fsyncSync,
   mkdtempSync,
   openSync,
   readFileSync,
@@ -985,6 +986,24 @@ try {
         const intentsDir = join(stateDir, "commit-intents");
         mkdirSync(intentsDir, { recursive: true, mode: 0o700 });
         const intentPath = join(intentsDir, `${restoredIntentKey ?? turnKey}.json`);
+        const markInstalled = () => {
+          const temporary = `${intentPath}.${process.pid}.installed.tmp`;
+          const intent = JSON.parse(readFileSync(intentPath, "utf8"));
+          writeFileSync(temporary, JSON.stringify({ ...intent, installed: intent.commit }), { mode: 0o600 });
+          const file = openSync(temporary, "r");
+          try {
+            fsyncSync(file);
+          } finally {
+            closeSync(file);
+          }
+          renameSync(temporary, intentPath);
+          const directory = openSync(intentsDir, "r");
+          try {
+            fsyncSync(directory);
+          } finally {
+            closeSync(directory);
+          }
+        };
         if (restoredIntentKey && !existsSync(intentPath)) throw new Error("Missing commit intent");
         if (existsSync(intentPath)) {
           const intent = JSON.parse(readFileSync(intentPath, "utf8"));
@@ -1069,17 +1088,24 @@ try {
             if (workspace("write-tree") !== intent.tree) throw new Error("Checked content changed");
           }
           refTransaction(current);
-          const indexTree = git("write-tree");
-          if (
-            indexTree !== git("rev-parse", `${intent.head}^{tree}`) &&
-            indexTree !== git("rev-parse", `${intent.commit}^{tree}`)
-          )
-            throw new Error("Workspace index changed");
-          if (current === intent.head && currentAgreement !== intent.agreement)
-            throw new Error("Development agreement is no longer current");
-          refTransaction(current, current === intent.head ? intent.commit : undefined);
-          git("read-tree", intent.commit);
-          refTransaction(intent.commit);
+          if (intent.installed !== undefined && intent.installed !== intent.commit)
+            throw new Error("Invalid commit intent");
+          if (intent.installed === intent.commit) {
+            if (current !== intent.commit) throw new Error("Task ref changed");
+          } else {
+            const indexTree = git("write-tree");
+            if (
+              indexTree !== git("rev-parse", `${intent.head}^{tree}`) &&
+              indexTree !== git("rev-parse", `${intent.commit}^{tree}`)
+            )
+              throw new Error("Workspace index changed");
+            if (current === intent.head && currentAgreement !== intent.agreement)
+              throw new Error("Development agreement is no longer current");
+            refTransaction(current, current === intent.head ? intent.commit : undefined);
+            git("read-tree", intent.commit);
+            refTransaction(intent.commit);
+            markInstalled();
+          }
           publishCommit(intent.commit);
           refTransaction(intent.commit);
           completeWorkspace(cmux, entry, `${itemId} · ${result.item.title}`);
@@ -1365,6 +1391,7 @@ try {
                 refTransaction(head, commit);
                 realIndex("read-tree", commit);
                 refTransaction(commit);
+                markInstalled();
                 publishCommit(commit);
                 refTransaction(commit);
                 completeWorkspace(cmux, entry, `${itemId} · ${result.item.title}`);

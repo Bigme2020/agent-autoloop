@@ -1,4 +1,4 @@
-// Failure modes: mixed and repeated wake-ups duplicate work or suppress unrelated questions; a completed claim loses wrapped pending timers; a pending bundle becomes unreachable after its claiming run expires while a late result remains valid; an old development answer restarts work after a newer agreement was accepted; distinct dispatches for one item lose recovery cards during an outage; a successful checked development result is rerun after a tracker outage; a failed development result is cached across hub retries; a cached receipt loses inputs merged into the same run; a claimed job loses its session or pending answers across separate outage turns and deferral; a fresh dispatch hides an agreement or development answer; batched dispatches are stranded or exceed the receipt timer limit; full receipts delay cancellation or moves of imminent timers; cached commit completions lack proof or use indirect HEAD refs.
+// Failure modes: staged edits after an installed commit's lost writeback response are overwritten or block recovery; mixed and repeated wake-ups duplicate work or suppress unrelated questions; a completed claim loses wrapped pending timers; a pending bundle becomes unreachable after its claiming run expires while a late result remains valid; an old development answer restarts work after a newer agreement was accepted; distinct dispatches for one item lose recovery cards during an outage; a successful checked development result is rerun after a tracker outage; a failed development result is cached across hub retries; a cached receipt loses inputs merged into the same run; a claimed job loses its session or pending answers across separate outage turns and deferral; a fresh dispatch hides an agreement or development answer; batched dispatches are stranded or exceed the receipt timer limit; full receipts delay cancellation or moves of imminent timers; cached commit completions lack proof or use indirect HEAD refs.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -2125,6 +2125,17 @@ test("receiver recovers a moved task ref without running development twice", asy
     .find((path) => JSON.parse(readFileSync(path, "utf8")).commit === committed);
   assert.ok(intentPath);
   const originalIntent = JSON.parse(readFileSync(intentPath, "utf8"));
+  assert.equal(originalIntent.installed, undefined);
+  writeFileSync(join(worktree, "file"), "staged after interrupted install");
+  execFileSync(realGit, ["add", "file"], { cwd: worktree });
+  const interruptedIndex = execFileSync(realGit, ["write-tree"], { cwd: worktree, encoding: "utf8" }).trim();
+  const interruptedRecovery = spawnSync(process.execPath, [receiver], { cwd: repo, env, encoding: "utf8" });
+  assert.match(interruptedRecovery.stderr, /Workspace index changed/);
+  assert.equal(execFileSync(realGit, ["write-tree"], { cwd: worktree, encoding: "utf8" }).trim(), interruptedIndex);
+  assert.equal(readFileSync(join(worktree, "file"), "utf8"), "staged after interrupted install");
+  assert.equal(execFileSync(realGit, ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), committed);
+  execFileSync(realGit, ["read-tree", before], { cwd: worktree });
+  writeFileSync(join(worktree, "file"), "recovered edit");
   for (const change of [
     { head: committed },
     { tree: before },
@@ -3307,6 +3318,9 @@ test("lost commit progress response preserves the installed commit and resumes a
     assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), commit);
     rmSync(trackerDown);
     writeFileSync(join(worktree, "file"), "later ordinary edit");
+    execFileSync("git", ["add", "file"], { cwd: worktree });
+    const indexBefore = execFileSync("git", ["write-tree"], { cwd: worktree, encoding: "utf8" }).trim();
+    const statusBefore = execFileSync("git", ["status", "--porcelain=v1"], { cwd: worktree, encoding: "utf8" });
     await owner.answer(retry.id, { choice: 0 });
     for (let i = 0; i < 250; i++) {
       await worker.tick();
@@ -3332,6 +3346,8 @@ test("lost commit progress response preserves the installed commit and resumes a
     assert.notEqual(attempts[0].metadata.idempotencyKey, attempts[1].metadata.idempotencyKey);
     assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), commit);
     assert.equal(readFileSync(join(worktree, "file"), "utf8"), "later ordinary edit");
+    assert.equal(execFileSync("git", ["write-tree"], { cwd: worktree, encoding: "utf8" }).trim(), indexBefore);
+    assert.equal(execFileSync("git", ["status", "--porcelain=v1"], { cwd: worktree, encoding: "utf8" }), statusBefore);
     assert.equal(JSON.parse(readFileSync(itemPath, "utf8")).status, "TODO");
   } finally {
     for (const path of [alignmentOutput, developmentOutput, developmentEdit, trackerDown, join(home, "lose-progress")])
