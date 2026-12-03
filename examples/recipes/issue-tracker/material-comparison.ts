@@ -8,9 +8,10 @@ type Materials = {
 };
 
 export function materialContent(materials: Materials) {
+  const text = (value: string) => value.replace(/\r\n/g, "\n");
   const content = (item: MaterialItem) => ({
-    title: item.title,
-    description: item.description,
+    title: text(item.title),
+    description: text(item.description),
     titleDocumentUrl: item.titleDocumentUrl,
   });
   return {
@@ -18,7 +19,13 @@ export function materialContent(materials: Materials) {
     parents: materials.parents.map(content),
     excluded: materials.excluded,
     unassigned: materials.unassigned,
-    documents: materials.documents,
+    documents: Array.isArray(materials.documents)
+      ? materials.documents.map((document: unknown) =>
+          document && typeof document === "object" && "text" in document && typeof document.text === "string"
+            ? { ...document, text: text(document.text) }
+            : document,
+        )
+      : materials.documents,
   };
 }
 

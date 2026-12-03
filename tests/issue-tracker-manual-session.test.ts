@@ -29,7 +29,7 @@ test("manual B resume requires the current matching route and starts the origina
     const token = "a".repeat(64),
       session = alignmentSession(`development:${item}:${hash}`);
     const materials = {
-      item: { title: "Avatar", description: "show avatar", titleDocumentUrl: "" },
+      item: { title: "Avatar", description: "show\navatar", titleDocumentUrl: "" },
       parents: [],
       excluded: [],
       unassigned: [],
@@ -119,6 +119,15 @@ test("manual B resume requires the current matching route and starts the origina
     assert.notEqual(spawnSync(process.execPath, args, opts).status, 0, "stale agreement pointer must not launch");
     assert.throws(() => readFileSync(log));
     writeFileSync(agreementCurrentPath, hash);
+    const formatting = spawnSync(process.execPath, args, {
+      ...opts,
+      env: {
+        ...opts.env,
+        FAKE_MATERIALS: JSON.stringify({ ...materials, item: { ...materials.item, description: "show\r\navatar" } }),
+      },
+    });
+    assert.equal(formatting.status, 0, "line-ending formatting alone should preserve the agreement");
+    unlinkSync(log);
     const changed = spawnSync(process.execPath, args, {
       ...opts,
       env: {
