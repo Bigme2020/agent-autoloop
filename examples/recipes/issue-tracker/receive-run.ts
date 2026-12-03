@@ -567,6 +567,7 @@ try {
   const routeFor = (
     answer: { about?: unknown; title?: unknown; options?: unknown; choice?: unknown },
     itemId: string,
+    includeDiscussion = false,
   ) => {
     if (typeof answer.about !== "string") return undefined;
     const match = /^(issue-tracker-dispatch:[a-f0-9]{64})\nissue-route:([a-f0-9]{64})$/.exec(answer.about);
@@ -584,9 +585,12 @@ try {
       route.title !== answer.title ||
       JSON.stringify(route.options) !== JSON.stringify(answer.options) ||
       !(
-        (route.kind === "design" && (answer.choice === 0 || answer.choice === 1)) ||
+        (route.kind === "design" &&
+          (answer.choice === 0 || answer.choice === 1 || (includeDiscussion && answer.choice === 2))) ||
         (route.kind === "agreement" &&
-          (answer.choice === 0 || (!route.binding && route.frontendSkill && answer.choice === 1))) ||
+          (answer.choice === 0 ||
+            (!route.binding && route.frontendSkill && answer.choice === 1) ||
+            (includeDiscussion && answer.choice === 1))) ||
         route.kind === "development" ||
         (route.kind === "screenshot" && (answer.choice === 0 || answer.choice === 1))
       )
@@ -605,7 +609,7 @@ try {
             dispatchDir,
           );
           const detail = JSON.parse(saved.context.events[0].detail);
-          return typeof detail?.id === "string" && !!routeFor(answer, detail.id);
+          return typeof detail?.id === "string" && !!routeFor(answer, detail.id, true);
         })
       : [];
   if (!earlyIntent && (hasContinuation || (routeAnswers.length > 0 && original.events.some(trackerDispatch)))) {
@@ -801,6 +805,41 @@ try {
     );
     if (typeof detail.id !== "string" || !detail.id) throw new Error("Invalid tracker dispatch");
     const itemId: string = detail.id;
+    unlock = lockWorkspace(stateDir, `alignment:${itemId}`);
+    if (existsSync(stoppedPath)) {
+      stoppedTitle = JSON.parse(readFileSync(stoppedPath, "utf8")).title;
+      throw new Error("Work item no longer eligible");
+    }
+    const digest = createHash("sha256").update(itemId).digest("hex");
+    const currentAgreementPath = join(stateDir, `${digest}.agreement-current.json`);
+    const currentAgreement = existsSync(currentAgreementPath) ? readFileSync(currentAgreementPath, "utf8") : undefined;
+    const boundRoutes = recovered.context.answers.flatMap(
+      (answer: { about?: unknown; title?: unknown; options?: unknown; choice?: unknown }) => {
+        if (typeof answer.about !== "string") return [];
+        const match = /^(issue-tracker-dispatch:[a-f0-9]{64})\nissue-route:([a-f0-9]{64})$/.exec(answer.about);
+        if (!match || !recovered.references.includes(match[1])) return [];
+        const route = routeFor(answer, itemId, true);
+        return route ? [route] : [];
+      },
+    );
+    const replay = restoredIntentKey || existsSync(join(stateDir, "commit-intents", `${turnKey}.json`));
+    if (
+      !replay &&
+      boundRoutes.some(
+        (route: { kind: string; hash: string; baseAgreement?: string | null }) =>
+          ((route.kind === "development" || route.kind === "screenshot") &&
+            currentAgreement &&
+            currentAgreement !== route.hash) ||
+          (route.kind === "design" &&
+            route.baseAgreement !== undefined &&
+            (currentAgreement ?? null) !== route.baseAgreement) ||
+          (route.kind === "agreement" &&
+            route.baseAgreement !== undefined &&
+            (currentAgreement ?? null) !== route.baseAgreement &&
+            currentAgreement !== route.hash),
+      )
+    )
+      throw new Error("Development agreement is no longer current");
     const sessionState = join(stateDir, `${createHash("sha256").update(itemId).digest("hex")}.alignment.json`);
     const sessions = join(stateDir, "sessions");
     const session = alignmentSession(itemId);
@@ -907,14 +946,6 @@ try {
       result.item.id !== itemId
     )
       throw new Error("Receiver verification failed");
-    unlock = lockWorkspace(stateDir, `alignment:${result.item.id}`);
-    if (existsSync(stoppedPath)) {
-      stoppedTitle = JSON.parse(readFileSync(stoppedPath, "utf8")).title;
-      throw new Error("Work item no longer eligible");
-    }
-    const digest = createHash("sha256").update(itemId).digest("hex");
-    const currentAgreementPath = join(stateDir, `${digest}.agreement-current.json`);
-    const currentAgreement = existsSync(currentAgreementPath) ? readFileSync(currentAgreementPath, "utf8") : undefined;
     const routed = recovered.context.answers.flatMap(
       (answer: { about?: unknown; title?: unknown; options?: unknown; choice?: unknown }) => {
         if (typeof answer.about !== "string") return [];
@@ -930,23 +961,7 @@ try {
       throw new Error("Multiple development agreements");
     }
     let unboundAnswer = false;
-    const replay = restoredIntentKey || existsSync(join(stateDir, "commit-intents", `${turnKey}.json`));
     if (route && !replay) {
-      if (
-        ((route.kind === "development" || route.kind === "screenshot") &&
-          currentAgreement &&
-          currentAgreement !== route.hash) ||
-        (route.kind === "design" &&
-          route.baseAgreement !== undefined &&
-          (currentAgreement ?? null) !== route.baseAgreement) ||
-        (route.kind === "agreement" &&
-          route.baseAgreement !== undefined &&
-          (currentAgreement ?? null) !== route.baseAgreement &&
-          currentAgreement !== route.hash)
-      ) {
-        cmuxEntry = undefined;
-        throw new Error("Development agreement is no longer current");
-      }
       if (route.kind === "agreement" && route.baseAgreement === undefined && currentAgreement !== route.hash) {
         unboundAnswer = true;
         route = undefined;
@@ -2162,7 +2177,9 @@ try {
     }
   }
 } catch (error) {
-  if (error instanceof Error && error.message === "Work item no longer eligible" && stoppedPath) {
+  if (error instanceof Error && error.message === "Development agreement is no longer current") {
+    process.stdout.write(withPendingTimer("旧卡片已失效，当前工作保持不变。\n"));
+  } else if (error instanceof Error && error.message === "Work item no longer eligible" && stoppedPath) {
     if (!unlock) unlock = lockWorkspace(dirname(stoppedPath), `alignment:${stoppedItem}`);
     try {
       stopWorkspace(cmux, dirname(stoppedPath), stoppedItem, stoppedTitle);

@@ -4861,11 +4861,29 @@ for (const unbound of [false, true])
       } else {
         writeFileSync(alignmentOutput, proposal("延迟回答后重新确认", "新"));
       }
+      const oldAnswerRuns = (await owner.state()).runs.filter((run: { events: { summary: string }[] }) =>
+        run.events.some((event) => event.summary === "旧确认"),
+      ).length;
       await owner.answer(oldConfirmation.id, { choice: 0 });
       if (unbound) {
         await waitCard("延迟回答后重新确认");
       } else {
-        await waitCard("请核对工作项和访问权限");
+        for (let i = 0; i < 150; i++) {
+          await worker.tick();
+          if (
+            worker.entries().length === 0 &&
+            (await owner.state()).runs.filter((run: { events: { summary: string }[] }) =>
+              run.events.some((event) => event.summary === "旧确认"),
+            ).length > oldAnswerRuns
+          )
+            break;
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        assert.ok(
+          (await owner.state()).runs.filter((run: { events: { summary: string }[] }) =>
+            run.events.some((event) => event.summary === "旧确认"),
+          ).length > oldAnswerRuns,
+        );
         assert.equal(readFileSync(alignment, "utf8"), savedAlignment);
         assert.equal(readFileSync(materials, "utf8"), savedMaterials);
         assert.deepEqual(JSON.parse(readFileSync(cmuxState, "utf8")), cmuxBefore);
