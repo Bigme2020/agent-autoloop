@@ -28,8 +28,16 @@ test("manual B resume requires the current matching route and starts the origina
     const hash = createHash("sha256").update(JSON.stringify(agreement)).digest("hex");
     const token = "a".repeat(64),
       session = alignmentSession(`development:${item}:${hash}`);
+    const materials = {
+      item: { title: "Avatar", description: "show avatar", titleDocumentUrl: "" },
+      parents: [],
+      excluded: [],
+      unassigned: [],
+      documents: [],
+    };
     const route = {
       kind: "agreement",
+      materials,
       hash,
       itemId: item,
       session,
@@ -57,7 +65,7 @@ test("manual B resume requires the current matching route and starts the origina
       config = join(dir, "config.json");
     writeFileSync(
       pi,
-      `#!${process.execPath}\nrequire('node:fs').writeFileSync(process.env.ISSUE_TRACKER_RECEIVER_OUTPUT, JSON.stringify({item:{id:'ABC-1'},path:process.cwd(),materials:{}}));`,
+      `#!${process.execPath}\nrequire('node:fs').writeFileSync(process.env.ISSUE_TRACKER_RECEIVER_OUTPUT, JSON.stringify({item:{id:'ABC-1'},path:process.cwd(),materials:JSON.parse(process.env.FAKE_MATERIALS)}));`,
       { mode: 0o700 },
     );
     writeFileSync(
@@ -97,7 +105,12 @@ test("manual B resume requires the current matching route and starts the origina
     const opts = {
       cwd: dir,
       encoding: "utf8" as const,
-      env: { ...process.env, ISSUE_TRACKER_PI: pi, ISSUE_TRACKER_SOURCE_KEY_FILE: "secret" },
+      env: {
+        ...process.env,
+        ISSUE_TRACKER_PI: pi,
+        ISSUE_TRACKER_SOURCE_KEY_FILE: "secret",
+        FAKE_MATERIALS: JSON.stringify(materials),
+      },
     };
     const agreementCurrentPath = join(dir, `${digest}.agreement-current.json`);
     assert.notEqual(spawnSync(process.execPath, args, opts).status, 0, "missing agreement pointer must not launch");
@@ -106,6 +119,17 @@ test("manual B resume requires the current matching route and starts the origina
     assert.notEqual(spawnSync(process.execPath, args, opts).status, 0, "stale agreement pointer must not launch");
     assert.throws(() => readFileSync(log));
     writeFileSync(agreementCurrentPath, hash);
+    const changed = spawnSync(process.execPath, args, {
+      ...opts,
+      env: {
+        ...opts.env,
+        FAKE_MATERIALS: JSON.stringify({ ...materials, item: { ...materials.item, description: "delete avatar" } }),
+      },
+    });
+    assert.notEqual(changed.status, 0, "changed materials must prevent development");
+    assert.match(changed.stderr, /需求对齐/);
+    assert.ok(changed.stderr.includes(alignmentSession(item)), "reopen command must use the original A session");
+    assert.throws(() => readFileSync(log));
     assert.equal(spawnSync(process.execPath, args, opts).status, 0);
     const launch = JSON.parse(readFileSync(log, "utf8"));
     assert.equal(launch.args[2], "development");

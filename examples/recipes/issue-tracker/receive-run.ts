@@ -34,6 +34,7 @@ import { lockWorkspace } from "./workspace-lock.ts";
 import { preflight, protectedWorkspace } from "./launcher-preflight.ts";
 import { publishProgress } from "./progress.ts";
 import { readableScreenshot } from "./screenshot.ts";
+import { materialsChanged } from "./material-comparison.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "issue-receiver-"));
 let reference = "";
@@ -981,26 +982,7 @@ try {
       },
     );
     let route = routed[0];
-    const materialContent = (materials: typeof result.materials) => ({
-      item: {
-        title: materials.item.title,
-        description: materials.item.description,
-        titleDocumentUrl: materials.item.titleDocumentUrl,
-      },
-      parents: materials.parents.map((parent: typeof materials.item) => ({
-        title: parent.title,
-        description: parent.description,
-        titleDocumentUrl: parent.titleDocumentUrl,
-      })),
-      excluded: materials.excluded,
-      unassigned: materials.unassigned,
-      documents: materials.documents,
-    });
-    if (
-      route?.materials &&
-      !restoredIntentKey &&
-      JSON.stringify(materialContent(route.materials)) !== JSON.stringify(materialContent(result.materials))
-    ) {
+    if (route?.materials && !restoredIntentKey && materialsChanged(route.materials, result.materials)) {
       writeFileSync(
         materialTemp,
         JSON.stringify({ ...materialContext, previousTracker: route.materials, tracker: result.materials }),
@@ -1304,11 +1286,7 @@ try {
         mkdirSync(intentsDir, { recursive: true, mode: 0o700 });
         const intentPath = join(intentsDir, `${restoredIntentKey ?? turnKey}.json`);
         const rejectChangedMaterials = (fresh: typeof result) => {
-          if (
-            !route?.materials ||
-            JSON.stringify(materialContent(route.materials)) === JSON.stringify(materialContent(fresh.materials))
-          )
-            return;
+          if (!route?.materials || !materialsChanged(route.materials, fresh.materials)) return;
           const intent = JSON.parse(readFileSync(intentPath, "utf8"));
           refTransaction(intent.head);
           const reflog = spawnSync("git", ["reflog", "show", "--format=%H", pinnedRef], {
