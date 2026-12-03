@@ -79,7 +79,9 @@ try {
       alignment.entry?.window !== window ||
       alignment.entry?.workspace !== workspace ||
       realpathSync(alignment.path) !== realpathSync(process.cwd()) ||
-      createHash("sha256").update(JSON.stringify(agreement)).digest("hex") !== hash
+      createHash("sha256").update(JSON.stringify(agreement)).digest("hex") !== hash ||
+      (agreement.materialSnapshot !== undefined &&
+        createHash("sha256").update(JSON.stringify(route.materials)).digest("hex") !== agreement.materialSnapshot)
     )
       throw new Error("Development route changed");
     const bindingPath = join(stateDir, "agreements", `${digest}.${hash}.binding.json`);

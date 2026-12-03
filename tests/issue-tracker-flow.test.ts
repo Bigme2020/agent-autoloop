@@ -2088,6 +2088,119 @@ test("design choice pauses when frontend skill is missing", async () => {
   }
 });
 
+test("old screenshot cannot approve identical agreement after material changes", async () => {
+  const id = "SHOT-IDENTITY";
+  const title = `确认截图需求 ${id}`;
+  const next = { ...item, id, rootId: id };
+  const originalPi = readFileSync(pi, "utf8");
+  const logs = [piLog, launchLog, cmuxState].map((path) => ({
+    path,
+    content: existsSync(path) ? readFileSync(path) : undefined,
+  }));
+  const config = JSON.parse(readFileSync(configPath, "utf8"));
+  try {
+    writeFileSync(
+      pi,
+      originalPi
+        .replace(
+          ".tracker.item.description!=='requirements'",
+          ".tracker.item.description.startsWith('requirements')===false",
+        )
+        .replaceAll("process.argv.includes('/ship-logic')", "process.argv.some(arg => arg.startsWith('/ship-logic'))"),
+    );
+    writeFileSync(itemPath, JSON.stringify(next));
+    writeFileSync(configPath, JSON.stringify({ ...config, frontendSkill: "/ship-logic-frontend" }));
+    writeFileSync(
+      alignmentOutput,
+      `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-confirm", title, text: "范围：头像\n验收项：显示头像\n待验项：无", options: ["确认整份约定", "继续讨论"] }] })}\n\`\`\``,
+    );
+    writeFileSync(developmentEdit, "frontend screenshot edit");
+    writeFileSync(
+      developmentOutput,
+      `请验收截图\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-screenshot", title: "验收截图", text: "请查看截图", options: ["通过", "修改"], about: "screenshot.png" }] })}\n\`\`\``,
+    );
+    await source.event({
+      id: `screenshot-${id}`,
+      type: "issue.ready",
+      subject: next.id,
+      summary: "ready",
+      detail: JSON.stringify({ id: next.id, title: next.title, excluded: [], unassigned: [] }),
+    });
+    const waitCard = async (title: string) => {
+      for (let i = 0; i < 200; i++) {
+        await worker.tick();
+        const card = (await owner.state()).cards.find(
+          (entry: { title: string; state: string }) => entry.title === title && entry.state === "open",
+        );
+        if (card && worker.entries().length === 0) return card;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      throw new Error(`missing card ${title}`);
+    };
+    const agreement = await waitCard(title);
+    const worktree = join(home, `hasaki-worktree-${id}-avatar`);
+    writeFileSync(join(worktree, "screenshot.png"), Buffer.from("89504e470d0a1a0a", "hex"));
+    const before = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
+    await approveAgreement(agreement, true);
+    const invalidImage = await waitCard("请核对工作项和访问权限");
+    assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), before);
+    writeFileSync(
+      join(worktree, "screenshot.png"),
+      Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==",
+        "base64",
+      ),
+    );
+    await owner.answer(invalidImage.id, { choice: 0 });
+    const screenshot = await waitCard("验收截图");
+    const digest = createHash("sha256").update(next.id).digest("hex");
+    const current = join(repo, ".git", "issue-tracker-workspaces", `${digest}.agreement-current.json`);
+    const oldIdentity = readFileSync(current, "utf8");
+    writeFileSync(itemPath, JSON.stringify({ ...next, description: "requirements: new interaction" }));
+    await source.event({
+      id: "screenshot-new-material",
+      type: "issue.ready",
+      subject: next.id,
+      summary: "ready",
+      detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
+    });
+    await approveAgreement(await waitCard(title), true);
+    let fresh;
+    for (let i = 0; i < 200; i++) {
+      await worker.tick();
+      fresh = (await owner.state()).cards.find(
+        (entry: { id: number; title: string; state: string }) =>
+          entry.id !== screenshot.id && entry.title === "验收截图" && entry.state === "open",
+      );
+      if (fresh && worker.entries().length === 0) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok(fresh);
+    assert.notEqual(readFileSync(current, "utf8"), oldIdentity);
+    writeFileSync(developmentOutput, "已完成开发");
+    await owner.answer(screenshot.id, { choice: 0 });
+    for (let i = 0; i < 200; i++) {
+      await worker.tick();
+      if (
+        (await owner.state()).runs.some((run: { events: { summary: string }[] }) =>
+          run.events.some((event) => event.summary === "验收截图"),
+        ) &&
+        worker.entries().length === 0
+      )
+        break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), before);
+  } finally {
+    writeFileSync(pi, originalPi);
+    writeFileSync(configPath, JSON.stringify(config));
+    writeFileSync(itemPath, JSON.stringify(item));
+    for (const path of [alignmentOutput, developmentOutput, developmentEdit, cmuxState, piLog, launchLog])
+      rmSync(path, { force: true });
+    for (const log of logs) if (log.content) writeFileSync(log.path, log.content);
+  }
+});
+
 async function screenshotRecovery(installState: "attempted" | "ambiguous" | "writeback" | undefined) {
   const id =
     installState === "writeback"
@@ -4317,6 +4430,114 @@ test("an old development answer cannot reopen work after a newer agreement is ac
     before,
   );
   assert.equal(readFileSync(binding, "utf8"), currentBinding);
+  writeFileSync(itemPath, JSON.stringify(item));
+  for (const path of [alignmentOutput, developmentOutput, cmuxState, piLog, launchLog]) rmSync(path, { force: true });
+});
+
+test("identical agreement text after material change has a new identity and rejects old answers", async () => {
+  const originalPi = readFileSync(pi, "utf8");
+  const next = { ...item, id: "ABC-198", rootId: "ABC-198" };
+  writeFileSync(itemPath, JSON.stringify(next));
+  const proposal = (title: string, text: string) =>
+    `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({
+      ask: [{ key: "issue-confirm", title, text, options: ["确认整份约定", "继续讨论"] }],
+    })}\n\`\`\``;
+  const send = async (id: string) => {
+    await source.event({
+      id,
+      type: "issue.ready",
+      subject: next.id,
+      summary: "ready",
+      detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
+    });
+  };
+  const waitCard = async (title: string) => {
+    for (let i = 0; i < 150; i++) {
+      await worker.tick();
+      const card = (await owner.state()).cards.find(
+        (c: { title: string; text: string; state: string }) =>
+          c.state === "open" && c.title === title && (title !== "请核对工作项和访问权限" || c.text.includes(next.id)),
+      );
+      if (card && worker.entries().length === 0) return card;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    throw new Error(`Missing card ${title}`);
+  };
+  const question = (title: string) =>
+    `需要确认\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ title, text: "请选择", options: ["继续", "稍后"] }] })}\n\`\`\``;
+  writeFileSync(alignmentOutput, proposal("旧约定", "范围：旧\n验收项：旧\n待验项：无"));
+  writeFileSync(developmentOutput, question("旧开发问题"));
+  await send("same-first");
+  await approveAgreement(await waitCard("旧约定"));
+  const oldQuestion = await waitCard("旧开发问题");
+  const stateDir = join(repo, ".git", "issue-tracker-workspaces");
+  const digest = createHash("sha256").update(next.id).digest("hex");
+  const currentPath = join(stateDir, `${digest}.agreement-current.json`);
+  const oldIdentity = readFileSync(currentPath, "utf8");
+  writeFileSync(itemPath, JSON.stringify({ ...next, description: "requirements: changed substantially" }));
+  writeFileSync(
+    pi,
+    readFileSync(pi, "utf8").replace(
+      ".tracker.item.description!=='requirements'",
+      ".tracker.item.description.startsWith('requirements')===false",
+    ),
+  );
+  writeFileSync(alignmentOutput, proposal("旧约定", "范围：旧\n验收项：旧\n待验项：无"));
+  await send("same-second");
+  await approveAgreement(await waitCard("旧约定"));
+  await waitCard("旧开发问题");
+  for (let i = 0; i < 150; i++) {
+    await worker.tick();
+    if (
+      readFileSync(launchLog, "utf8")
+        .trim()
+        .split("\n")
+        .filter((line) => line === "development").length === 2 &&
+      worker.entries().length === 0
+    )
+      break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  const before = readFileSync(launchLog, "utf8")
+    .trim()
+    .split("\n")
+    .filter((line) => line === "development").length;
+  assert.equal(before, 2);
+  const newIdentity = readFileSync(currentPath, "utf8");
+  assert.notEqual(newIdentity, oldIdentity);
+  const calls = readFileSync(piLog, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  const developments = calls.filter((args: string[]) => args.includes("/ship-logic"));
+  assert.equal(
+    developments[0][developments[0].indexOf("--session-id") + 1],
+    developments[1][developments[1].indexOf("--session-id") + 1],
+  );
+  const worktree = join(home, "hasaki-worktree-ABC-198-avatar");
+  const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
+  await owner.answer(oldQuestion.id, { choice: 0 });
+  for (let i = 0; i < 150; i++) {
+    await worker.tick();
+    if (
+      worker.entries().length === 0 &&
+      (await owner.state()).runs.some((run: { events: { summary: string }[] }) =>
+        run.events.some((event) => event.summary === "旧开发问题"),
+      )
+    )
+      break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(
+    readFileSync(launchLog, "utf8")
+      .trim()
+      .split("\n")
+      .filter((line) => line === "development").length,
+    before,
+  );
+  assert.equal(readFileSync(currentPath, "utf8"), newIdentity);
+  assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), head);
+  writeFileSync(pi, originalPi);
   writeFileSync(itemPath, JSON.stringify(item));
   for (const path of [alignmentOutput, developmentOutput, cmuxState, piLog, launchLog]) rmSync(path, { force: true });
 });

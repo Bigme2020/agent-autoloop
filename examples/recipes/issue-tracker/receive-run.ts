@@ -1046,7 +1046,11 @@ try {
         writeFileSync(bindingPath, JSON.stringify(selected), { mode: 0o600, flag: "wx" });
       }
       const agreement = JSON.parse(readFileSync(join(agreementDir, `${digest}.${route.hash}.json`), "utf8"));
-      if (createHash("sha256").update(JSON.stringify(agreement)).digest("hex") !== route.hash)
+      if (
+        createHash("sha256").update(JSON.stringify(agreement)).digest("hex") !== route.hash ||
+        (agreement.materialSnapshot !== undefined &&
+          createHash("sha256").update(JSON.stringify(route.materials)).digest("hex") !== agreement.materialSnapshot)
+      )
         throw new Error("Agreement content changed");
       const options = [mode === "frontend" ? "确认前端设计开发" : "确认逻辑开发", "继续讨论"];
       const ask = {
@@ -1069,7 +1073,11 @@ try {
       const bindingPath = join(agreementDir, `${digest}.${route.hash}.binding.json`);
       if (route.kind === "agreement" && !route.binding) {
         const proposal = JSON.parse(readFileSync(join(agreementDir, `${digest}.${route.hash}.json`), "utf8"));
-        if (createHash("sha256").update(JSON.stringify(proposal)).digest("hex") !== route.hash)
+        if (
+          createHash("sha256").update(JSON.stringify(proposal)).digest("hex") !== route.hash ||
+          (proposal.materialSnapshot !== undefined &&
+            createHash("sha256").update(JSON.stringify(route.materials)).digest("hex") !== proposal.materialSnapshot)
+        )
           throw new Error("Agreement content changed");
         const designHash = createHash("sha256")
           .update(
@@ -1115,7 +1123,11 @@ try {
       const developmentSession = developmentSessionFor(itemId, route.hash);
       const agreementPath = join(agreementDir, `${digest}.${route.hash}.json`);
       const agreement = JSON.parse(readFileSync(agreementPath, "utf8"));
-      if (createHash("sha256").update(JSON.stringify(agreement)).digest("hex") !== route.hash)
+      if (
+        createHash("sha256").update(JSON.stringify(agreement)).digest("hex") !== route.hash ||
+        (agreement.materialSnapshot !== undefined &&
+          createHash("sha256").update(JSON.stringify(route.materials)).digest("hex") !== agreement.materialSnapshot)
+      )
         throw new Error("Agreement content changed");
       const currentAgreementPath = join(stateDir, `${digest}.agreement-current.json`);
       const currentAgreement = existsSync(currentAgreementPath)
@@ -2050,7 +2062,13 @@ try {
             )
               throw new Error("Invalid complete agreement");
             const options = ["有设计稿", "没有设计稿", "继续讨论"];
-            const agreement = { title: entry.title, text: entry.text, options };
+            const agreement = {
+              title: entry.title,
+              text: entry.text,
+              options,
+              materialSnapshot: createHash("sha256").update(JSON.stringify(result.materials)).digest("hex"),
+              version: randomBytes(32).toString("hex"),
+            };
             const hash = createHash("sha256").update(JSON.stringify(agreement)).digest("hex");
             const agreementPath = join(agreementDir, `${digest}.${hash}.json`);
             if (!existsSync(agreementPath))
