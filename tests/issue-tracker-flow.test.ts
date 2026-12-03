@@ -9,6 +9,7 @@ import { after, test } from "node:test";
 import { setup } from "./helpers.ts";
 import { hubClient } from "../protocol/client.ts";
 import { readMessage, resultFrom } from "../worker/contract.ts";
+import { alignmentSession } from "../examples/recipes/issue-tracker/cmux.ts";
 
 const home = setup("issue-receiver-flow");
 const repo = join(home, "hasaki");
@@ -173,6 +174,32 @@ const url = `http://127.0.0.1:${address.port}`;
 const source = hubClient(url, sourceKey),
   owner = hubClient(url, ownerKey),
   worker = createWorker({ hub: hubClient(url, workerKey), name: "receiver", wait: 0 });
+async function chooseDesign(card: { id: number; title: string; options: string[] }, frontend = false) {
+  assert.deepEqual(card.options, ["有设计稿", "没有设计稿", "继续讨论"]);
+  await owner.answer(card.id, { choice: frontend ? 0 : 1 });
+  for (let i = 0; i < 200; i++) {
+    await worker.tick();
+    const confirmation = (await owner.state()).cards.find(
+      (entry: { id: number; title: string; state: string }) =>
+        entry.id !== card.id && entry.title === card.title && entry.state === "open",
+    );
+    if (confirmation && worker.entries().length === 0) {
+      assert.deepEqual(confirmation.options, [frontend ? "确认前端设计开发" : "确认逻辑开发", "继续讨论"]);
+      return confirmation;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error(`missing confirmation: ${card.title}`);
+}
+async function approveAgreement(
+  card: { id: number; title: string; options: string[] },
+  frontend = false,
+  text?: string,
+) {
+  const confirmation = await chooseDesign(card, frontend);
+  await owner.answer(confirmation.id, text ? { choice: 0, text } : { choice: 0 });
+  return confirmation;
+}
 async function drain() {
   for (let i = 0; i < 150; i++) {
     await worker.tick();
@@ -1171,7 +1198,7 @@ test("fresh dispatches defer while agreement and development answers continue", 
     claimed = undefined;
     const agreement = (await owner.state()).cards.find((card: { title: string }) => card.title === "确认混合需求");
     assert.ok(agreement);
-    await owner.answer(agreement.id, { choice: 0, text: "agreement exact answer" });
+    const confirmation = await approveAgreement(agreement, false, "agreement exact answer");
     await source.event(event("mixed-fresh-agreement"));
     const second = hub.claimNext("receiver", "mixed-second", now + 1);
     assert.ok(second);
@@ -1183,7 +1210,7 @@ test("fresh dispatches defer while agreement and development answers continue", 
     assert.ok(
       context.answers.some(
         (answer: { card: number; text: string }) =>
-          answer.card === agreement.id && answer.text === "agreement exact answer",
+          answer.card === confirmation.id && answer.text === "agreement exact answer",
       ),
     );
     hub.finish(second.run, second.token, secondReceipt, now + 1);
@@ -1624,10 +1651,23 @@ test("trusted frontend confirmation selects its skill and cannot create a commit
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
   const card = (await owner.state()).cards.find((c: { title: string }) => c.title === "确认前端需求");
-  assert.deepEqual(card.options, ["确认逻辑开发", "确认前端设计开发", "继续讨论"]);
+  assert.deepEqual(card.options, ["有设计稿", "没有设计稿", "继续讨论"]);
   const worktree = join(home, "hasaki-worktree-FRONT-1-avatar");
   const before = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
-  await owner.answer(card.id, { choice: 1 });
+  await owner.answer(card.id, { choice: 0 });
+  let confirmation;
+  for (let i = 0; i < 150; i++) {
+    await worker.tick();
+    confirmation = (await owner.state()).cards.find(
+      (c: { id: number; title: string; state: string }) =>
+        c.title === "确认前端需求" && c.state === "open" && c.id !== card.id,
+    );
+    if (confirmation && worker.entries().length === 0) break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.ok(confirmation);
+  assert.deepEqual(confirmation.options, ["确认前端设计开发", "继续讨论"]);
+  await owner.answer(confirmation.id, { choice: 0 });
   for (let i = 0; i < 150; i++) {
     await worker.tick();
     if (readFileSync(launchLog, "utf8").includes("development") && worker.entries().length === 0) break;
@@ -1647,6 +1687,133 @@ test("trusted frontend confirmation selects its skill and cannot create a commit
   writeFileSync(configPath, JSON.stringify(config));
   writeFileSync(pi, originalPi);
   writeFileSync(piLog, originalLog);
+});
+
+test("design choice pauses when frontend skill is missing", async () => {
+  const next = { ...item, id: "MISSING-FRONT-1", rootId: "MISSING-FRONT-1" };
+  const originalLog = readFileSync(piLog);
+  const before = readFileSync(launchLog, "utf8");
+  try {
+    writeFileSync(itemPath, JSON.stringify(next));
+    writeFileSync(
+      alignmentOutput,
+      `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-confirm", title: "确认缺少配置的需求", text: "范围：头像\n验收项：显示头像\n待验项：无", options: ["确认整份约定", "继续讨论"] }] })}\n\`\`\``,
+    );
+    await source.event({
+      id: "missing-frontend",
+      type: "issue.ready",
+      subject: next.id,
+      summary: "ready",
+      detail: JSON.stringify({ id: next.id, title: next.title, excluded: [], unassigned: [] }),
+    });
+    let card;
+    for (let i = 0; i < 200; i++) {
+      await worker.tick();
+      card = (await owner.state()).cards.find(
+        (entry: { title: string; state: string }) => entry.title === "确认缺少配置的需求" && entry.state === "open",
+      );
+      if (card && worker.entries().length === 0) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok(card);
+    assert.deepEqual(card.options, ["有设计稿", "没有设计稿", "继续讨论"]);
+    await owner.answer(card.id, { choice: 0 });
+    let recovery;
+    for (let i = 0; i < 200; i++) {
+      await worker.tick();
+      recovery = (await owner.state()).cards.find(
+        (entry: { title: string; state: string }) => entry.title === "请核对工作项和访问权限" && entry.state === "open",
+      );
+      if (recovery && worker.entries().length === 0) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok(recovery);
+    assert.equal(readFileSync(launchLog, "utf8").slice(before.length).includes("development"), false);
+    const digest = createHash("sha256").update(next.id).digest("hex");
+    const directory = join(repo, ".git", "issue-tracker-workspaces", "agreements");
+    const choice = readdirSync(directory).find(
+      (name) => name.startsWith(`${digest}.`) && name.endsWith(".design.json"),
+    );
+    assert.ok(choice);
+    assert.deepEqual(JSON.parse(readFileSync(join(directory, choice), "utf8")), { mode: "frontend" });
+    const routes = join(repo, ".git", "issue-tracker-workspaces", "agreement-routes");
+    const routeName = readdirSync(routes).find((name) => {
+      const route = JSON.parse(readFileSync(join(routes, name), "utf8"));
+      return route.title === card.title && route.kind === "design";
+    });
+    assert.ok(routeName);
+    const route = JSON.parse(readFileSync(join(routes, routeName), "utf8"));
+    const context = join(home, "design-downgrade-context.json");
+    writeFileSync(
+      context,
+      JSON.stringify({
+        events: [],
+        answers: [
+          {
+            card: card.id,
+            title: card.title,
+            options: card.options,
+            choice: 1,
+            about: `${route.reference}\nissue-route:${routeName.replace(/\.json$/, "")}`,
+          },
+        ],
+      }),
+    );
+    const receiver = join(dirname(fileURLToPath(import.meta.url)), "../examples/recipes/issue-tracker/receive-run.ts");
+    const replay = spawnSync(process.execPath, [receiver], {
+      cwd: repo,
+      env: { ...process.env, AGENT_AUTOLOOP_CONTEXT: context },
+      encoding: "utf8",
+    });
+    assert.match(replay.stderr, /Design choice changed/);
+    assert.equal(readFileSync(launchLog, "utf8").slice(before.length).includes("development"), false);
+    assert.deepEqual(JSON.parse(readFileSync(join(directory, choice), "utf8")), { mode: "frontend" });
+    const legacyOptions = ["确认整份约定", "继续讨论"];
+    const legacyAgreement = {
+      title: card.title,
+      text: "范围：头像\n验收项：显示头像\n待验项：无",
+      options: legacyOptions,
+    };
+    const legacyHash = createHash("sha256").update(JSON.stringify(legacyAgreement)).digest("hex");
+    const legacyToken = "a".repeat(64);
+    writeFileSync(join(directory, `${digest}.${legacyHash}.json`), JSON.stringify(legacyAgreement));
+    writeFileSync(
+      join(routes, `${legacyToken}.json`),
+      JSON.stringify({
+        ...route,
+        kind: "agreement",
+        hash: legacyHash,
+        options: legacyOptions,
+        session: alignmentSession(`development:${next.id}:${legacyHash}`),
+      }),
+    );
+    writeFileSync(
+      context,
+      JSON.stringify({
+        events: [],
+        answers: [
+          {
+            card: 100000,
+            title: card.title,
+            options: legacyOptions,
+            choice: 0,
+            about: `${route.reference}\nissue-route:${legacyToken}`,
+          },
+        ],
+      }),
+    );
+    const legacy = spawnSync(process.execPath, [receiver], {
+      cwd: repo,
+      env: { ...process.env, AGENT_AUTOLOOP_CONTEXT: context },
+      encoding: "utf8",
+    });
+    assert.equal(legacy.status, 0, legacy.stderr);
+    assert.ok(readFileSync(launchLog, "utf8").slice(before.length).includes("development"));
+    await owner.resolve(recovery.id, "测试结束");
+  } finally {
+    rmSync(alignmentOutput, { force: true });
+    writeFileSync(piLog, originalLog);
+  }
 });
 
 test("frontend screenshots wait for the human before committing", async () => {
@@ -1698,7 +1865,7 @@ test("frontend screenshots wait for the human before committing", async () => {
     const worktree = join(home, "hasaki-worktree-SHOT-1-avatar");
     writeFileSync(join(worktree, "screenshot.png"), Buffer.from("89504e470d0a1a0a", "hex"));
     const before = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
-    await owner.answer(agreement.id, { choice: 1 });
+    await approveAgreement(agreement, true);
     const invalidImage = await waitCard("请核对工作项和访问权限");
     assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), before);
     writeFileSync(
@@ -1849,7 +2016,7 @@ test("confirmation of the complete agreement starts an independent development s
   }
   const card = (await owner.state()).cards.find((c: { title: string }) => c.title === "确认整份需求");
   assert.ok(card);
-  await owner.answer(card.id, { choice: 0 });
+  await approveAgreement(card);
   for (let i = 0; i < 150; i++) {
     await worker.tick();
     const calls = readFileSync(piLog, "utf8")
@@ -1949,7 +2116,7 @@ test("approved agreement, passed checks and fresh eligibility produce one local 
   const worktree = join(home, "hasaki-worktree-ABC-3-avatar");
   const before = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
   writeFileSync(developmentEdit, "verified edit");
-  await owner.answer(card.id, { choice: 0 });
+  await approveAgreement(card);
   for (let i = 0; i < 150; i++) {
     await worker.tick();
     if (readFileSync(piLog, "utf8").trim().split("\n").length >= 8 && worker.entries().length === 0) break;
@@ -2063,7 +2230,7 @@ test("an open agreement card keeps its original proposal when a later proposal i
     if (readFileSync(piLog, "utf8").trim().split("\n").length > callsBefore && worker.entries().length === 0) break;
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
-  await owner.answer(card.id, { choice: 0 });
+  await approveAgreement(card);
   for (let i = 0; i < 150; i++) {
     await worker.tick();
     if (readFileSync(piLog, "utf8").trim().split("\n").length > callsBefore + 1 && worker.entries().length === 0) break;
@@ -2131,7 +2298,7 @@ test("failed checks, changed content and lost eligibility never install a commit
             ? { path: join(worktree, "file"), value: "changed after check began" }
             : { path: itemPath, value: JSON.stringify({ ...next, ownerId: "other" }) };
     writeFileSync(checkAction, JSON.stringify(action));
-    await owner.answer(card.id, { choice: 0 });
+    await approveAgreement(card);
     for (let i = 0; i < 150; i++) {
       await worker.tick();
       if (
@@ -2233,11 +2400,17 @@ test("receiver recovers a moved task ref without running development twice", asy
       break;
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
+  const designCard = (await owner.state()).cards.find(
+    (card: { title: string; state: string }) => card.title === title && card.state === "open",
+  );
+  assert.ok(designCard);
+  await chooseDesign(designCard);
   const stateDir = join(repo, ".git", "issue-tracker-workspaces");
   const routes = join(stateDir, "agreement-routes");
-  const routeName = readdirSync(routes).find(
-    (name) => JSON.parse(readFileSync(join(routes, name), "utf8")).title === title,
-  );
+  const routeName = readdirSync(routes).find((name) => {
+    const route = JSON.parse(readFileSync(join(routes, name), "utf8"));
+    return route.title === title && route.kind === "agreement";
+  });
   assert.ok(routeName);
   const route = JSON.parse(readFileSync(join(routes, routeName), "utf8"));
   const context = join(home, "commit-recovery-context.json");
@@ -2249,7 +2422,7 @@ test("receiver recovers a moved task ref without running development twice", asy
         {
           card: 3100,
           title,
-          options: ["确认整份约定", "继续讨论"],
+          options: ["确认逻辑开发", "继续讨论"],
           choice: 0,
           about: `${route.reference}\nissue-route:${routeName.replace(/\.json$/, "")}`,
         },
@@ -2423,7 +2596,7 @@ test("checked development survives a tracker outage before commit without rerunn
     });
     const agreement = await waitCard(title);
     writeFileSync(checkAction, JSON.stringify({ path: trackerDown, value: "down" }));
-    await owner.answer(agreement.id, { choice: 0 });
+    await approveAgreement(agreement);
     const recovery = await waitCard("请核对工作项和访问权限");
     rmSync(checkAction, { force: true });
     rmSync(trackerDown, { force: true });
@@ -2443,7 +2616,7 @@ test("checked development survives a tracker outage before commit without rerunn
       detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
     });
     const newer = await waitCard("确认更新后的需求");
-    await owner.answer(newer.id, { choice: 0 });
+    await approveAgreement(newer);
     await waitCard("请核对工作项和访问权限");
     const calls = readFileSync(launchLog, "utf8");
     const worktree = join(home, "hasaki-worktree-ABC-81-avatar");
@@ -2596,7 +2769,7 @@ test("failed development retries with the same route and session", async () => {
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
     assert.ok(agreement);
-    await owner.answer(agreement.id, { choice: 0 });
+    await approveAgreement(agreement);
     const now = Date.now();
     const first = hub.claimNext("receiver", "failed-development-first", now);
     assert.ok(first);
@@ -2891,7 +3064,7 @@ test("hub retry preserves a queued dispatch after the receiver is killed during 
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
     assert.ok(agreement);
-    await owner.answer(agreement.id, { choice: 0 });
+    await approveAgreement(agreement);
     const now = Date.now();
     const first = hub.claimNext("receiver", "retry-original-claim", now);
     assert.ok(first);
@@ -3037,7 +3210,7 @@ test("a recovery card continues the original commit after the task ref moves", a
     const executionsBefore = readFileSync(launchLog, "utf8")
       .split("\n")
       .filter((line) => line === "development").length;
-    await owner.answer(agreement.id, { choice: 0 });
+    await approveAgreement(agreement);
     const recovery = await waitForCard("请核对工作项和访问权限");
     await owner.answer(recovery.id, { choice: 1 });
     const deferred = await waitForCard("请核对工作项和访问权限");
@@ -3081,13 +3254,19 @@ test("a recovery card continues the original commit after the task ref moves", a
     for (let i = 0; i < 200; i++) {
       await worker.tick();
       if (
-        (await owner.state()).runs.some((run: { summary?: string }) => run.summary === "已完成跨轮开发") &&
+        (await owner.state()).runs.some((run: { summary?: string }) =>
+          run.summary?.includes(`已完成跨轮开发；检查通过，本地提交 ${committed}`),
+        ) &&
         worker.entries().length === 0
       )
         break;
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
-    assert.ok((await owner.state()).runs.some((run: { summary?: string }) => run.summary === "已完成跨轮开发"));
+    assert.ok(
+      (await owner.state()).runs.some((run: { summary?: string }) =>
+        run.summary?.includes(`已完成跨轮开发；检查通过，本地提交 ${committed}`),
+      ),
+    );
     assert.equal(
       readFileSync(launchLog, "utf8")
         .split("\n")
@@ -3245,7 +3424,7 @@ test("outage card retains separate development answers through deferral", async 
       detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
     });
     const agreement = await waitForCard("确认多答复需求");
-    await owner.answer(agreement.id, { choice: 0 });
+    await approveAgreement(agreement);
     const first = await waitForCard("开发问题一");
     const second = await waitForCard("开发问题二");
     const calls = readFileSync(piLog, "utf8")
@@ -3313,7 +3492,7 @@ test("tracker recovery resumes development with the original answer and session"
     throw new Error(`missing card: ${title}`);
   };
   const agreement = await waitForCard("确认恢复需求");
-  await owner.answer(agreement.id, { choice: 0 });
+  await approveAgreement(agreement);
   const question = await waitForCard("开发问题");
   const callsBefore = readFileSync(piLog, "utf8")
     .trim()
@@ -3443,11 +3622,11 @@ test("an old development answer cannot reopen work after a newer agreement is ac
   writeFileSync(alignmentOutput, proposal("旧约定", "范围：旧\n验收项：旧\n待验项：无"));
   writeFileSync(developmentOutput, question("旧开发问题"));
   await send("stale-first");
-  await owner.answer((await waitCard("旧约定")).id, { choice: 0 });
+  await approveAgreement(await waitCard("旧约定"));
   const oldQuestion = await waitCard("旧开发问题");
   writeFileSync(alignmentOutput, proposal("新约定", "范围：新\n验收项：新\n待验项：无"));
   await send("stale-second");
-  await owner.answer((await waitCard("新约定")).id, { choice: 0 });
+  await approveAgreement(await waitCard("新约定"));
   await waitCard("请核对工作项和访问权限");
   const before = readFileSync(launchLog, "utf8")
     .trim()

@@ -560,7 +560,9 @@ try {
       route.title !== answer.title ||
       JSON.stringify(route.options) !== JSON.stringify(answer.options) ||
       !(
-        (route.kind === "agreement" && (answer.choice === 0 || (route.frontendSkill && answer.choice === 1))) ||
+        (route.kind === "design" && (answer.choice === 0 || answer.choice === 1)) ||
+        (route.kind === "agreement" &&
+          (answer.choice === 0 || (!route.binding && route.frontendSkill && answer.choice === 1))) ||
         route.kind === "development" ||
         (route.kind === "screenshot" && (answer.choice === 0 || answer.choice === 1))
       )
@@ -907,21 +909,68 @@ try {
     const previousDevelopment = existsSync(currentDevelopmentPath)
       ? JSON.parse(readFileSync(currentDevelopmentPath, "utf8"))
       : undefined;
-    preflight(config.developmentLauncher, route ? "development" : "alignment", result.path, protectedPaths);
+    preflight(
+      config.developmentLauncher,
+      route && route.kind !== "design" ? "development" : "alignment",
+      result.path,
+      protectedPaths,
+    );
     if (restoredIntentKey && !route) throw new Error("Missing commit intent agreement");
     if (route && routed.some((answerRoute: { hash: string }) => answerRoute.hash !== route.hash))
       throw new Error("Multiple development agreements");
-    if (route) {
+    if (route?.kind === "design") {
+      const answer = recovered.context.answers.find(
+        (candidate: { about?: unknown }) => JSON.stringify(routeFor(candidate, itemId)) === JSON.stringify(route),
+      );
+      const bindingPath = join(agreementDir, `${digest}.${route.hash}.binding.json`);
+      const choicePath = join(agreementDir, `${digest}.${route.hash}.design.json`);
+      const mode = answer?.choice === 0 ? "frontend" : "logic";
+      if (existsSync(choicePath)) {
+        const saved = JSON.parse(readFileSync(choicePath, "utf8"));
+        if (saved.mode !== mode) throw new Error("Design choice changed");
+      } else {
+        writeFileSync(choicePath, JSON.stringify({ mode }), { mode: 0o600, flag: "wx" });
+      }
+      const skill = mode === "frontend" ? config.frontendSkill : config.developmentSkill;
+      if (typeof skill !== "string" || !skill) throw new Error("Selected development skill is not configured");
+      const selected = { mode, skill };
+      if (existsSync(bindingPath)) {
+        const saved = JSON.parse(readFileSync(bindingPath, "utf8"));
+        if (saved.mode !== mode || saved.skill !== skill) throw new Error("Development binding changed");
+      } else {
+        writeFileSync(bindingPath, JSON.stringify(selected), { mode: 0o600, flag: "wx" });
+      }
+      const agreement = JSON.parse(readFileSync(join(agreementDir, `${digest}.${route.hash}.json`), "utf8"));
+      if (createHash("sha256").update(JSON.stringify(agreement)).digest("hex") !== route.hash)
+        throw new Error("Agreement content changed");
+      const options = [mode === "frontend" ? "确认前端设计开发" : "确认逻辑开发", "继续讨论"];
+      const ask = {
+        title: agreement.title,
+        text: agreement.text,
+        options,
+        about: issueRoute("agreement", route.hash, agreement.title, options, selected),
+      };
+      const outputText = withPendingTimer(
+        `待你处理：请确认需求范围\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [ask] }).replace(/`/g, "\\u0060")}\n\`\`\`\n`,
+      );
+      if (resultFrom(readMessage(outputText), {}).problem) throw new Error("Invalid confirmation receipt");
+      saveInventory();
+      const temporary = `${receiptPath}.${process.pid}.tmp`;
+      writeFileSync(temporary, outputText, { mode: 0o600 });
+      renameSync(temporary, receiptPath);
+      notifyAlignment(cmux, entry);
+      process.stdout.write(outputText);
+    } else if (route) {
       const bindingPath = join(agreementDir, `${digest}.${route.hash}.binding.json`);
       const selectedAnswer = recovered.context.answers.find(
         (answer: { about?: unknown }) => JSON.stringify(routeFor(answer, itemId)) === JSON.stringify(route),
       );
       const selected =
         route.kind === "agreement"
-          ? {
+          ? (route.binding ?? {
               mode: selectedAnswer?.choice === 1 ? "frontend" : "logic",
               skill: selectedAnswer?.choice === 1 ? route.frontendSkill : config.developmentSkill,
-            }
+            })
           : (route.binding ?? { mode: "logic", skill: config.developmentSkill });
       if (
         !selected ||
@@ -1799,16 +1848,13 @@ try {
               JSON.stringify(entry.options) !== JSON.stringify(["确认整份约定", "继续讨论"])
             )
               throw new Error("Invalid complete agreement");
-            const options =
-              typeof config.frontendSkill === "string" && config.frontendSkill
-                ? ["确认逻辑开发", "确认前端设计开发", "继续讨论"]
-                : entry.options;
+            const options = ["有设计稿", "没有设计稿", "继续讨论"];
             const agreement = { title: entry.title, text: entry.text, options };
             const hash = createHash("sha256").update(JSON.stringify(agreement)).digest("hex");
             const agreementPath = join(agreementDir, `${digest}.${hash}.json`);
             if (!existsSync(agreementPath))
               writeFileSync(agreementPath, JSON.stringify(agreement), { mode: 0o600, flag: "wx" });
-            return { ...entry, options, about: issueRoute("agreement", hash, entry.title, options) };
+            return { ...entry, options, about: issueRoute("design", hash, entry.title, options) };
           }
           return {
             ...entry,
