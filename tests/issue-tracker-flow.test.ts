@@ -1734,18 +1734,45 @@ test("frontend screenshots wait for the human before committing", async () => {
     assert.notEqual(replacement.id, second.id);
     assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), before);
     writeFileSync(developmentOutput, "已完成开发");
-    writeFileSync(trackerDown, "down");
+    writeFileSync(checkAction, JSON.stringify({ path: trackerDown, value: "down" }));
     await owner.answer(replacement.id, { choice: 0 });
     const outage = await waitCard("请核对工作项和访问权限");
     assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), before);
     rmSync(trackerDown);
-    writeFileSync(recoveryMarker, "1");
+    rmSync(checkAction, { force: true });
+    writeFileSync(join(worktree, "file"), "changed after interrupted intent");
+    writeFileSync(
+      developmentOutput,
+      `请验收截图\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-screenshot", title: "验收截图", text: "请查看截图", options: ["通过", "修改"], about: "screenshot.png" }] })}\n\`\`\``,
+    );
     await owner.answer(outage.id, { choice: 0 });
+    const fresh = await waitCard("验收截图");
+    assert.notEqual(fresh.id, replacement.id);
+    assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), before);
+    writeFileSync(developmentOutput, "已完成开发");
+    writeFileSync(recoveryMarker, "1");
+    await owner.answer(fresh.id, { choice: 0 });
     const recovery = await waitCard("请核对工作项和访问权限");
     assert.notEqual(recovery.id, outage.id);
     const interruptedCommit = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
     assert.notEqual(interruptedCommit, before);
+    const originalFile = readFileSync(join(worktree, "file"));
+    writeFileSync(join(worktree, "file"), "changed after installed commit");
     await owner.answer(recovery.id, { choice: 0 });
+    const blocked = await waitCard("请核对工作项和访问权限");
+    assert.notEqual(blocked.id, recovery.id);
+    assert.equal(
+      execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(),
+      interruptedCommit,
+    );
+    const intents = join(repo, ".git", "issue-tracker-workspaces", "commit-intents");
+    assert.ok(
+      readdirSync(intents).some(
+        (name) => JSON.parse(readFileSync(join(intents, name), "utf8")).commit === interruptedCommit,
+      ),
+    );
+    writeFileSync(join(worktree, "file"), originalFile);
+    await owner.answer(blocked.id, { choice: 0 });
     for (let i = 0; i < 250; i++) {
       await worker.tick();
       if (
@@ -1760,7 +1787,24 @@ test("frontend screenshots wait for the human before committing", async () => {
       interruptedCommit,
       "recovery must retain the already installed commit",
     );
+    const stateDir = join(repo, ".git", "issue-tracker-workspaces");
+    const digest = createHash("sha256").update(next.id).digest("hex");
+    const current = JSON.parse(readFileSync(join(stateDir, `${digest}.development-current.json`), "utf8"));
+    const binding = JSON.parse(
+      readFileSync(join(stateDir, "agreements", `${digest}.${current.route.hash}.binding.json`), "utf8"),
+    );
+    assert.equal(binding.mode, "frontend");
+    assert.equal(binding.skill, "/ship-logic-frontend");
+    assert.equal(current.entry.session, sessions.at(-1)[sessions.at(-1).indexOf("--session-id") + 1]);
+    const receipts = join(stateDir, "receipts");
+    assert.ok(
+      readdirSync(receipts).some((name) => {
+        const text = readFileSync(join(receipts, name), "utf8");
+        return text.includes(interruptedCommit) && text.includes("检查通过");
+      }),
+    );
   } finally {
+    rmSync(checkAction, { force: true });
     rmSync(trackerDown, { force: true });
     rmSync(recoveryMarker, { force: true });
     rmSync(alignmentOutput, { force: true });
@@ -1918,6 +1962,14 @@ test("approved agreement, passed checks and fresh eligibility produce one local 
     "the check must use the restricted launcher",
   );
   assert.notEqual(after, before);
+  const receiptDir = join(repo, ".git", "issue-tracker-workspaces", "receipts");
+  assert.ok(
+    readdirSync(receiptDir).some((name) => {
+      const text = readFileSync(join(receiptDir, name), "utf8");
+      return text.includes(after) && text.includes("检查通过");
+    }),
+    "normal completion must report the receiver check and local commit",
+  );
   assert.equal(
     execFileSync("git", ["rev-list", "--count", `${before}..HEAD`], { cwd: worktree, encoding: "utf8" }).trim(),
     "1",
@@ -2304,6 +2356,13 @@ test("receiver recovers a moved task ref without running development twice", asy
   const recovered = spawnSync(process.execPath, [receiver], { cwd: repo, env, encoding: "utf8" });
   assert.equal(readFileSync(currentAgreementPath, "utf8"), newerAgreement);
   assert.match(recovered.stdout, /已完成开发/);
+  assert.match(recovered.stdout, /检查通过/);
+  assert.match(recovered.stdout, new RegExp(committed));
+  const currentDevelopment = join(
+    stateDir,
+    `${createHash("sha256").update(next.id).digest("hex")}.development-current.json`,
+  );
+  assert.ok(existsSync(currentDevelopment), "recovery must preserve the manual development route");
   assert.equal(readFileSync(launchLog, "utf8"), calls);
   assert.equal(execFileSync(realGit, ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), committed);
   assert.equal(execFileSync(realGit, ["status", "--porcelain"], { cwd: worktree, encoding: "utf8" }), "");

@@ -537,6 +537,8 @@ try {
   }
   original.answers = original.answers.filter((answer: unknown) => !deferredContinuations.has(answer));
   const intentKey = restoredIntentKey ?? turnKey;
+  const invalidatedIntentPath = join(stateDir, "commit-intents-invalidated", `${intentKey}.json`);
+  if (existsSync(invalidatedIntentPath)) restoredIntentKey = undefined;
   const earlyIntentPath = join(stateDir, "commit-intents", `${intentKey}.json`);
   const earlyIntent = existsSync(earlyIntentPath) ? JSON.parse(readFileSync(earlyIntentPath, "utf8")) : undefined;
   const routeFor = (
@@ -961,7 +963,8 @@ try {
           renameSync(temporary, currentAgreementPath);
         }
       }
-      rmSync(currentDevelopmentPath, { force: true });
+      if (!restoredIntentKey && !existsSync(join(stateDir, "commit-intents", `${turnKey}.json`)))
+        rmSync(currentDevelopmentPath, { force: true });
       {
         if (
           typeof config.developmentLauncher !== "string" ||
@@ -1121,6 +1124,73 @@ try {
           }
         }
         if (existsSync(intentPath)) {
+          const pending = JSON.parse(readFileSync(intentPath, "utf8"));
+          if (selected.mode === "frontend" && approvedScreenshot && pending.installState === "unattempted") {
+            if (
+              pending.reference !== reference ||
+              pending.itemId !== itemId ||
+              pending.agreement !== route.hash ||
+              pending.path !== result.path ||
+              pending.ref !== pinnedRef ||
+              pending.head !== pinnedHead ||
+              !/^[a-f0-9]{40,64}$/.test(pending.commit) ||
+              !/^[a-f0-9]{40,64}$/.test(pending.tree) ||
+              typeof pending.receipt !== "string" ||
+              JSON.stringify(pending.screenshot) !== JSON.stringify(approvedScreenshot)
+            )
+              throw new Error("Invalid commit intent");
+            const message = readMessage(pending.receipt);
+            if (
+              resultFrom(message, {}).problem ||
+              message.outcome !== "done" ||
+              (Array.isArray(message.receipt?.ask) && message.receipt.ask.length)
+            )
+              throw new Error("Invalid commit intent");
+            const proof = spawnSync("git", ["show", "-s", "--format=%P%n%T%n%B", pending.commit], {
+              cwd: result.path,
+              env: gitEnv,
+              encoding: "utf8",
+            });
+            const receiptHash = createHash("sha256").update(pending.receipt).digest("hex");
+            if (
+              proof.error ||
+              proof.status !== 0 ||
+              proof.stdout.trim() !==
+                `${pending.head}\n${pending.tree}\nComplete ${itemId}\n\nReceipt-SHA256: ${receiptHash}`
+            )
+              throw new Error("Invalid commit intent");
+            try {
+              checkScreenshot(approvedScreenshot);
+            } catch (error) {
+              if (
+                !existsSync(screenshotCurrentPath) ||
+                readFileSync(screenshotCurrentPath, "utf8") !== JSON.stringify(approvedScreenshot)
+              )
+                throw error;
+              refTransaction(pending.head);
+              const reflog = spawnSync("git", ["reflog", "show", "--format=%H", pinnedRef], {
+                cwd: result.path,
+                env: gitEnv,
+                encoding: "utf8",
+              });
+              if (
+                reflog.error ||
+                reflog.status !== 0 ||
+                !reflog.stdout.trim() ||
+                reflog.stdout.split(/\s+/).includes(pending.commit)
+              )
+                throw new Error("Commit installation is ambiguous");
+              const invalidatedDir = join(stateDir, "commit-intents-invalidated");
+              mkdirSync(invalidatedDir, { recursive: true, mode: 0o700 });
+              renameSync(intentPath, join(invalidatedDir, `${restoredIntentKey ?? turnKey}.json`));
+              rmSync(screenshotCurrentPath);
+              restoredIntentKey = undefined;
+              restoredIntentRequired = false;
+              approvedScreenshot = undefined;
+            }
+          }
+        }
+        if (existsSync(intentPath)) {
           const intent = JSON.parse(readFileSync(intentPath, "utf8"));
           if (selected.mode === "frontend") {
             if (!approvedScreenshot || JSON.stringify(intent.screenshot) !== JSON.stringify(approvedScreenshot))
@@ -1214,12 +1284,19 @@ try {
             throw new Error("Workspace index changed");
           if (current === intent.head && readFileSync(currentAgreementPath, "utf8") !== intent.agreement)
             throw new Error("Development agreement is no longer current");
+          if (current === intent.head && intent.installState === "unattempted") {
+            const temporary = `${intentPath}.${process.pid}.tmp`;
+            writeFileSync(temporary, JSON.stringify({ ...intent, installState: "attempted" }), { mode: 0o600 });
+            renameSync(temporary, intentPath);
+          }
           refTransaction(current, current === intent.head ? intent.commit : undefined);
           git("read-tree", intent.commit);
           refTransaction(intent.commit);
           completeWorkspace(cmux, entry, `${itemId} · ${result.item.title}`);
           const temporary = `${receiptPath}.${process.pid}.tmp`;
-          const recoveredReceipt = withPendingTimer(intent.receipt);
+          const recoveredReceipt = withPendingTimer(
+            intent.receipt.replace("\n", `；检查通过，本地提交 ${intent.commit}\n`),
+          );
           writeFileSync(temporary, recoveredReceipt, { mode: 0o600 });
           refTransaction(intent.commit);
           saveInventory();
@@ -1490,6 +1567,7 @@ try {
                     head,
                     tree,
                     commit,
+                    installState: "unattempted",
                     ...(approvedScreenshot ? { screenshot: approvedScreenshot } : {}),
                     receipt: commitReceipt,
                   }),
@@ -1511,6 +1589,12 @@ try {
                   if (readFileSync(currentAgreementPath, "utf8") !== route.hash)
                     throw new Error("Development agreement is no longer current");
                 }
+                const installing = JSON.parse(readFileSync(intentPath, "utf8"));
+                const installingTemp = `${intentPath}.${process.pid}.tmp`;
+                writeFileSync(installingTemp, JSON.stringify({ ...installing, installState: "attempted" }), {
+                  mode: 0o600,
+                });
+                renameSync(installingTemp, intentPath);
                 refTransaction(head, commit);
                 realIndex("read-tree", commit);
                 refTransaction(commit);
@@ -1574,7 +1658,7 @@ try {
               })
             : [];
           const outputText = withPendingTimer(
-            `${parsed.outcome === "failed" ? `没跑成：${parsed.error}` : parsed.outcome === "nothing" ? `没事可做：${parsed.summary}` : parsed.summary}\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ...receipt, ...(asks.length ? { ask: asks } : {}) }).replace(/`/g, "\\u0060")}\n\`\`\`\n`,
+            `${parsed.outcome === "failed" ? `没跑成：${parsed.error}` : parsed.outcome === "nothing" ? `没事可做：${parsed.summary}` : parsed.summary}${verifiedCommit ? `；检查通过，本地提交 ${verifiedCommit}` : ""}\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ...receipt, ...(asks.length ? { ask: asks } : {}) }).replace(/`/g, "\\u0060")}\n\`\`\`\n`,
           );
           if (resultFrom(readMessage(outputText), {}).problem)
             throw new Error("Invalid normalized development receipt");
