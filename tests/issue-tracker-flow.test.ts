@@ -2787,6 +2787,13 @@ test("checked development survives a tracker outage before commit without rerunn
     writeFileSync(checkAction, JSON.stringify({ path: trackerDown, value: "down" }));
     await approveAgreement(agreement);
     const recovery = await waitCard("请核对工作项和访问权限");
+    const developmentCalls = readFileSync(piLog, "utf8")
+      .trim()
+      .split("\n")
+      .map((line: string) => JSON.parse(line));
+    const developmentCall = developmentCalls.at(-1);
+    const developmentSession = developmentCall[developmentCall.indexOf("--session-id") + 1];
+    assert.match(recovery.text, new RegExp(`open-session\\.ts.*${developmentSession}.*development`));
     rmSync(checkAction, { force: true });
     rmSync(trackerDown, { force: true });
     writeFileSync(

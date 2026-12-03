@@ -1476,6 +1476,8 @@ try {
           }
           const reopen = `cd ${quote(result.path)} && ${[process.execPath, fileURLToPath(new URL("open-session.ts", import.meta.url)), configPath, adapter, stateDir, itemId, developmentSession, sessions, "development", route.hash, boundToken, entry.window, entry.workspace].map(quote).join(" ")}`;
           const development = developmentEntry(cmux, stateDir, itemId, entry, result.path, developmentSession, reopen);
+          openCommand = reopen;
+          cmuxEntry = development;
           const currentTemp = `${currentDevelopmentPath}.${process.pid}.tmp`;
           writeFileSync(currentTemp, JSON.stringify({ token: boundToken, route: boundRoute, entry: development }), {
             mode: 0o600,
