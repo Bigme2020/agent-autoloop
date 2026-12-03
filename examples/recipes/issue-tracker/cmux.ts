@@ -229,8 +229,7 @@ export function developmentEntry(
       saved.openCommand === openCommand
     )
       return saved;
-    if (saved.workspace !== entry.workspace || saved.window !== entry.window || saved.session !== session)
-      throw new Error("Invalid development entry");
+    if (saved.session !== session) throw new Error("Invalid development entry");
   }
   const call = (...args: string[]) => {
     const result = spawnSync(command, ["--json", "--id-format", "uuids", ...args], {

@@ -93,6 +93,7 @@ test("background entry is reused and a closed workspace resumes the same session
       });
       assert.equal(replacement.surface, "replacement");
       assert.equal(replacement.session, first.session);
+      const development = developmentEntry(cmd, dir, "ABC-1", first, dir, "b-session", "old-b-route");
       fake.closed = false;
       fake.workspaces = [];
       writeFileSync(state, JSON.stringify(fake));
@@ -106,6 +107,13 @@ test("background entry is reused and a closed workspace resumes the same session
       });
       assert.notEqual(reopened.workspace, first.workspace);
       assert.equal(reopened.session, first.session);
+      const resumed = developmentEntry(cmd, dir, "ABC-1", reopened, dir, development.session, "new-b-route");
+      assert.equal(resumed.workspace, reopened.workspace);
+      assert.equal(resumed.session, development.session);
+      const finalState = JSON.parse(readFileSync(state, "utf8"));
+      const newSurface = finalState.calls.filter((a: string[]) => a.includes("new-surface")).at(-1);
+      assert.equal(newSurface[newSurface.indexOf("--workspace") + 1], reopened.workspace);
+      assert.match(newSurface[newSurface.indexOf("--command") + 1], /new-b-route/);
     } finally {
       if (before === undefined) delete process.env.FAKE_CMUX_STATE;
       else process.env.FAKE_CMUX_STATE = before;

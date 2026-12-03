@@ -251,6 +251,92 @@ async function drain() {
   }
   throw new Error("worker did not finish");
 }
+test("closed workspace rebuilds B with its original session and invalidates the old reopen route", async () => {
+  const id = "ABC-198";
+  const next = { ...item, id, rootId: id };
+  const originalCmux = readFileSync(cmux, "utf8");
+  writeFileSync(
+    cmux,
+    originalCmux.replace(
+      "s.workspaces=[{id:'workspace-1',description:a[a.indexOf('--description')+1]}]; out={workspace_id:'workspace-1'};",
+      "const id='workspace-'+s.calls.filter(x=>x.includes('new-workspace')).length; s.workspaces=[{id,description:a[a.indexOf('--description')+1]}]; out={workspace_id:id};",
+    ),
+  );
+  writeFileSync(itemPath, JSON.stringify(next));
+  writeFileSync(
+    alignmentOutput,
+    `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-confirm", title: "确认重建工作区", text: "范围：头像\n验收项：显示头像\n待验项：无", options: ["确认整份约定", "继续讨论"] }] })}\n\`\`\``,
+  );
+  const waitCard = async (title: string) => {
+    for (let i = 0; i < 200; i++) {
+      await worker.tick();
+      const card = (await owner.state()).cards.find(
+        (c: { title: string; state: string }) => c.title === title && c.state === "open",
+      );
+      if (card && worker.entries().length === 0) return card;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    throw new Error(`Missing card ${title}`);
+  };
+  try {
+    await source.event({
+      id: "closed-workspace-198",
+      type: "issue.ready",
+      subject: id,
+      summary: "ready",
+      detail: JSON.stringify({ id, excluded: [], unassigned: [] }),
+    });
+    await approveAgreement(await waitCard("确认重建工作区"));
+    const question = await waitCard("开发问题");
+    const stateDir = join(repo, ".git", "issue-tracker-workspaces");
+    const digest = createHash("sha256").update(id).digest("hex");
+    const currentPath = join(stateDir, `${digest}.development-current.json`);
+    const old = JSON.parse(readFileSync(currentPath, "utf8"));
+    const fake = JSON.parse(readFileSync(cmuxState, "utf8"));
+    fake.workspaces = [];
+    writeFileSync(cmuxState, JSON.stringify(fake));
+    await owner.answer(question.id, { choice: 0 });
+    for (let i = 0; i < 200; i++) {
+      await worker.tick();
+      const current = JSON.parse(readFileSync(currentPath, "utf8"));
+      if (current.entry.workspace !== old.entry.workspace && worker.entries().length === 0) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    const current = JSON.parse(readFileSync(currentPath, "utf8"));
+    assert.notEqual(current.entry.workspace, old.entry.workspace);
+    assert.equal(current.entry.session, old.entry.session);
+    const worktree = join(home, `hasaki-worktree-${id}-avatar`);
+    const openSession = join(
+      dirname(fileURLToPath(import.meta.url)),
+      "../examples/recipes/issue-tracker/open-session.ts",
+    );
+    const stale = spawnSync(
+      process.execPath,
+      [
+        openSession,
+        configPath,
+        "/fake/adapter",
+        stateDir,
+        id,
+        old.entry.session,
+        join(stateDir, "sessions"),
+        "development",
+        old.route.hash,
+        old.token,
+        old.entry.window,
+        old.entry.workspace,
+      ],
+      { cwd: worktree, encoding: "utf8" },
+    );
+    assert.notEqual(stale.status, 0);
+    assert.match(stale.stderr, /Development route changed/);
+  } finally {
+    writeFileSync(cmux, originalCmux);
+    writeFileSync(itemPath, JSON.stringify(item));
+    for (const path of [alignmentOutput, cmuxState, piLog, launchLog]) rmSync(path, { force: true });
+  }
+});
+
 for (const legacy of [false, true])
   test(`changed ${legacy ? "snapshot-less legacy" : "approved"} material returns to the original alignment session before resuming development`, async () => {
     const id = legacy ? "ABC-197" : "ABC-97";
