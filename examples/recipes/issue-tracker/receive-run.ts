@@ -1282,6 +1282,33 @@ try {
         const intentsDir = join(stateDir, "commit-intents");
         mkdirSync(intentsDir, { recursive: true, mode: 0o700 });
         const intentPath = join(intentsDir, `${restoredIntentKey ?? turnKey}.json`);
+        const rejectChangedMaterials = (fresh: typeof result) => {
+          if (
+            !route?.materials ||
+            JSON.stringify(materialContent(route.materials)) === JSON.stringify(materialContent(fresh.materials))
+          )
+            return;
+          const intent = JSON.parse(readFileSync(intentPath, "utf8"));
+          refTransaction(intent.head);
+          const reflog = spawnSync("git", ["reflog", "show", "--format=%H", pinnedRef], {
+            cwd: result.path,
+            env: gitEnv,
+            encoding: "utf8",
+          });
+          if (
+            reflog.error ||
+            reflog.status !== 0 ||
+            !reflog.stdout.trim() ||
+            reflog.stdout.split(/\s+/).includes(intent.commit)
+          )
+            throw new Error("Commit installation is ambiguous");
+          const invalidatedDir = join(stateDir, "commit-intents-invalidated");
+          mkdirSync(invalidatedDir, { recursive: true, mode: 0o700 });
+          renameSync(intentPath, join(invalidatedDir, `${restoredIntentKey ?? turnKey}.json`));
+          restoredIntentKey = undefined;
+          restoredIntentRequired = false;
+          throw new Error("Requirement materials changed");
+        };
         const markInstalled = () => {
           const temporary = `${intentPath}.${process.pid}.installed.tmp`;
           const intent = JSON.parse(readFileSync(intentPath, "utf8"));
@@ -1434,6 +1461,7 @@ try {
             throw new Error("Eligibility recheck failed");
           const fresh = checkEligibility();
           if (fresh?.item?.id !== itemId || fresh.path !== result.path) throw new Error("Eligibility recheck failed");
+          if (current === intent.head) rejectChangedMaterials(fresh);
           const checkIndex = join(dir, "recovery-index");
           const workspace = (...args: string[]) => {
             const command = spawnSync(
@@ -1790,6 +1818,7 @@ try {
                 const fresh = checkEligibility();
                 if (fresh?.item?.id !== itemId || fresh.path !== result.path)
                   throw new Error("Eligibility recheck failed");
+                rejectChangedMaterials(fresh);
                 git("add", "-A");
                 if (git("write-tree") !== tree) throw new Error("Checked content changed");
                 realIndex("diff", "--cached", "--quiet");
