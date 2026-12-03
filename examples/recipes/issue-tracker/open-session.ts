@@ -64,6 +64,7 @@ try {
       JSON.stringify(current.entry) !== JSON.stringify(entry) ||
       route.itemId !== itemId ||
       route.hash !== hash ||
+      readFileSync(join(stateDir, `${digest}.agreement-current.json`), "utf8") !== hash ||
       !["agreement", "development"].includes(route.kind) ||
       route.session !== session ||
       session !== alignmentSession(`development:${itemId}:${hash}`) ||

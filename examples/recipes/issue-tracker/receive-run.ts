@@ -932,7 +932,8 @@ try {
         writeFileSync(choicePath, JSON.stringify({ mode }), { mode: 0o600, flag: "wx" });
       }
       const skill = mode === "frontend" ? config.frontendSkill : config.developmentSkill;
-      if (typeof skill !== "string" || !skill) throw new Error("Selected development skill is not configured");
+      if (typeof skill !== "string" || !skill)
+        throw new Error(mode === "frontend" ? "Missing frontendSkill" : "Selected development skill is not configured");
       const selected = { mode, skill };
       if (existsSync(bindingPath)) {
         const saved = JSON.parse(readFileSync(bindingPath, "utf8"));
@@ -962,6 +963,23 @@ try {
       process.stdout.write(outputText);
     } else if (route) {
       const bindingPath = join(agreementDir, `${digest}.${route.hash}.binding.json`);
+      if (route.kind === "agreement" && !route.binding) {
+        const proposal = JSON.parse(readFileSync(join(agreementDir, `${digest}.${route.hash}.json`), "utf8"));
+        if (createHash("sha256").update(JSON.stringify(proposal)).digest("hex") !== route.hash)
+          throw new Error("Agreement content changed");
+        const designHash = createHash("sha256")
+          .update(
+            JSON.stringify({
+              title: proposal.title,
+              text: proposal.text,
+              options: ["有设计稿", "没有设计稿", "继续讨论"],
+            }),
+          )
+          .digest("hex");
+        const choicePath = join(agreementDir, `${digest}.${designHash}.design.json`);
+        if (existsSync(choicePath) && JSON.parse(readFileSync(choicePath, "utf8")).mode === "frontend")
+          throw new Error("Design choice requires a new confirmation");
+      }
       const selectedAnswer = recovered.context.answers.find(
         (answer: { about?: unknown }) => JSON.stringify(routeFor(answer, itemId)) === JSON.stringify(route),
       );
@@ -1174,14 +1192,15 @@ try {
         }
         if (existsSync(intentPath)) {
           const pending = JSON.parse(readFileSync(intentPath, "utf8"));
-          if (selected.mode === "frontend" && approvedScreenshot && pending.installState === "unattempted") {
+          if (selected.mode === "frontend" && approvedScreenshot) {
             if (
               pending.reference !== reference ||
               pending.itemId !== itemId ||
               pending.agreement !== route.hash ||
               pending.path !== result.path ||
               pending.ref !== pinnedRef ||
-              pending.head !== pinnedHead ||
+              !/^[a-f0-9]{40,64}$/.test(pending.head) ||
+              ![undefined, "unattempted", "attempted"].includes(pending.installState) ||
               !/^[a-f0-9]{40,64}$/.test(pending.commit) ||
               !/^[a-f0-9]{40,64}$/.test(pending.tree) ||
               typeof pending.receipt !== "string" ||
@@ -1216,6 +1235,7 @@ try {
                 readFileSync(screenshotCurrentPath, "utf8") !== JSON.stringify(approvedScreenshot)
               )
                 throw error;
+              if (pending.head !== pinnedHead) throw new Error("Commit installation is ambiguous");
               refTransaction(pending.head);
               const reflog = spawnSync("git", ["reflog", "show", "--format=%H", pinnedRef], {
                 cwd: result.path,
@@ -1343,9 +1363,7 @@ try {
           refTransaction(intent.commit);
           completeWorkspace(cmux, entry, `${itemId} · ${result.item.title}`);
           const temporary = `${receiptPath}.${process.pid}.tmp`;
-          const recoveredReceipt = withPendingTimer(
-            intent.receipt.replace("\n", `；检查通过，本地提交 ${intent.commit}\n`),
-          );
+          const recoveredReceipt = withPendingTimer(`检查通过，本地提交 ${intent.commit}；${intent.receipt}`);
           writeFileSync(temporary, recoveredReceipt, { mode: 0o600 });
           refTransaction(intent.commit);
           saveInventory();
@@ -1707,7 +1725,7 @@ try {
               })
             : [];
           const outputText = withPendingTimer(
-            `${parsed.outcome === "failed" ? `没跑成：${parsed.error}` : parsed.outcome === "nothing" ? `没事可做：${parsed.summary}` : parsed.summary}${verifiedCommit ? `；检查通过，本地提交 ${verifiedCommit}` : ""}\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ...receipt, ...(asks.length ? { ask: asks } : {}) }).replace(/`/g, "\\u0060")}\n\`\`\`\n`,
+            `${verifiedCommit ? `检查通过，本地提交 ${verifiedCommit}；` : ""}${parsed.outcome === "failed" ? `没跑成：${parsed.error}` : parsed.outcome === "nothing" ? `没事可做：${parsed.summary}` : parsed.summary}\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ...receipt, ...(asks.length ? { ask: asks } : {}) }).replace(/`/g, "\\u0060")}\n\`\`\`\n`,
           );
           if (resultFrom(readMessage(outputText), {}).problem)
             throw new Error("Invalid normalized development receipt");
@@ -2004,9 +2022,14 @@ try {
     renameSync(indexTemp, indexPath);
     about = `${continuation.reference}\nissue-continuation:${token}`;
   }
-  const text = openCommand
-    ? `暂时无法核对资料或继续会话，请检查连接和权限。打开会话：${openCommand}`
-    : "暂时无法核对工作项或准备会话，请检查连接、权限和本地环境。";
+  const text =
+    error instanceof Error && error.message === "Missing frontendSkill"
+      ? "已选择有设计稿，请在接收配置中设置 frontendSkill，然后继续。"
+      : error instanceof Error && error.message === "Commit installation is ambiguous"
+        ? "无法确认先前的提交是否曾经安装，请检查任务分支和 reflog 后再继续。"
+        : openCommand
+          ? `暂时无法核对资料或继续会话，请检查连接和权限。打开会话：${openCommand}`
+          : "暂时无法核对工作项或准备会话，请检查连接、权限和本地环境。";
   process.stdout.write(
     `待你处理：请核对工作项和访问权限\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: continuation ? `issue-receiver:${createHash("sha256").update(continuation.reference).digest("hex")}` : "issue-receiver", title: "请核对工作项和访问权限", text, options: ["已恢复，继续", "稍后再说"], recommend: 0, about }] })}\n\`\`\`\n`,
   );

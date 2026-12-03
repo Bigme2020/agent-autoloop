@@ -1691,8 +1691,8 @@ test("trusted frontend confirmation selects its skill and cannot create a commit
 
 test("design choice pauses when frontend skill is missing", async () => {
   const next = { ...item, id: "MISSING-FRONT-1", rootId: "MISSING-FRONT-1" };
-  const originalLog = readFileSync(piLog);
-  const before = readFileSync(launchLog, "utf8");
+  const originalLog = existsSync(piLog) ? readFileSync(piLog) : Buffer.from("");
+  const before = existsSync(launchLog) ? readFileSync(launchLog, "utf8") : "";
   try {
     writeFileSync(itemPath, JSON.stringify(next));
     writeFileSync(
@@ -1728,6 +1728,7 @@ test("design choice pauses when frontend skill is missing", async () => {
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
     assert.ok(recovery);
+    assert.match(recovery.text, /frontendSkill/);
     assert.equal(readFileSync(launchLog, "utf8").slice(before.length).includes("development"), false);
     const digest = createHash("sha256").update(next.id).digest("hex");
     const directory = join(repo, ".git", "issue-tracker-workspaces", "agreements");
@@ -1807,8 +1808,8 @@ test("design choice pauses when frontend skill is missing", async () => {
       env: { ...process.env, AGENT_AUTOLOOP_CONTEXT: context },
       encoding: "utf8",
     });
-    assert.equal(legacy.status, 0, legacy.stderr);
-    assert.ok(readFileSync(launchLog, "utf8").slice(before.length).includes("development"));
+    assert.match(legacy.stderr, /Design choice/);
+    assert.equal(readFileSync(launchLog, "utf8").slice(before.length).includes("development"), false);
     await owner.resolve(recovery.id, "测试结束");
   } finally {
     rmSync(alignmentOutput, { force: true });
@@ -1816,8 +1817,10 @@ test("design choice pauses when frontend skill is missing", async () => {
   }
 });
 
-test("frontend screenshots wait for the human before committing", async () => {
-  const next = { ...item, id: "SHOT-1", rootId: "SHOT-1" };
+async function screenshotRecovery(installState: "attempted" | "ambiguous" | undefined) {
+  const id = installState === "ambiguous" ? "SHOT-3" : installState ? "SHOT-1" : "SHOT-2";
+  const title = `确认截图需求 ${id}`;
+  const next = { ...item, id, rootId: id };
   const originalPi = readFileSync(pi, "utf8");
   const logs = [piLog, launchLog, cmuxState].map((path) => ({
     path,
@@ -1836,7 +1839,7 @@ test("frontend screenshots wait for the human before committing", async () => {
     writeFileSync(configPath, JSON.stringify({ ...config, frontendSkill: "/ship-logic-frontend" }));
     writeFileSync(
       alignmentOutput,
-      `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-confirm", title: "确认截图需求", text: "范围：头像\n验收项：显示头像\n待验项：无", options: ["确认整份约定", "继续讨论"] }] })}\n\`\`\``,
+      `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-confirm", title, text: "范围：头像\n验收项：显示头像\n待验项：无", options: ["确认整份约定", "继续讨论"] }] })}\n\`\`\``,
     );
     writeFileSync(developmentEdit, "frontend screenshot edit");
     writeFileSync(
@@ -1844,7 +1847,7 @@ test("frontend screenshots wait for the human before committing", async () => {
       `请验收截图\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-screenshot", title: "验收截图", text: "请查看截图", options: ["通过", "修改"], about: "screenshot.png" }] })}\n\`\`\``,
     );
     await source.event({
-      id: "screenshot-one",
+      id: `screenshot-${id}`,
       type: "issue.ready",
       subject: next.id,
       summary: "ready",
@@ -1861,8 +1864,8 @@ test("frontend screenshots wait for the human before committing", async () => {
       }
       throw new Error(`missing card ${title}`);
     };
-    const agreement = await waitCard("确认截图需求");
-    const worktree = join(home, "hasaki-worktree-SHOT-1-avatar");
+    const agreement = await waitCard(title);
+    const worktree = join(home, `hasaki-worktree-${id}-avatar`);
     writeFileSync(join(worktree, "screenshot.png"), Buffer.from("89504e470d0a1a0a", "hex"));
     const before = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
     await approveAgreement(agreement, true);
@@ -1907,16 +1910,38 @@ test("frontend screenshots wait for the human before committing", async () => {
     assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), before);
     rmSync(trackerDown);
     rmSync(checkAction, { force: true });
+    const intentDir = join(repo, ".git", "issue-tracker-workspaces", "commit-intents");
+    const pendingPath = readdirSync(intentDir)
+      .map((name) => join(intentDir, name))
+      .find((path) => JSON.parse(readFileSync(path, "utf8")).itemId === next.id);
+    assert.ok(pendingPath);
+    const pending = JSON.parse(readFileSync(pendingPath, "utf8"));
+    writeFileSync(
+      pendingPath,
+      JSON.stringify({ ...pending, installState: installState === "ambiguous" ? "attempted" : installState }),
+    );
+    if (installState === "ambiguous") {
+      execFileSync(realGit, ["update-ref", pending.ref, pending.commit, pending.head], { cwd: worktree });
+      execFileSync(realGit, ["update-ref", pending.ref, pending.head, pending.commit], { cwd: worktree });
+    }
     writeFileSync(join(worktree, "file"), "changed after interrupted intent");
     writeFileSync(
       developmentOutput,
       `请验收截图\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-screenshot", title: "验收截图", text: "请查看截图", options: ["通过", "修改"], about: "screenshot.png" }] })}\n\`\`\``,
     );
     await owner.answer(outage.id, { choice: 0 });
+    if (installState === "ambiguous") {
+      const blocked = await waitCard("请核对工作项和访问权限");
+      assert.match(blocked.text, /无法确认先前的提交是否曾经安装/);
+      assert.ok(existsSync(pendingPath));
+      assert.equal(execFileSync(realGit, ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), before);
+      await owner.resolve(blocked.id, "测试结束");
+      return;
+    }
     const fresh = await waitCard("验收截图");
     assert.notEqual(fresh.id, replacement.id);
     assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), before);
-    writeFileSync(developmentOutput, "已完成开发");
+    writeFileSync(developmentOutput, `${"长".repeat(600)}已完成开发`);
     writeFileSync(recoveryMarker, "1");
     await owner.answer(fresh.id, { choice: 0 });
     const recovery = await waitCard("请核对工作项和访问权限");
@@ -1928,6 +1953,7 @@ test("frontend screenshots wait for the human before committing", async () => {
     await owner.answer(recovery.id, { choice: 0 });
     const blocked = await waitCard("请核对工作项和访问权限");
     assert.notEqual(blocked.id, recovery.id);
+    assert.match(blocked.text, /无法确认先前的提交是否曾经安装/);
     assert.equal(
       execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(),
       interruptedCommit,
@@ -1984,7 +2010,11 @@ test("frontend screenshots wait for the human before committing", async () => {
       else rmSync(path, { force: true });
     }
   }
-});
+}
+
+for (const installState of ["attempted", undefined, "ambiguous"] as const)
+  test(`frontend screenshots wait for the human before committing (${installState ?? "legacy"})`, () =>
+    screenshotRecovery(installState));
 
 test("confirmation of the complete agreement starts an independent development session", async () => {
   const next = { ...item, id: "ABC-2", rootId: "ABC-2" };
@@ -2097,7 +2127,7 @@ test("approved agreement, passed checks and fresh eligibility produce one local 
       ],
     })}\n\`\`\``,
   );
-  writeFileSync(developmentOutput, "已完成开发");
+  writeFileSync(developmentOutput, `${"长".repeat(600)}已完成开发`);
   const event = {
     id: "three",
     type: "issue.ready",
@@ -2119,7 +2149,11 @@ test("approved agreement, passed checks and fresh eligibility produce one local 
   await approveAgreement(card);
   for (let i = 0; i < 150; i++) {
     await worker.tick();
-    if (readFileSync(piLog, "utf8").trim().split("\n").length >= 8 && worker.entries().length === 0) break;
+    if (
+      execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim() !== before &&
+      worker.entries().length === 0
+    )
+      break;
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
   const after = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
@@ -2129,6 +2163,11 @@ test("approved agreement, passed checks and fresh eligibility produce one local 
     "the check must use the restricted launcher",
   );
   assert.notEqual(after, before);
+  assert.ok(
+    (await owner.state()).runs.some((run: { summary?: string }) =>
+      run.summary?.includes(`检查通过，本地提交 ${after}`),
+    ),
+  );
   const receiptDir = join(repo, ".git", "issue-tracker-workspaces", "receipts");
   assert.ok(
     readdirSync(receiptDir).some((name) => {
@@ -2536,6 +2575,27 @@ test("receiver recovers a moved task ref without running development twice", asy
     `${createHash("sha256").update(next.id).digest("hex")}.development-current.json`,
   );
   assert.ok(existsSync(currentDevelopment), "recovery must preserve the manual development route");
+  const savedDevelopment = JSON.parse(readFileSync(currentDevelopment, "utf8"));
+  const manual = spawnSync(
+    process.execPath,
+    [
+      join(dirname(fileURLToPath(import.meta.url)), "../examples/recipes/issue-tracker/open-session.ts"),
+      configPath,
+      "/fake/adapter",
+      stateDir,
+      next.id,
+      savedDevelopment.entry.session,
+      join(stateDir, "sessions"),
+      "development",
+      savedDevelopment.route.hash,
+      savedDevelopment.token,
+      savedDevelopment.entry.window,
+      savedDevelopment.entry.workspace,
+    ],
+    { cwd: worktree, encoding: "utf8" },
+  );
+  assert.notEqual(manual.status, 0);
+  assert.match(manual.stderr, /Development route changed/);
   assert.equal(readFileSync(launchLog, "utf8"), calls);
   assert.equal(execFileSync(realGit, ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), committed);
   assert.equal(execFileSync(realGit, ["status", "--porcelain"], { cwd: worktree, encoding: "utf8" }), "");
@@ -3179,7 +3239,7 @@ test("a recovery card continues the original commit after the task ref moves", a
     alignmentOutput,
     `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-confirm", title, text: "范围：恢复\n验收项：一次提交\n待验项：无", options: ["确认整份约定", "继续讨论"] }] })}\n\`\`\``,
   );
-  writeFileSync(developmentOutput, "已完成跨轮开发");
+  writeFileSync(developmentOutput, `${"长".repeat(600)}已完成跨轮开发`);
   writeFileSync(developmentEdit, "cross-turn edit");
   const config = JSON.parse(readFileSync(configPath, "utf8"));
   config.developmentCheck = [check];
@@ -3255,7 +3315,7 @@ test("a recovery card continues the original commit after the task ref moves", a
       await worker.tick();
       if (
         (await owner.state()).runs.some((run: { summary?: string }) =>
-          run.summary?.includes(`已完成跨轮开发；检查通过，本地提交 ${committed}`),
+          run.summary?.includes(`检查通过，本地提交 ${committed}`),
         ) &&
         worker.entries().length === 0
       )
@@ -3264,7 +3324,7 @@ test("a recovery card continues the original commit after the task ref moves", a
     }
     assert.ok(
       (await owner.state()).runs.some((run: { summary?: string }) =>
-        run.summary?.includes(`已完成跨轮开发；检查通过，本地提交 ${committed}`),
+        run.summary?.includes(`检查通过，本地提交 ${committed}`),
       ),
     );
     assert.equal(
