@@ -787,6 +787,28 @@ try {
       ) {
         openCommand = commandFor(saved.path);
         cmuxEntry = saved.entry;
+        const currentPath = join(
+          stateDir,
+          `${createHash("sha256").update(itemId).digest("hex")}.development-current.json`,
+        );
+        if (existsSync(currentPath)) {
+          const current = JSON.parse(readFileSync(currentPath, "utf8"));
+          const matching = recovered.context.answers.some((answer: { about?: unknown }) => {
+            const route = routeFor(answer, itemId);
+            return route && route.kind !== "design" && route.hash === current.route?.hash;
+          });
+          if (
+            matching &&
+            /^[a-f0-9]{64}$/.test(current.token) &&
+            current.entry?.workspace === saved.entry.workspace &&
+            current.entry?.window === saved.entry.window &&
+            current.entry?.session === alignmentSession(`development:${itemId}:${current.route.hash}`) &&
+            typeof current.entry?.surface === "string"
+          ) {
+            openCommand = `cd ${quote(saved.path)} && ${[process.execPath, fileURLToPath(new URL("open-session.ts", import.meta.url)), configPath, adapter, stateDir, itemId, current.entry.session, sessions, "development", current.route.hash, current.token, saved.entry.window, saved.entry.workspace].map(quote).join(" ")}`;
+            cmuxEntry = current.entry;
+          }
+        }
       }
     }
     const recoveredPath = join(dir, "context.json");

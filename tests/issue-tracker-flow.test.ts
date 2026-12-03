@@ -3691,6 +3691,7 @@ test("tracker recovery resumes development with the original answer and session"
   writeFileSync(trackerDown, "down");
   await owner.answer(question.id, { choice: 0, text: "original private answer" });
   const recovery = await waitForCard("请核对工作项和访问权限");
+  assert.match(recovery.text, new RegExp(`open-session\\.ts.*${session}.*development`));
   assert.match(readFileSync(desktopLog, "utf8"), /请恢复资料访问.*hasaki-worktree-ABC-30-avatar/);
   const continuationDir = join(repo, ".git", "issue-tracker-workspaces", "continuations");
   const savedName = readdirSync(continuationDir).find((name) =>
