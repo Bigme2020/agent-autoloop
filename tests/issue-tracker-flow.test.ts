@@ -1,12 +1,14 @@
-// Failure modes: a real claimed job never reaches alignment, or a card answer starts a different session.
+// Failure modes: mixed and repeated wake-ups duplicate work or suppress unrelated questions; a completed claim loses wrapped pending timers; a pending bundle becomes unreachable after its claiming run expires while a late result remains valid; an old development answer restarts work after a newer agreement was accepted; distinct dispatches for one item lose recovery cards during an outage; a successful checked development result is rerun after a tracker outage; a failed development result is cached across hub retries; a cached receipt loses inputs merged into the same run; a claimed job loses its session or pending answers across separate outage turns and deferral; a fresh dispatch hides an agreement or development answer; batched dispatches are stranded or exceed the receipt timer limit; full receipts delay cancellation or moves of imminent timers; cached commit completions lack proof or use indirect HEAD refs.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { after, test } from "node:test";
 import { setup } from "./helpers.ts";
 import { hubClient } from "../protocol/client.ts";
+import { readMessage, resultFrom } from "../worker/contract.ts";
 
 const home = setup("issue-receiver-flow");
 const repo = join(home, "hasaki");
@@ -15,7 +17,11 @@ const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, encodi
 git("config", "user.name", "Test");
 git("config", "user.email", "test@example.invalid");
 writeFileSync(join(repo, "file"), "base");
-git("add", "file");
+writeFileSync(
+  join(repo, "avatar.mjs"),
+  "import {readFileSync} from 'node:fs'; console.log(readFileSync('file','utf8'));\n",
+);
+git("add", "file", "avatar.mjs");
 git("commit", "-m", "base");
 execFileSync("git", ["clone", "--bare", repo, join(home, "remote.git")]);
 git("remote", "add", "origin", join(home, "remote.git"));
@@ -27,7 +33,15 @@ const pi = join(home, "fake-pi.mjs"),
   configPath = join(home, "receiver.json"),
   launcher = join(home, "fake-launcher.mjs"),
   launchLog = join(home, "launch.log"),
-  alignmentOutput = join(home, "alignment-output.txt");
+  alignmentOutput = join(home, "alignment-output.txt"),
+  developmentOutput = join(home, "development-output.txt"),
+  check = join(home, "fake-check.mjs"),
+  checkLog = join(home, "check.log"),
+  developmentEdit = join(home, "development-edit"),
+  developmentRefAction = join(home, "development-ref-action.json"),
+  checkAction = join(home, "check-action.json"),
+  trackerDown = join(home, "tracker-down"),
+  developmentContext = join(home, "development-context.json");
 const item = {
   id: "ABC-1",
   rootId: "ABC-1",
@@ -60,16 +74,22 @@ writeFileSync(
     developmentSkill: "/ship-logic",
     developmentTools: "read,write,bash",
     developmentSessionDir: home,
+    developmentCheck: [check],
   }),
 );
 writeFileSync(
   pi,
-  `#!${process.execPath}\nimport {readFileSync,appendFileSync} from 'node:fs'; import extension from ${JSON.stringify(new URL("../examples/recipes/issue-tracker/receive-extension.ts", import.meta.url).href)}; if(!process.argv.includes('rpc')) {if(!process.argv.includes('/ship-logic') && JSON.parse(readFileSync(3,'utf8')).tracker.item.description!=='requirements') process.exit(8); appendFileSync(process.env.FAKE_PI_LOG,JSON.stringify(process.argv)+'\\n'); console.log(process.argv.includes('/ship-logic') ? '需要确认开发细节\\n\\n\\x60\\x60\\x60agent-autoloop\\n{"ask":[{"title":"开发问题","text":"请选择","options":["继续","稍后"]}]}\\n\\x60\\x60\\x60' : process.env.FAKE_PI_OUTPUT ?? '范围已整理\\n\\n\\x60\\x60\\x60agent-autoloop\\n{"ask":[{"title":"请确认","text":"核对范围","options":["继续","稍后"]}]}\\n\\x60\\x60\\x60'); } else {const item=JSON.parse(readFileSync(process.env.FAKE_ITEM,'utf8')); let start; extension({events:{emit(_n,r){const offset=r.args.metadata?.page.offset; const body=r.tool==='issue_tracker_search'?{metadata:{page:{offset,total:1,nextOffset:null}},data:{items:[item],treeItems:[item]}}:{data:item}; r.result=Promise.resolve({ok:true,result:{details:{mcpResult:{structuredContent:body}}}})}},on(_n,fn){start=fn}}); await start({}, {shutdown(){}});}`,
+  `#!${process.execPath}\nimport {readFileSync,appendFileSync,existsSync} from 'node:fs'; import extension from ${JSON.stringify(new URL("../examples/recipes/issue-tracker/receive-extension.ts", import.meta.url).href)}; if(!process.argv.includes('rpc')) {if(!process.argv.includes('/ship-logic') && JSON.parse(readFileSync(3,'utf8')).tracker.item.description!=='requirements') process.exit(8); appendFileSync(process.env.FAKE_PI_LOG,JSON.stringify(process.argv)+'\\n'); console.log(process.argv.includes('/ship-logic') ? process.env.FAKE_DEVELOPMENT_OUTPUT ?? '需要确认开发细节\\n\\n\\x60\\x60\\x60agent-autoloop\\n{"ask":[{"title":"开发问题","text":"请选择","options":["继续","稍后"]}]}\\n\\x60\\x60\\x60' : process.env.FAKE_PI_OUTPUT ?? '范围已整理\\n\\n\\x60\\x60\\x60agent-autoloop\\n{"ask":[{"title":"请确认","text":"核对范围","options":["继续","稍后"]}]}\\n\\x60\\x60\\x60'); } else {if(existsSync(${JSON.stringify(trackerDown)})) process.exit(7); const item=JSON.parse(readFileSync(process.env.FAKE_ITEM,'utf8')); let start; extension({events:{emit(_n,r){const offset=r.args.metadata?.page.offset; const body=r.tool==='issue_tracker_search'?{metadata:{page:{offset,total:1,nextOffset:null}},data:{items:[item],treeItems:[item]}}:{data:item}; r.result=Promise.resolve({ok:true,result:{details:{mcpResult:{structuredContent:body}}}})}},on(_n,fn){start=fn}}); await start({}, {shutdown(){}});}`,
   { mode: 0o700 },
 );
 writeFileSync(
   launcher,
-  `#!${process.execPath}\nimport {spawnSync} from 'node:child_process'; import {existsSync,readFileSync,writeFileSync,appendFileSync} from 'node:fs'; if(process.env.ISSUE_TRACKER_RECEIVER_CONFIG || process.env.ISSUE_TRACKER_SOURCE_KEY_FILE) process.exit(9); const phase=process.argv[2]; appendFileSync(${JSON.stringify(launchLog)},phase+'\\n'); if(phase==='development') writeFileSync(${JSON.stringify(join(home, "agreement.json"))},readFileSync(3)); const output=${JSON.stringify(alignmentOutput)}; const r=spawnSync(process.argv[3],process.argv.slice(4),{stdio:phase==='development'?['inherit','inherit','inherit',3,4]:['inherit','inherit','inherit',3],env:{...process.env,FAKE_PI_LOG:${JSON.stringify(piLog)},...(existsSync(output)?{FAKE_PI_OUTPUT:readFileSync(output,'utf8')}:{})}}); process.exit(r.status ?? 1);`,
+  `#!${process.execPath}\nimport {spawnSync} from 'node:child_process'; import {existsSync,readFileSync,writeFileSync,appendFileSync} from 'node:fs'; if(process.env.ISSUE_TRACKER_RECEIVER_CONFIG || process.env.ISSUE_TRACKER_SOURCE_KEY_FILE) process.exit(9); const phase=process.argv[2]; if(phase==='preflight') {console.log(JSON.stringify({uid:process.getuid()+1,writable:[]})); process.exit(0);} appendFileSync(${JSON.stringify(launchLog)},phase+'\\n'); if(phase==='development') {writeFileSync(${JSON.stringify(join(home, "agreement.json"))},readFileSync(3)); writeFileSync(${JSON.stringify(developmentContext)},readFileSync(4)); if(existsSync(${JSON.stringify(developmentEdit)})) writeFileSync('file',readFileSync(${JSON.stringify(developmentEdit)})); if(existsSync(${JSON.stringify(developmentRefAction)})) {const a=JSON.parse(readFileSync(${JSON.stringify(developmentRefAction)},'utf8')); const r=spawnSync('git',['update-ref',a.ref,a.next,a.old]); if(r.status!==0) process.exit(10);}} const output=${JSON.stringify(alignmentOutput)}; const r=spawnSync(process.argv[3],process.argv.slice(4),{stdio:phase==='development'?['inherit','inherit','inherit',3,4]:phase==='alignment'?['inherit','inherit','inherit',3]:['inherit','inherit','inherit',3],env:{...process.env,FAKE_PI_LOG:${JSON.stringify(piLog)},...(existsSync(output)?{FAKE_PI_OUTPUT:readFileSync(output,'utf8')}:{}),...(existsSync(${JSON.stringify(developmentOutput)})?{FAKE_DEVELOPMENT_OUTPUT:readFileSync(${JSON.stringify(developmentOutput)},'utf8')}:{})}}); process.exit(r.status ?? 1);`,
+  { mode: 0o700 },
+);
+writeFileSync(
+  check,
+  `#!${process.execPath}\nimport {readFileSync,statSync,writeFileSync,existsSync} from 'node:fs'; import {spawnSync} from 'node:child_process'; const agreement=JSON.parse(readFileSync(3,'utf8')); if(existsSync('.git') || (statSync('file').mode & 0o222) !== 0 || readFileSync('file','utf8') !== readFileSync(${JSON.stringify(developmentEdit)},'utf8') || !agreement.text.includes('范围')) process.exit(2); if(agreement.title==='确认第三份需求') { const actual=spawnSync(process.execPath,['avatar.mjs'],{encoding:'utf8'}); if(actual.status!==0 || actual.stdout.trim()!=='verified edit' || !agreement.text.includes('验收项：程序显示 verified edit')) process.exit(4); } if(agreement.text.includes('待验项：核心功能需要真机')) { console.log(JSON.stringify({coreVerified:false})); process.exit(0); } if(agreement.text.includes('验收项：程序显示 accepted')) { const actual=spawnSync(process.execPath,['avatar.mjs'],{encoding:'utf8'}); if(actual.status!==0 || actual.stdout.trim()!=='accepted') { console.log(JSON.stringify({coreVerified:false})); process.exit(0); } } if(existsSync(${JSON.stringify(checkAction)})) { const a=JSON.parse(readFileSync(${JSON.stringify(checkAction)},'utf8')); if(a.path) writeFileSync(a.path,a.value); if(a.fail) process.exit(3); } writeFileSync(${JSON.stringify(checkLog)}, 'passed'); console.log(JSON.stringify({coreVerified:true}));\n`,
   { mode: 0o700 },
 );
 writeFileSync(
@@ -86,6 +106,26 @@ Object.assign(process.env, {
   FAKE_CMUX_STATE: cmuxState,
   FAKE_PI_LOG: piLog,
 });
+const recoveryBin = join(home, "recovery-bin");
+const desktopBin = join(home, "desktop-bin");
+const desktopLog = join(home, "desktop.log");
+mkdirSync(desktopBin);
+for (const command of ["osascript", "notify-send"]) {
+  writeFileSync(
+    join(desktopBin, command),
+    `#!${process.execPath}\nrequire('node:fs').appendFileSync(${JSON.stringify(desktopLog)}, process.argv.slice(2).join(' ')+'\\n');\n`,
+    { mode: 0o700 },
+  );
+}
+process.env.PATH = `${desktopBin}:${process.env.PATH}`;
+const recoveryMarker = join(home, "fail-after-update-ref");
+mkdirSync(recoveryBin, { recursive: true });
+const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+writeFileSync(
+  join(recoveryBin, "git"),
+  `#!${process.execPath}\nimport {spawnSync} from 'node:child_process'; import {existsSync,rmSync} from 'node:fs'; const r=spawnSync(${JSON.stringify(realGit)},process.argv.slice(2),{stdio:'inherit',env:process.env}); if(r.status===0 && process.argv.includes('update-ref') && existsSync(${JSON.stringify(recoveryMarker)})) {rmSync(${JSON.stringify(recoveryMarker)}); process.exit(1);} process.exit(r.status ?? 1);`,
+  { mode: 0o700 },
+);
 const rules = {
   sources: { "issue-tracker": { name: "Tracker" } },
   agents: {
@@ -94,6 +134,8 @@ const rules = {
       worker: "receiver",
       use: "command",
       command: [
+        "env",
+        `PATH=${recoveryBin}:${process.env.PATH}`,
         process.execPath,
         join(dirname(fileURLToPath(import.meta.url)), "../examples/recipes/issue-tracker/receive-run.ts"),
         "{prompt}",
@@ -139,6 +181,1353 @@ async function drain() {
   }
   throw new Error("worker did not finish");
 }
+test("batched dispatches stay ordered across bounded pending wake-ups", () => {
+  const next = { ...item, id: "ABC-90", rootId: "ABC-90" };
+  writeFileSync(itemPath, JSON.stringify(next));
+  const contextPath = join(home, "batch-context.json");
+  const receiver = join(dirname(fileURLToPath(import.meta.url)), "../examples/recipes/issue-tracker/receive-run.ts");
+  const unrelated = Array.from({ length: 10 }, (_, index) => ({
+    key: `other-${index}`,
+    at: "2099-01-01T00:00:00.000Z",
+    about: `unrelated ${index}`,
+  }));
+  const events = Array.from({ length: 12 }, (_, index) => ({
+    id: `batch-${index}`,
+    source: "issue-tracker",
+    type: "issue.ready",
+    detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
+  }));
+  const run = (context: unknown, number: number) => {
+    writeFileSync(contextPath, JSON.stringify(context));
+    const child = spawnSync(process.execPath, [receiver], {
+      cwd: repo,
+      env: { ...process.env, AGENT_AUTOLOOP_CONTEXT: contextPath, AGENT_AUTOLOOP_RUN: String(number) },
+      encoding: "utf8",
+    });
+    assert.equal(child.status, 0, child.stderr);
+    const receipt = resultFrom(readMessage(child.stdout), {});
+    assert.equal(receipt.problem, undefined, child.stderr);
+    return receipt.result;
+  };
+  try {
+    writeFileSync(alignmentOutput, `完成\n\n\`\`\`agent-autoloop\n${JSON.stringify({ later: unrelated })}\n\`\`\``);
+    let result = run({ events: [...events, events[1]], answers: [], timers: [] }, 900001);
+    const restoredTimers = (result.later ?? []).filter((timer) => timer.key.startsWith("other-"));
+    assert.equal(restoredTimers.length, 10);
+    const wake = result.ask?.find((ask) => ask.title === "继续处理排队工作项");
+    assert.ok(wake);
+    writeFileSync(alignmentOutput, "完成");
+    result = run({ events: [], answers: [{ ...wake, choice: 0 }], timers: [] }, 900100);
+    assert.ok((result.later?.length ?? 0) <= 10);
+    const digest = createHash("sha256").update(next.id).digest("hex");
+    const materialsPath = join(repo, ".git", "issue-tracker-workspaces", `${digest}.materials.json`);
+    const processed = [JSON.parse(readFileSync(materialsPath, "utf8")).events[0].id];
+    const wakeTimers = () => (result.later ?? []).filter((timer) => timer.key.startsWith("issue-pending:"));
+    for (let turn = 0; wakeTimers().length && turn <= events.length; turn++) {
+      result = run({ events: [], answers: [], timers: wakeTimers() }, 900002 + turn);
+      assert.ok((result.later?.length ?? 0) <= 10);
+      restoredTimers.push(...(result.later ?? []).filter((timer) => timer.key.startsWith("other-")));
+      const current = JSON.parse(readFileSync(materialsPath, "utf8")).events[0].id;
+      if (processed.at(-1) !== current) processed.push(current);
+    }
+    assert.deepEqual(
+      restoredTimers.sort((a, b) => a.key.localeCompare(b.key)),
+      unrelated,
+    );
+    assert.deepEqual(
+      processed,
+      events.map((event) => event.id),
+    );
+    assert.equal(wakeTimers().length, 0);
+    assert.equal(
+      readFileSync(launchLog, "utf8")
+        .split("\n")
+        .filter((line) => line === "alignment").length,
+      events.length,
+    );
+  } finally {
+    writeFileSync(itemPath, JSON.stringify(item));
+    for (const path of [alignmentOutput, cmuxState, piLog, launchLog]) rmSync(path, { force: true });
+  }
+});
+
+test("a full receipt keeps its timers and continues through a real hub card", async () => {
+  const next = { ...item, id: "ABC-91", rootId: "ABC-91" };
+  const receiver = join(dirname(fileURLToPath(import.meta.url)), "../examples/recipes/issue-tracker/receive-run.ts");
+  const contextPath = join(home, "hub-batch-context.json");
+  const unrelated = Array.from({ length: 10 }, (_, index) => ({
+    key: `hub-other-${index}`,
+    at: "2099-01-01T00:00:00.000Z",
+    about: `unrelated ${index}`,
+  }));
+  const run = (job: { run: number; context: unknown }) => {
+    writeFileSync(contextPath, JSON.stringify(job.context));
+    const child = spawnSync(process.execPath, [receiver], {
+      cwd: repo,
+      encoding: "utf8",
+      env: { ...process.env, AGENT_AUTOLOOP_CONTEXT: contextPath, AGENT_AUTOLOOP_RUN: String(job.run) },
+    });
+    assert.equal(child.status, 0, child.stderr);
+    const result = resultFrom(readMessage(child.stdout), {});
+    assert.equal(result.problem, undefined, child.stderr);
+    return result.result;
+  };
+  let claimed: { run: number; token: string } | undefined;
+  try {
+    writeFileSync(itemPath, JSON.stringify(next));
+    writeFileSync(alignmentOutput, `完成\n\n\`\`\`agent-autoloop\n${JSON.stringify({ later: unrelated })}\n\`\`\``);
+    for (const id of ["hub-batch-one", "hub-batch-two"])
+      await source.event({
+        id,
+        type: "issue.ready",
+        subject: next.id,
+        summary: "ready",
+        detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
+      });
+    const now = Date.now();
+    const first = hub.claimNext("receiver", "hub-batch-first", now);
+    assert.ok(first);
+    claimed = first;
+    const receipt = run(first);
+    assert.equal(receipt.outcome, "done");
+    assert.equal(receipt.later?.length, 10);
+    assert.deepEqual(receipt.later, unrelated);
+    hub.finish(first.run, first.token, receipt, now);
+    claimed = undefined;
+    const card = (await owner.state()).cards.find((entry: { title: string }) => entry.title === "继续处理排队工作项");
+    assert.ok(card);
+    await owner.answer(card.id, { choice: 0 });
+    const nextJob = hub.claimNext("receiver", "hub-batch-next", now + 4000);
+    assert.ok(nextJob);
+    claimed = nextJob;
+    assert.deepEqual(
+      nextJob.context.waiting
+        .filter((timer) => timer.key.startsWith("hub-other-"))
+        .sort((a, b) => a.key.localeCompare(b.key)),
+      unrelated,
+    );
+    writeFileSync(alignmentOutput, "完成");
+    const nextReceipt = run(nextJob);
+    assert.equal(nextReceipt.outcome, "done");
+    hub.finish(nextJob.run, nextJob.token, nextReceipt, now + 4000);
+    claimed = undefined;
+    assert.equal(nextReceipt.later?.length, 1);
+    hub.tick(now + 5000);
+    const pending = hub.claimNext("receiver", "hub-batch-pending", now + 5000);
+    assert.ok(pending);
+    claimed = pending;
+    assert.equal(pending.context.timers[0]?.key, nextReceipt.later?.[0].key);
+    const pendingReceipt = run(pending);
+    assert.equal(pendingReceipt.outcome, "done");
+    assert.equal(pendingReceipt.later?.length ?? 0, 0);
+    hub.finish(pending.run, pending.token, pendingReceipt, now + 5000);
+    claimed = undefined;
+  } finally {
+    if (claimed) hub.finish(claimed.run, claimed.token, { outcome: "cancelled" });
+    writeFileSync(itemPath, JSON.stringify(item));
+    for (const path of [alignmentOutput, cmuxState, piLog, launchLog]) rmSync(path, { force: true });
+  }
+});
+
+for (const repeatedMove of [false, true])
+  test(`full receipts apply imminent timer cancellation and ${repeatedMove ? "ordered moves" : "a move"} before queued dispatches`, async () => {
+    const next = { ...item, id: repeatedMove ? "ABC-94" : "ABC-95", rootId: repeatedMove ? "ABC-94" : "ABC-95" };
+    const receiver = join(dirname(fileURLToPath(import.meta.url)), "../examples/recipes/issue-tracker/receive-run.ts");
+    const contextPath = join(home, "hub-cancellation-context.json");
+    const now = Date.now() + 120_000;
+    const imminent = new Date(now + 1000).toISOString();
+    const future = "2099-01-01T00:00:00.000Z";
+    const operations = [
+      { key: "cancel-imminent", cancel: true },
+      { key: "move-imminent", at: future, about: "first move" },
+      ...(repeatedMove ? [{ key: "move-imminent", at: "2099-02-01T00:00:00.000Z", about: "second move" }] : []),
+      ...Array.from({ length: repeatedMove ? 7 : 8 }, (_, index) => ({
+        key: `new-future-${index}`,
+        at: future,
+        about: "new",
+      })),
+    ];
+    let claimed: { run: number; token: string } | undefined;
+    try {
+      writeFileSync(itemPath, JSON.stringify(next));
+      const event = (id: string) => ({
+        id,
+        type: "issue.ready",
+        subject: next.id,
+        summary: "ready",
+        detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
+      });
+      await source.event(event(`cancel-seed-${next.id}`));
+      const seed = hub.claimNext("receiver", `cancel-seed-claim-${next.id}`, now);
+      assert.ok(seed);
+      claimed = seed;
+      hub.finish(
+        seed.run,
+        seed.token,
+        {
+          outcome: "done",
+          later: [
+            { key: "cancel-imminent", at: imminent, about: "cancel me" },
+            { key: "move-imminent", at: imminent, about: "move me" },
+          ],
+        },
+        now,
+      );
+      claimed = undefined;
+      await source.event(event(`cancel-first-${next.id}`));
+      await source.event(event(`cancel-queued-${next.id}`));
+      const job = hub.claimNext("receiver", `cancel-job-${next.id}`, now);
+      assert.ok(job);
+      claimed = job;
+      writeFileSync(contextPath, JSON.stringify(job.context));
+      writeFileSync(alignmentOutput, `完成\n\n\`\`\`agent-autoloop\n${JSON.stringify({ later: operations })}\n\`\`\``);
+      const child = spawnSync(process.execPath, [receiver], {
+        cwd: repo,
+        encoding: "utf8",
+        env: { ...process.env, AGENT_AUTOLOOP_CONTEXT: contextPath, AGENT_AUTOLOOP_RUN: String(job.run) },
+      });
+      assert.equal(child.status, 0, child.stderr);
+      const receipt = resultFrom(readMessage(child.stdout), {});
+      assert.equal(receipt.problem, undefined);
+      assert.deepEqual(receipt.result.later, operations);
+      hub.finish(job.run, job.token, receipt.result, now);
+      claimed = undefined;
+      const card = (await owner.state()).cards.find(
+        (entry: { title: string; state: string }) => entry.title === "继续处理排队工作项" && entry.state === "open",
+      );
+      assert.ok(card);
+      await owner.answer(card.id, { choice: 0 });
+      hub.tick(now + 2000);
+      const follow = hub.claimNext("receiver", `cancel-follow-${next.id}`, now + 2000);
+      assert.ok(follow);
+      claimed = follow;
+      assert.ok(follow.context.timers.every((timer) => !["cancel-imminent", "move-imminent"].includes(timer.key)));
+      assert.equal(
+        follow.context.waiting.find((timer) => timer.key === "move-imminent")?.about,
+        repeatedMove ? "second move" : "first move",
+      );
+    } finally {
+      if (claimed) hub.finish(claimed.run, claimed.token, { outcome: "cancelled" });
+      writeFileSync(itemPath, JSON.stringify(item));
+      for (const path of [alignmentOutput, cmuxState, piLog, launchLog]) rmSync(path, { force: true });
+    }
+  });
+
+for (const alreadyOpen of [false, true])
+  test(`five questions and ten cancellations keep queued dispatches reachable${alreadyOpen ? " when all keys are already open" : ""}`, async () => {
+    const next = { ...item, id: alreadyOpen ? "ABC-98" : "ABC-97", rootId: alreadyOpen ? "ABC-98" : "ABC-97" };
+    const receiver = join(dirname(fileURLToPath(import.meta.url)), "../examples/recipes/issue-tracker/receive-run.ts");
+    const contextPath = join(home, "five-questions-context.json");
+    const now = Date.now() + 120_000;
+    const operations = Array.from({ length: 10 }, (_, index) => ({ key: `five-${index}`, cancel: true as const }));
+    const questions = Array.from({ length: 5 }, (_, index) => ({
+      key: `${next.id}-five-question-${index}`,
+      title: `${next.id} 问题 ${index}`,
+      text: `内容 ${index}`,
+      options: ["继续", "稍后"],
+      recommend: 1,
+    }));
+    const run = (job: { run: number; context: unknown }) => {
+      writeFileSync(contextPath, JSON.stringify(job.context));
+      const child = spawnSync(process.execPath, [receiver], {
+        cwd: repo,
+        encoding: "utf8",
+        env: { ...process.env, AGENT_AUTOLOOP_CONTEXT: contextPath, AGENT_AUTOLOOP_RUN: String(job.run) },
+      });
+      assert.equal(child.status, 0, child.stderr);
+      const receipt = resultFrom(readMessage(child.stdout), {});
+      assert.equal(receipt.problem, undefined);
+      return receipt.result;
+    };
+    let claimed: { run: number; token: string } | undefined;
+    try {
+      writeFileSync(itemPath, JSON.stringify(next));
+      const event = (id: string) => ({
+        id,
+        type: "issue.ready",
+        subject: next.id,
+        summary: "ready",
+        detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
+      });
+      await source.event(event(`${next.id}-five-seed`));
+      const seed = hub.claimNext("receiver", `${next.id}-five-seed`, now);
+      assert.ok(seed);
+      claimed = seed;
+      const seedLater = operations.map(({ key }) => ({ key, at: new Date(now + 1000).toISOString(), about: key }));
+      if (alreadyOpen) {
+        writeFileSync(
+          alignmentOutput,
+          `完成\n\n\`\`\`agent-autoloop\n${JSON.stringify({ later: seedLater, ask: questions })}\n\`\`\``,
+        );
+        hub.finish(seed.run, seed.token, run(seed), now);
+      } else {
+        hub.finish(seed.run, seed.token, { outcome: "done", later: seedLater }, now);
+      }
+      claimed = undefined;
+      for (const id of ["five-first", "five-second", "five-third"]) await source.event(event(`${next.id}-${id}`));
+      const job = hub.claimNext("receiver", `${next.id}-five-job`, now);
+      assert.ok(job);
+      claimed = job;
+      writeFileSync(
+        alignmentOutput,
+        `完成\n\n\`\`\`agent-autoloop\n${JSON.stringify({ later: operations, ask: questions })}\n\`\`\``,
+      );
+      const receipt = run(job);
+      assert.deepEqual(receipt.later, operations);
+      assert.equal(receipt.ask?.length, 5);
+      for (const [index, question] of questions.entries()) {
+        const actual: NonNullable<typeof receipt.ask>[number] | undefined = receipt.ask?.[index];
+        assert.deepEqual(
+          {
+            key: actual?.key,
+            title: actual?.title,
+            text: actual?.text,
+            options: actual?.options,
+            recommend: actual?.recommend,
+          },
+          question,
+        );
+      }
+      hub.finish(job.run, job.token, receipt, now);
+      claimed = undefined;
+      const cards = (await owner.state()).cards.filter((card: { title: string }) =>
+        questions.some((q) => q.title === card.title),
+      );
+      assert.equal(cards.length, 5);
+      await owner.answer(cards.find((card: { title: string }) => card.title === questions[0].title).id, { choice: 1 });
+      writeFileSync(alignmentOutput, "完成");
+      const processed: string[] = [];
+      const launchesBeforeQueue = readFileSync(launchLog, "utf8")
+        .split("\n")
+        .filter((line) => line === "alignment").length;
+      const digest = createHash("sha256").update(next.id).digest("hex");
+      for (let index = 0; index < 2; index++) {
+        const at = now + 3000 + index * 2000;
+        hub.tick(at);
+        const follow = hub.claimNext("receiver", `five-follow-${index}`, at);
+        assert.ok(follow);
+        claimed = follow;
+        assert.ok(follow.context.timers.every((timer) => !timer.key.startsWith("five-")));
+        const nextReceipt = run(follow);
+        hub.finish(follow.run, follow.token, nextReceipt, at);
+        claimed = undefined;
+        const material = JSON.parse(
+          readFileSync(join(repo, ".git", "issue-tracker-workspaces", `${digest}.materials.json`), "utf8"),
+        );
+        processed.push(material.events.find((entry: { type: string }) => entry.type === "issue.ready").id);
+      }
+      assert.deepEqual(processed, [`${next.id}-five-second`, `${next.id}-five-third`]);
+      assert.equal(
+        readFileSync(launchLog, "utf8")
+          .split("\n")
+          .filter((line) => line === "alignment").length,
+        launchesBeforeQueue + 2,
+      );
+      for (const question of questions.slice(1)) {
+        await owner.answer(cards.find((card: { title: string }) => card.title === question.title).id, { choice: 1 });
+      }
+      const follow = hub.claimNext("receiver", "five-other-answers", now + 9000);
+      assert.ok(follow);
+      claimed = follow;
+      assert.equal(follow.context.answers.length, 4);
+      const nextReceipt = run(follow);
+      hub.finish(follow.run, follow.token, nextReceipt, now + 9000);
+      claimed = undefined;
+      hub.tick(now + 10000);
+      assert.equal(hub.claimNext("receiver", "five-no-repeat", now + 10000), null);
+    } finally {
+      if (claimed) hub.finish(claimed.run, claimed.token, { outcome: "cancelled" });
+      writeFileSync(itemPath, JSON.stringify(item));
+      for (const path of [alignmentOutput, cmuxState, piLog, launchLog]) rmSync(path, { force: true });
+    }
+  });
+
+for (const scenario of [
+  "mixed-answer",
+  "wrapped-claim",
+  "wrapped-claim-early",
+  "wrapped-claim-ordinary",
+  "wrapped-claim-fresh",
+  "wrapped-claim-card",
+  "wrapped-claim-five",
+  "wrapped-claim-relay-five",
+  "wrapped-claim-relay-card-five",
+  "wrapped-claim-relay-card-recovery",
+  "wrapped-claim-relay-spent",
+] as const)
+  test(`expired bundle claim remains reachable without duplication: ${scenario}`, async () => {
+    const next = { ...item, id: `ABC-lease-${scenario}`, rootId: `ABC-lease-${scenario}` };
+    const receiver = join(dirname(fileURLToPath(import.meta.url)), "../examples/recipes/issue-tracker/receive-run.ts");
+    const contextPath = join(home, "lease-bundle-context.json");
+    const now = Date.now() + 120_000;
+    const operations = Array.from({ length: 10 }, (_, index) => ({ key: `lease-${index}`, cancel: true as const }));
+    const questions = Array.from({ length: 5 }, (_, index) => ({
+      key: `lease-question-${index}`,
+      title: `租约问题 ${scenario} ${index}`,
+      text: "请选择",
+      options: ["继续", "稍后"],
+    }));
+    const run = (job: { run: number; context: unknown }) => {
+      writeFileSync(contextPath, JSON.stringify(job.context));
+      const child = spawnSync(process.execPath, [receiver], {
+        cwd: repo,
+        encoding: "utf8",
+        env: { ...process.env, AGENT_AUTOLOOP_CONTEXT: contextPath, AGENT_AUTOLOOP_RUN: String(job.run) },
+      });
+      assert.equal(child.status, 0, child.stderr);
+      const receipt = resultFrom(readMessage(child.stdout), {});
+      assert.equal(receipt.problem, undefined, child.stderr);
+      return receipt.result;
+    };
+    let claimed: { run: number; token: string } | undefined;
+    try {
+      writeFileSync(itemPath, JSON.stringify(next));
+      const event = (id: string) => ({
+        id: `${scenario}-${id}`,
+        type: "issue.ready",
+        subject: next.id,
+        summary: "ready",
+        detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
+      });
+      for (const id of [
+        "lease-first",
+        "lease-second",
+        "lease-third",
+        ...(scenario.startsWith("wrapped-claim") ? ["lease-fourth"] : []),
+      ])
+        await source.event(event(id));
+      const first = hub.claimNext("receiver", "lease-first-claim", now);
+      assert.ok(first);
+      claimed = first;
+      writeFileSync(
+        alignmentOutput,
+        `完成\n\n\`\`\`agent-autoloop\n${JSON.stringify({ later: operations, ask: questions })}\n\`\`\``,
+      );
+      const firstReceipt = run(first);
+      assert.equal(firstReceipt.ask?.length, 5);
+      assert.equal(firstReceipt.later?.length, 10);
+      hub.finish(first.run, first.token, firstReceipt, now);
+      claimed = undefined;
+      const cards = (await owner.state()).cards.filter((card: { title: string }) =>
+        questions.some((q) => q.title === card.title),
+      );
+      assert.equal(cards.length, 5);
+      await owner.answer(cards.find((card: { title: string }) => card.title === questions[0].title).id, { choice: 1 });
+      writeFileSync(alignmentOutput, "完成");
+      const old = hub.claimNext("receiver", "lease-old-claim", now + 1000);
+      assert.ok(old);
+      claimed = old;
+      const oldReceipt = run(old);
+      assert.ok(
+        oldReceipt.later?.some((timer) => timer.key.startsWith("issue-pending:")),
+        JSON.stringify({ oldReceipt, context: old.context }),
+      );
+      hub.heartbeat("receiver", [], now + 302_000);
+      hub.sweep(now + 302_000);
+      assert.equal((await owner.state()).runs.find((entry: { id: number }) => entry.id === old.run)?.state, "unknown");
+      claimed = undefined;
+      await owner.answer(cards.find((card: { title: string }) => card.title === questions[1].title).id, { choice: 1 });
+      const later = hub.claimNext("receiver", "lease-later-claim", now + 303_000);
+      assert.ok(later);
+      claimed = later;
+      const oldWake = (oldReceipt.later ?? []).filter((timer) => timer.key.startsWith("issue-pending:"));
+      assert.equal(oldWake.length, scenario.startsWith("wrapped-claim") ? 2 : 1);
+      const ordinary = { key: "ordinary-wake", at: new Date(now + 304_000).toISOString(), about: "普通定时" };
+      if (scenario.startsWith("wrapped-claim"))
+        writeFileSync(
+          alignmentOutput,
+          `完成\n\n\`\`\`agent-autoloop\n${JSON.stringify({ later: scenario === "wrapped-claim-card" || scenario === "wrapped-claim-five" ? operations : scenario === "wrapped-claim-ordinary" ? [...operations.slice(0, 8), ordinary] : operations.slice(0, 9), ...(scenario === "wrapped-claim-five" ? { ask: questions } : {}) })}\n\`\`\``,
+        );
+      const laterReceipt = run(later);
+      const republishedWake = (laterReceipt.later ?? []).filter((timer) => timer.key.startsWith("issue-pending:"));
+      if (scenario === "mixed-answer") assert.deepEqual(republishedWake, oldWake);
+      else
+        assert.equal(
+          republishedWake.length,
+          scenario === "wrapped-claim-card" || scenario === "wrapped-claim-five" ? 0 : 1,
+        );
+      hub.finish(later.run, later.token, laterReceipt, now + 303_000);
+      claimed = undefined;
+      if (
+        [
+          "wrapped-claim-relay-five",
+          "wrapped-claim-relay-card-five",
+          "wrapped-claim-relay-card-recovery",
+          "wrapped-claim-relay-spent",
+        ].includes(scenario)
+      ) {
+        const throughCard =
+          scenario === "wrapped-claim-relay-card-five" || scenario === "wrapped-claim-relay-card-recovery";
+        await source.event(event("lease-fresh"));
+        writeFileSync(
+          alignmentOutput,
+          `完成\n\n\`\`\`agent-autoloop\n${JSON.stringify({ later: operations, ask: throughCard ? [] : questions })}\n\`\`\``,
+        );
+        hub.tick(now + 303_200);
+        const mixed = hub.claimNext("receiver", "relay-five-fresh", now + 303_200);
+        assert.ok(mixed);
+        claimed = mixed;
+        assert.ok(mixed.context.events.some((entry) => entry.id === `${scenario}-lease-fresh`));
+        assert.ok(mixed.context.timers.some((timer) => timer.key === republishedWake[0].key));
+        const mixedReceipt = run(mixed);
+        assert.equal(mixedReceipt.ask?.length, throughCard ? 1 : 5);
+        assert.equal(mixedReceipt.later?.length, 10);
+        hub.finish(mixed.run, mixed.token, mixedReceipt, now + 303_200);
+        claimed = undefined;
+        const overflowCard = throughCard
+          ? (await owner.state()).cards.find(
+              (card: { title: string; state: string }) => card.title === "继续处理排队工作项" && card.state === "open",
+            )
+          : undefined;
+        if (throughCard) assert.ok(overflowCard);
+        if (scenario !== "wrapped-claim-relay-spent") hub.finish(old.run, old.token, oldReceipt, now + 303_201);
+        if (scenario === "wrapped-claim-relay-spent") {
+          await owner.answer(cards.find((card: { title: string }) => card.title === questions[2].title).id, {
+            choice: 1,
+          });
+          const answer = hub.claimNext("receiver", "spent-relay-answer", now + 303_300);
+          assert.ok(answer);
+          claimed = answer;
+          writeFileSync(
+            alignmentOutput,
+            `完成\n\n\`\`\`agent-autoloop\n${JSON.stringify({ later: operations.slice(0, 9) })}\n\`\`\``,
+          );
+          const reply = run(answer);
+          const relay = reply.later?.find((timer) => timer.key.startsWith("issue-pending:"));
+          assert.ok(relay);
+          assert.notEqual(relay.key, republishedWake[0].key);
+          hub.finish(answer.run, answer.token, reply, now + 303_300);
+          claimed = undefined;
+        }
+        writeFileSync(alignmentOutput, "完成");
+        const digest = createHash("sha256").update(next.id).digest("hex");
+        const processed: string[] = [];
+        for (let index = 0; index < (scenario === "wrapped-claim-relay-spent" ? 3 : 2); index++) {
+          const at = now + 304_000 + index * 2000;
+          hub.tick(at);
+          const wake = hub.claimNext("receiver", `relay-five-drain-${index}`, at);
+          assert.ok(wake);
+          claimed = wake;
+          const before = readFileSync(launchLog, "utf8");
+          const receipt = run(wake);
+          const material = JSON.parse(
+            readFileSync(join(repo, ".git", "issue-tracker-workspaces", `${digest}.materials.json`), "utf8"),
+          );
+          if (readFileSync(launchLog, "utf8") !== before)
+            processed.push(material.events.find((entry: { type: string }) => entry.type === "issue.ready").id);
+          hub.finish(wake.run, wake.token, receipt, at);
+          claimed = undefined;
+        }
+        assert.deepEqual(processed, [`${scenario}-lease-third`, `${scenario}-lease-fourth`]);
+        if (scenario === "wrapped-claim-relay-spent") return;
+        if (overflowCard) {
+          if (scenario === "wrapped-claim-relay-card-recovery") {
+            await owner.answer(cards.find((card: { title: string }) => card.title === questions[3].title).id, {
+              choice: 1,
+            });
+          } else {
+            await source.event(event("lease-fresh-after-card"));
+          }
+          await owner.answer(overflowCard.id, { choice: 0 });
+          const resumed = hub.claimNext("receiver", "relay-card-five-resume", now + 308_000);
+          assert.ok(resumed);
+          claimed = resumed;
+          writeFileSync(
+            alignmentOutput,
+            `完成\n\n\`\`\`agent-autoloop\n${JSON.stringify({ later: operations, ask: questions })}\n\`\`\``,
+          );
+          if (scenario === "wrapped-claim-relay-card-recovery") writeFileSync(trackerDown, "down");
+          let receipt = run(resumed);
+          if (scenario === "wrapped-claim-relay-card-recovery") {
+            rmSync(trackerDown, { force: true });
+            const recovery = receipt.ask?.find((ask) => ask.title === "请核对工作项和访问权限");
+            assert.ok(recovery);
+            const recoveryToken = /issue-continuation:([a-f0-9]{64})$/.exec(recovery.about ?? "")?.[1];
+            assert.ok(recoveryToken);
+            const savedRecovery = JSON.parse(
+              readFileSync(
+                join(repo, ".git", "issue-tracker-workspaces", "continuations", `${recoveryToken}.json`),
+                "utf8",
+              ),
+            );
+            assert.deepEqual(savedRecovery.recovered?.sort(), oldWake.map((timer) => timer.key).sort());
+            hub.finish(resumed.run, resumed.token, receipt, now + 308_000);
+            claimed = undefined;
+            const card = (await owner.state()).cards.find(
+              (entry: { title: string; state: string }) => entry.title === recovery.title && entry.state === "open",
+            );
+            assert.ok(card);
+            await owner.answer(card.id, { choice: 0 });
+            const restored = hub.claimNext("receiver", "relay-card-recovery", now + 308_100);
+            assert.ok(restored);
+            claimed = restored;
+            receipt = run(restored);
+            const continuationPath = join(
+              repo,
+              ".git",
+              "issue-tracker-workspaces",
+              "continuations",
+              `item-${digest}`,
+              `${createHash("sha256").update(`issue-receiver-run:${restored.run}`).digest("hex")}.json`,
+            );
+            const continuation = JSON.parse(readFileSync(continuationPath, "utf8"));
+            assert.deepEqual(continuation.recovered?.sort(), oldWake.map((timer) => timer.key).sort());
+            hub.finish(restored.run, restored.token, receipt, now + 308_100);
+            claimed = undefined;
+          } else {
+            assert.deepEqual(receipt.later, operations);
+            assert.equal(receipt.ask?.length, 5);
+            hub.finish(resumed.run, resumed.token, receipt, now + 308_000);
+            claimed = undefined;
+          }
+          writeFileSync(alignmentOutput, "完成");
+        }
+        const calls = readFileSync(launchLog, "utf8")
+          .split("\n")
+          .filter((line) => line === "alignment").length;
+        await owner.answer(cards.find((card: { title: string }) => card.title === questions[2].title).id, {
+          choice: 1,
+        });
+        const answer = hub.claimNext("receiver", "relay-five-answer", now + 309_000);
+        assert.ok(answer);
+        claimed = answer;
+        assert.equal(answer.context.timers.length, 0);
+        const reply = run(answer);
+        assert.deepEqual(
+          reply.later?.filter((timer) => timer.key.startsWith("issue-pending:")),
+          oldWake,
+        );
+        hub.finish(answer.run, answer.token, reply, now + 309_000);
+        claimed = undefined;
+        assert.equal(
+          readFileSync(launchLog, "utf8")
+            .split("\n")
+            .filter((line) => line === "alignment").length,
+          calls + 1,
+        );
+        hub.tick(now + 310_000);
+        assert.equal(hub.claimNext("receiver", "relay-five-no-repeat", now + 310_000), null);
+        return;
+      }
+      if (scenario === "wrapped-claim-five") {
+        hub.finish(old.run, old.token, oldReceipt, now + 303_001);
+        writeFileSync(alignmentOutput, "完成");
+        hub.tick(now + 304_000);
+        const drain = hub.claimNext("receiver", "five-recovered-drain", now + 304_000);
+        assert.ok(drain);
+        assert.ok(drain.context.timers.some((timer) => oldWake.some((entry) => entry.key === timer.key)));
+        claimed = drain;
+        const drained = run(drain);
+        hub.finish(drain.run, drain.token, drained, now + 304_000);
+        claimed = undefined;
+        const calls = readFileSync(launchLog, "utf8")
+          .split("\n")
+          .filter((line) => line === "alignment").length;
+        await owner.answer(cards.find((card: { title: string }) => card.title === questions[2].title).id, {
+          choice: 1,
+          text: "original answer",
+        });
+        const answer = hub.claimNext("receiver", "five-recovered-answer", now + 304_100);
+        assert.ok(answer);
+        claimed = answer;
+        const reply = run(answer);
+        assert.deepEqual(
+          reply.later?.filter((timer) => timer.key.startsWith("issue-pending:")),
+          oldWake,
+        );
+        hub.finish(answer.run, answer.token, reply, now + 304_100);
+        claimed = undefined;
+        assert.equal(
+          readFileSync(launchLog, "utf8")
+            .split("\n")
+            .filter((line) => line === "alignment").length,
+          calls + 1,
+        );
+        const digest = createHash("sha256").update(next.id).digest("hex");
+        const material = JSON.parse(
+          readFileSync(join(repo, ".git", "issue-tracker-workspaces", `${digest}.materials.json`), "utf8"),
+        );
+        assert.ok(material.answers.some((entry: { text?: string }) => entry.text === "original answer"));
+        for (let index = 0; index < 3; index++) {
+          const at = now + 305_000 + index * 2000;
+          hub.tick(at);
+          const wake = hub.claimNext("receiver", `five-recovered-final-${index}`, at);
+          if (!wake) continue;
+          claimed = wake;
+          hub.finish(wake.run, wake.token, run(wake), at);
+          claimed = undefined;
+        }
+        const finalCalls = readFileSync(launchLog, "utf8")
+          .split("\n")
+          .filter((line) => line === "alignment").length;
+        assert.ok(finalCalls === calls + 1 || finalCalls === calls + 2);
+        return;
+      }
+      if (scenario === "wrapped-claim-early") hub.finish(old.run, old.token, oldReceipt, now + 303_001);
+      writeFileSync(
+        alignmentOutput,
+        scenario === "mixed-answer"
+          ? `完成\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "wake-question", title: "唤醒问题", text: "请选择", options: ["继续", "稍后"] }] })}\n\`\`\``
+          : "完成",
+      );
+      if (scenario === "mixed-answer")
+        await owner.answer(cards.find((card: { title: string }) => card.title === questions[2].title).id, {
+          choice: 1,
+        });
+      const digest = createHash("sha256").update(next.id).digest("hex");
+      const worktree = join(home, `hasaki-worktree-${next.id}-avatar`);
+      const head = execFileSync(realGit, ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
+      const callsBefore = readFileSync(launchLog, "utf8")
+        .split("\n")
+        .filter((line) => line === "alignment").length;
+      if (scenario === "wrapped-claim-card") {
+        const card = (await owner.state()).cards.find(
+          (card: { title: string; state: string }) => card.title === "继续处理排队工作项" && card.state === "open",
+        );
+        assert.ok(card);
+        await owner.answer(card.id, { choice: 0 });
+        const reopen = hub.claimNext("receiver", "lease-overflow-answer", now + 303_100);
+        assert.ok(reopen);
+        claimed = reopen;
+        const reply = run(reopen);
+        assert.deepEqual(reply.later, oldWake);
+        hub.finish(reopen.run, reopen.token, reply, now + 303_100);
+        claimed = undefined;
+      }
+      if (scenario === "wrapped-claim-fresh") {
+        await source.event(event("lease-fresh"));
+        writeFileSync(
+          alignmentOutput,
+          `完成\n\n\`\`\`agent-autoloop\n${JSON.stringify({ later: operations.slice(0, 9) })}\n\`\`\``,
+        );
+        const at = now + 303_200;
+        hub.tick(at);
+        const mixed = hub.claimNext("receiver", "lease-fresh-with-relay", at);
+        assert.ok(mixed);
+        claimed = mixed;
+        assert.ok(mixed.context.events.some((entry) => entry.id === `${scenario}-lease-fresh`));
+        assert.ok(mixed.context.timers.some((timer) => timer.key === republishedWake[0].key));
+        const reply = run(mixed);
+        const nextRelay = reply.later?.find((timer) => timer.key.startsWith("issue-pending:"));
+        assert.ok(nextRelay);
+        assert.notEqual(nextRelay.key, republishedWake[0].key);
+        assert.equal(nextRelay.about, republishedWake[0].about);
+        hub.finish(mixed.run, mixed.token, reply, at);
+        claimed = undefined;
+        writeFileSync(alignmentOutput, "完成");
+      }
+      const processed: string[] = [];
+      let wakeCount = 0;
+      for (let index = 0; index < 4; index++) {
+        const at = now + 304_000 + index * 2000;
+        hub.tick(at);
+        const wake = hub.claimNext("receiver", `lease-wake-${index}`, at);
+        if (wake) {
+          wakeCount++;
+          claimed = wake;
+          const beforeWake = readFileSync(launchLog, "utf8")
+            .split("\n")
+            .filter((line) => line === "alignment").length;
+          const receipt = run(wake);
+          if (scenario === "wrapped-claim-ordinary" && index === 0) {
+            assert.ok(wake.context.timers.some((timer) => timer.key === ordinary.key));
+            assert.deepEqual(receipt.later, oldWake);
+          }
+          const afterWake = readFileSync(launchLog, "utf8")
+            .split("\n")
+            .filter((line) => line === "alignment").length;
+          const material = JSON.parse(
+            readFileSync(join(repo, ".git", "issue-tracker-workspaces", `${digest}.materials.json`), "utf8"),
+          );
+          if (afterWake > beforeWake)
+            processed.push(
+              ...material.events
+                .filter(
+                  (entry: { id: string }) =>
+                    entry.id === `${scenario}-lease-third` ||
+                    (scenario.startsWith("wrapped-claim") && entry.id === `${scenario}-lease-fourth`),
+                )
+                .map((entry: { id: string }) => entry.id.slice(scenario.length + 1)),
+            );
+          hub.finish(wake.run, wake.token, receipt, at);
+          claimed = undefined;
+        }
+        if (
+          index ===
+          (scenario === "wrapped-claim" || scenario === "wrapped-claim-ordinary" || scenario === "wrapped-claim-fresh"
+            ? 2
+            : scenario === "wrapped-claim-card"
+              ? 1
+              : 0)
+        ) {
+          if (scenario === "mixed-answer") {
+            const wakeCard = (await owner.state()).cards.find((card: { title: string }) => card.title === "唤醒问题");
+            assert.ok(wakeCard);
+            writeFileSync(alignmentOutput, "完成");
+            await owner.answer(wakeCard.id, { choice: 1 });
+          }
+          hub.finish(old.run, old.token, oldReceipt, at + 1);
+          const repeated = hub.finish(old.run, old.token, oldReceipt, at + 2);
+          assert.equal(repeated.duplicate, true);
+        }
+      }
+      assert.ok(
+        scenario === "wrapped-claim-card"
+          ? laterReceipt.ask?.length
+          : laterReceipt.later?.some((timer) => timer.key.startsWith("issue-pending:")),
+        "pending bundle must stay reachable",
+      );
+      if (scenario === "mixed-answer")
+        assert.equal(
+          (await owner.state()).cards.filter((card: { title: string }) => card.title === "唤醒问题").length,
+          0,
+        );
+      assert.equal(
+        wakeCount,
+        scenario === "wrapped-claim" || scenario === "wrapped-claim-ordinary" || scenario === "wrapped-claim-fresh"
+          ? 3
+          : 2,
+        "late publication must not create another run",
+      );
+      assert.deepEqual(
+        processed,
+        scenario.startsWith("wrapped-claim") ? ["lease-third", "lease-fourth"] : ["lease-third", "lease-third"],
+      );
+      assert.equal(
+        readFileSync(launchLog, "utf8")
+          .split("\n")
+          .filter((line) => line === "alignment").length,
+        callsBefore + (scenario === "wrapped-claim-fresh" ? 3 : 2),
+      );
+      assert.equal(execFileSync(realGit, ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), head);
+      if (
+        scenario === "wrapped-claim-ordinary" ||
+        scenario === "wrapped-claim-card" ||
+        scenario === "wrapped-claim-fresh"
+      )
+        return;
+      const mixed = run({
+        run: scenario === "mixed-answer" ? 999901 : scenario === "wrapped-claim" ? 999902 : 999903,
+        context: { events: [{ ...event("lease-fourth"), source: "issue-tracker" }], answers: [], timers: oldWake },
+      });
+      const mixedMaterial = JSON.parse(
+        readFileSync(join(repo, ".git", "issue-tracker-workspaces", `${digest}.materials.json`), "utf8"),
+      );
+      assert.equal(
+        mixedMaterial.events.find((entry: { type: string }) => entry.type === "issue.ready").id,
+        `${scenario}-lease-fourth`,
+      );
+      const mixedWake = (mixed.later ?? []).filter((timer) => timer.key.startsWith("issue-pending:"));
+      assert.deepEqual(
+        mixedWake.map((timer) => timer.about),
+        oldWake.map((timer) => timer.about),
+      );
+      assert.equal(mixedWake.length, oldWake.length);
+      assert.ok(mixedWake.every((timer) => timer.once && !oldWake.some((old) => old.key === timer.key)));
+    } finally {
+      if (claimed) hub.finish(claimed.run, claimed.token, { outcome: "cancelled" });
+      writeFileSync(itemPath, JSON.stringify(item));
+      for (const path of [alignmentOutput, cmuxState, piLog, launchLog]) rmSync(path, { force: true });
+    }
+  });
+
+test("full time-sensitive operations retain atomicity and queued dispatches continue by card", async () => {
+  const next = { ...item, id: "ABC-96", rootId: "ABC-96" };
+  const receiver = join(dirname(fileURLToPath(import.meta.url)), "../examples/recipes/issue-tracker/receive-run.ts");
+  const contextPath = join(home, "atomic-timer-context.json");
+  const now = Date.now() + 120_000;
+  const operations = Array.from({ length: 10 }, (_, index) => ({ key: `atomic-${index}`, cancel: true as const }));
+  const run = (job: { run: number; context: unknown }) => {
+    writeFileSync(contextPath, JSON.stringify(job.context));
+    const child = spawnSync(process.execPath, [receiver], {
+      cwd: repo,
+      encoding: "utf8",
+      env: { ...process.env, AGENT_AUTOLOOP_CONTEXT: contextPath, AGENT_AUTOLOOP_RUN: String(job.run) },
+    });
+    assert.equal(child.status, 0, child.stderr);
+    const receipt = resultFrom(readMessage(child.stdout), {});
+    assert.equal(receipt.problem, undefined, child.stderr);
+    assert.doesNotMatch(receipt.result.summary ?? "", /请核对工作项和访问权限/, child.stderr);
+    return receipt.result;
+  };
+  let claimed: { run: number; token: string } | undefined;
+  try {
+    writeFileSync(itemPath, JSON.stringify(next));
+    const event = (id: string) => ({
+      id,
+      type: "issue.ready",
+      subject: next.id,
+      summary: "ready",
+      detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
+    });
+    await source.event(event("atomic-seed"));
+    const seed = hub.claimNext("receiver", "atomic-seed", now);
+    assert.ok(seed);
+    claimed = seed;
+    hub.finish(
+      seed.run,
+      seed.token,
+      {
+        outcome: "done",
+        later: operations.map(({ key }) => ({ key, at: new Date(now + 1000).toISOString(), about: key })),
+      },
+      now,
+    );
+    claimed = undefined;
+    for (const id of ["atomic-first", "atomic-second", "atomic-third"]) await source.event(event(id));
+    const job = hub.claimNext("receiver", "atomic-job", now);
+    assert.ok(job);
+    claimed = job;
+    writeFileSync(
+      alignmentOutput,
+      `完成\n\n\`\`\`agent-autoloop\n${JSON.stringify({ later: operations, ask: [{ key: "original-question", title: "原有问题", text: "请选择", options: ["继续", "稍后"] }] })}\n\`\`\``,
+    );
+    const receipt = run(job);
+    assert.deepEqual(receipt.later, operations, JSON.stringify(receipt));
+    assert.equal(receipt.ask?.length, 2);
+    hub.finish(job.run, job.token, receipt, now);
+    claimed = undefined;
+    hub.tick(now + 2000);
+    const state = await owner.state();
+    const originalCard = state.cards.find((card: { title: string }) => card.title === "原有问题");
+    const continuationCard = state.cards.find((card: { title: string }) => card.title === "继续处理排队工作项");
+    assert.ok(originalCard);
+    assert.ok(continuationCard);
+    await owner.answer(continuationCard.id, { choice: 0 });
+    writeFileSync(alignmentOutput, "完成");
+    const answered = hub.claimNext("receiver", "atomic-card-answer", now + 2500);
+    assert.ok(answered);
+    claimed = answered;
+    const answerReceipt = run(answered);
+    assert.equal(answerReceipt.later?.filter((timer) => timer.once).length, 2);
+    hub.finish(answered.run, answered.token, answerReceipt, now + 2500);
+    claimed = undefined;
+    const processed: string[] = [];
+    const digest = createHash("sha256").update(next.id).digest("hex");
+    for (let index = 0; index < 2; index++) {
+      const at = now + 3000 + index * 2000;
+      hub.tick(at);
+      const follow = hub.claimNext("receiver", `atomic-follow-${index}`, at);
+      assert.ok(follow);
+      claimed = follow;
+      assert.ok(follow.context.timers.every((timer) => !timer.key.startsWith("atomic-")));
+      const nextReceipt = run(follow);
+      hub.finish(follow.run, follow.token, nextReceipt, at);
+      claimed = undefined;
+      const material = JSON.parse(
+        readFileSync(join(repo, ".git", "issue-tracker-workspaces", `${digest}.materials.json`), "utf8"),
+      );
+      processed.push(material.events.find((entry: { type: string }) => entry.type === "issue.ready").id);
+    }
+    assert.deepEqual(processed, ["atomic-second", "atomic-third"]);
+    assert.ok(
+      (await owner.state()).cards.some(
+        (card: { id: number; state: string }) => card.id === originalCard.id && card.state === "open",
+      ),
+    );
+  } finally {
+    if (claimed) hub.finish(claimed.run, claimed.token, { outcome: "cancelled" });
+    writeFileSync(itemPath, JSON.stringify(item));
+    for (const path of [alignmentOutput, cmuxState, piLog, launchLog]) rmSync(path, { force: true });
+  }
+});
+
+test("fresh dispatches defer while agreement and development answers continue", async () => {
+  const next = { ...item, id: "ABC-93", rootId: "ABC-93" };
+  const receiver = join(dirname(fileURLToPath(import.meta.url)), "../examples/recipes/issue-tracker/receive-run.ts");
+  const contextPath = join(home, "mixed-answer-context.json");
+  const event = (id: string) => ({
+    id,
+    type: "issue.ready",
+    subject: next.id,
+    summary: "ready",
+    detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
+  });
+  const run = (job: { run: number; context: unknown }) => {
+    writeFileSync(contextPath, JSON.stringify(job.context));
+    const child = spawnSync(process.execPath, [receiver], {
+      cwd: repo,
+      encoding: "utf8",
+      env: { ...process.env, AGENT_AUTOLOOP_CONTEXT: contextPath, AGENT_AUTOLOOP_RUN: String(job.run) },
+    });
+    assert.equal(child.status, 0, child.stderr);
+    const result = resultFrom(readMessage(child.stdout), {});
+    assert.equal(result.problem, undefined, child.stderr);
+    return result.result;
+  };
+  let claimed: { run: number; token: string } | undefined;
+  const now = Date.now() + 60_000;
+  try {
+    writeFileSync(itemPath, JSON.stringify(next));
+    writeFileSync(
+      alignmentOutput,
+      `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-confirm", title: "确认混合需求", text: "范围：混合\n验收项：保留回答\n待验项：无", options: ["确认整份约定", "继续讨论"] }] })}\n\`\`\``,
+    );
+    await source.event(event("mixed-original"));
+    const first = hub.claimNext("receiver", "mixed-first", now);
+    assert.ok(first);
+    claimed = first;
+    hub.finish(first.run, first.token, run(first), now);
+    claimed = undefined;
+    const agreement = (await owner.state()).cards.find((card: { title: string }) => card.title === "确认混合需求");
+    assert.ok(agreement);
+    await owner.answer(agreement.id, { choice: 0, text: "agreement exact answer" });
+    await source.event(event("mixed-fresh-agreement"));
+    const second = hub.claimNext("receiver", "mixed-second", now + 1);
+    assert.ok(second);
+    claimed = second;
+    const secondReceipt = run(second);
+    assert.equal(secondReceipt.outcome, "done");
+    assert.ok(secondReceipt.later?.some((timer) => timer.key.startsWith("issue-pending:")));
+    let context = JSON.parse(readFileSync(developmentContext, "utf8"));
+    assert.ok(
+      context.answers.some(
+        (answer: { card: number; text: string }) =>
+          answer.card === agreement.id && answer.text === "agreement exact answer",
+      ),
+    );
+    hub.finish(second.run, second.token, secondReceipt, now + 1);
+    claimed = undefined;
+    const question = (await owner.state()).cards.find(
+      (card: { title: string; state: string }) => card.title === "开发问题" && card.state === "open",
+    );
+    assert.ok(question);
+    await owner.answer(question.id, { choice: 1, text: "development exact answer" });
+    await source.event(event("mixed-fresh-development"));
+    const third = hub.claimNext("receiver", "mixed-third", now + 2);
+    assert.ok(third);
+    claimed = third;
+    const thirdReceipt = run(third);
+    assert.equal(thirdReceipt.outcome, "done");
+    assert.ok(thirdReceipt.later?.some((timer) => timer.key.startsWith("issue-pending:")));
+    context = JSON.parse(readFileSync(developmentContext, "utf8"));
+    assert.ok(
+      context.answers.some(
+        (answer: { card: number; choice: number; text: string }) =>
+          answer.card === question.id && answer.choice === 1 && answer.text === "development exact answer",
+      ),
+    );
+    hub.finish(third.run, third.token, thirdReceipt, now + 2);
+    claimed = undefined;
+    writeFileSync(alignmentOutput, "完成");
+    const digest = createHash("sha256").update(next.id).digest("hex");
+    const processed: string[] = [];
+    for (let index = 0; index < 2; index++) {
+      const at = now + 5000 + index * 5000;
+      hub.tick(at);
+      const pending = hub.claimNext("receiver", `mixed-pending-${index}`, at);
+      assert.ok(pending);
+      claimed = pending;
+      const pendingReceipt = run(pending);
+      assert.equal(pendingReceipt.outcome, "done");
+      hub.finish(pending.run, pending.token, pendingReceipt, at);
+      claimed = undefined;
+      const materials = JSON.parse(
+        readFileSync(join(repo, ".git", "issue-tracker-workspaces", `${digest}.materials.json`), "utf8"),
+      );
+      processed.push(materials.events.find((entry: { type: string }) => entry.type === "issue.ready").id);
+    }
+    assert.deepEqual(processed.sort(), ["mixed-fresh-agreement", "mixed-fresh-development"]);
+  } finally {
+    if (claimed) hub.finish(claimed.run, claimed.token, { outcome: "cancelled" });
+    writeFileSync(itemPath, JSON.stringify(item));
+    for (const path of [alignmentOutput, cmuxState, piLog, launchLog]) rmSync(path, { force: true });
+  }
+});
+
+test("mixed pending timer replay uses each input identity across runs", async () => {
+  const next = { ...item, id: "ABC-196", rootId: "ABC-196" };
+  const contextPath = join(home, "individual-pending-context.json");
+  const receiver = join(dirname(fileURLToPath(import.meta.url)), "../examples/recipes/issue-tracker/receive-run.ts");
+  const run = (job: { run: number; context: unknown }) => {
+    writeFileSync(contextPath, JSON.stringify(job.context));
+    const child = spawnSync(process.execPath, [receiver], {
+      cwd: repo,
+      encoding: "utf8",
+      env: { ...process.env, AGENT_AUTOLOOP_CONTEXT: contextPath, AGENT_AUTOLOOP_RUN: String(job.run) },
+    });
+    assert.equal(child.status, 0, child.stderr);
+    const result = resultFrom(readMessage(child.stdout), {});
+    assert.equal(result.problem, undefined, child.stderr);
+    return result.result;
+  };
+  const now = Date.now() + 60_000;
+  let claimed: { run: number; token: string } | undefined;
+  try {
+    writeFileSync(itemPath, JSON.stringify(next));
+    writeFileSync(alignmentOutput, "完成");
+    for (const id of ["individual-one", "individual-two", "individual-three"])
+      await source.event({
+        id,
+        type: "issue.ready",
+        subject: next.id,
+        summary: id,
+        detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
+      });
+    const seed = hub.claimNext("receiver", "individual-seed", now);
+    assert.ok(seed);
+    claimed = seed;
+    const seedResult = run(seed);
+    assert.equal(seedResult.later?.length, 2);
+    hub.heartbeat("receiver", [], now + 302_000);
+    hub.sweep(now + 302_000);
+    claimed = undefined;
+    await source.event({
+      id: "individual-republish",
+      type: "issue.ready",
+      subject: next.id,
+      summary: "republish",
+      detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
+    });
+    const republisher = hub.claimNext("receiver", "individual-republisher", now + 303_000);
+    assert.ok(republisher);
+    claimed = republisher;
+    hub.finish(republisher.run, republisher.token, { outcome: "done", later: seedResult.later }, now + 303_000);
+    claimed = undefined;
+    hub.tick(now + 304_000);
+    const mixed = hub.claimNext("receiver", "individual-mixed", now + 304_000);
+    assert.ok(mixed);
+    claimed = mixed;
+    assert.equal(mixed.context.timers.length, 2);
+    const mixedResult = run(mixed);
+    hub.finish(mixed.run, mixed.token, mixedResult, now + 304_000);
+    claimed = undefined;
+    const digest = createHash("sha256").update(next.id).digest("hex");
+    const materialPath = join(repo, ".git", "issue-tracker-workspaces", `${digest}.materials.json`);
+    const processed = JSON.parse(readFileSync(materialPath, "utf8")).events.find(
+      (entry: { type: string }) => entry.type === "issue.ready",
+    ).id;
+    hub.finish(seed.run, seed.token, seedResult, now + 304_001);
+    hub.tick(now + 305_000);
+    const replay = hub.claimNext("receiver", "individual-replay", now + 305_000);
+    assert.ok(replay);
+    claimed = replay;
+    const replayResult = run(replay);
+    const replayed = JSON.parse(readFileSync(materialPath, "utf8")).events.find(
+      (entry: { type: string }) => entry.type === "issue.ready",
+    ).id;
+    assert.notEqual(replayed, processed, "deferred sibling must be processed");
+    hub.finish(replay.run, replay.token, replayResult, now + 305_000);
+    claimed = undefined;
+    hub.tick(now + 306_000);
+    const last = hub.claimNext("receiver", "individual-last", now + 306_000);
+    if (last) {
+      claimed = last;
+      const lastResult = run(last);
+      const lastId = JSON.parse(readFileSync(materialPath, "utf8")).events.find(
+        (entry: { type: string }) => entry.type === "issue.ready",
+      ).id;
+      assert.notEqual(lastId, processed, "already accepted input ran again");
+      hub.finish(last.run, last.token, lastResult, now + 306_000);
+      claimed = undefined;
+    }
+  } finally {
+    if (claimed) hub.finish(claimed.run, claimed.token, { outcome: "cancelled" });
+    writeFileSync(itemPath, JSON.stringify(item));
+    for (const path of [alignmentOutput, cmuxState, piLog, launchLog]) rmSync(path, { force: true });
+  }
+});
+
+for (const freshDispatch of [false, true])
+  test(`a timer retry keeps its receipt when a second timer${freshDispatch ? " and a dispatch" : ""} join the same run`, async () => {
+    const suffix = freshDispatch ? "-fresh" : "";
+    const next = { ...item, id: `ABC-198${suffix}`, rootId: `ABC-198${suffix}` };
+    const contextPath = join(home, "merged-timer-retry-context.json");
+    const receiver = join(dirname(fileURLToPath(import.meta.url)), "../examples/recipes/issue-tracker/receive-run.ts");
+    const run = (job: { run: number; context: unknown }) => {
+      writeFileSync(contextPath, JSON.stringify(job.context));
+      const child = spawnSync(process.execPath, [receiver], {
+        cwd: repo,
+        encoding: "utf8",
+        env: { ...process.env, AGENT_AUTOLOOP_CONTEXT: contextPath, AGENT_AUTOLOOP_RUN: String(job.run) },
+      });
+      assert.equal(child.status, 0, child.stderr);
+      const result = resultFrom(readMessage(child.stdout), {});
+      assert.equal(result.problem, undefined, child.stderr);
+      return result.result;
+    };
+    const launches = () =>
+      readFileSync(launchLog, "utf8")
+        .split("\n")
+        .filter((line) => line === "alignment").length;
+    const materialsPath = join(
+      repo,
+      ".git",
+      "issue-tracker-workspaces",
+      `${createHash("sha256").update(next.id).digest("hex")}.materials.json`,
+    );
+    const processed = () =>
+      JSON.parse(readFileSync(materialsPath, "utf8")).events.find(
+        (event: { type: string }) => event.type === "issue.ready",
+      ).id;
+    const now = Date.now() + 60_000;
+    let claimed: { run: number; token: string } | undefined;
+    try {
+      writeFileSync(itemPath, JSON.stringify(next));
+      writeFileSync(alignmentOutput, "完成");
+      for (const id of ["retry-timer-seed", "retry-timer-one", "retry-timer-two"])
+        await source.event({
+          id: `${id}${suffix}`,
+          type: "issue.ready",
+          subject: next.id,
+          summary: id,
+          detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
+        });
+      const seed = hub.claimNext("receiver", `retry-timer-seed${suffix}`, now);
+      assert.ok(seed);
+      claimed = seed;
+      const seeded = run(seed);
+      assert.equal(seeded.later?.length, 2);
+      const [one, two] = seeded.later;
+      assert.ok(one && two && "at" in one && "at" in two);
+      one.at = new Date(now + 1_000).toISOString();
+      two.at = new Date(now + 2_000).toISOString();
+      hub.finish(seed.run, seed.token, seeded, now);
+      claimed = undefined;
+      hub.tick(now + 1_000);
+      const first = hub.claimNext("receiver", `retry-timer-first${suffix}`, now + 1_000);
+      assert.ok(first);
+      claimed = first;
+      assert.deepEqual(
+        first.context.timers.map((timer) => timer.key),
+        [one.key],
+      );
+      const firstReceipt = run(first);
+      assert.equal(firstReceipt.outcome, "done");
+      assert.equal(launches(), 2);
+      assert.equal(processed(), `retry-timer-one${suffix}`);
+      hub.tick(now + 2_000);
+      if (freshDispatch)
+        await source.event({
+          id: "retry-timer-fresh",
+          type: "issue.ready",
+          subject: next.id,
+          summary: "fresh",
+          detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
+        });
+      hub.finish(first.run, first.token, { outcome: "failed", error: "submission failed" }, now + 2_000);
+      claimed = undefined;
+      const retry = hub.claimNext("receiver", `retry-timer-retry${suffix}`, now + 303_000);
+      assert.ok(retry);
+      claimed = retry;
+      assert.equal(retry.run, first.run);
+      assert.deepEqual(new Set(retry.context.timers.map((timer) => timer.key)), new Set([one.key, two.key]));
+      const replay = run(retry);
+      assert.equal(replay.outcome, "done");
+      assert.equal(launches(), 2, "replaying the saved receipt must not launch alignment again");
+      hub.finish(retry.run, retry.token, replay, now + 303_000);
+      claimed = undefined;
+      hub.tick(now + 304_000);
+      const later = hub.claimNext("receiver", `retry-timer-later${suffix}`, now + 304_000);
+      assert.ok(later);
+      claimed = later;
+      const laterReceipt = run(later);
+      assert.equal(laterReceipt.outcome, "done");
+      assert.equal(launches(), 3, "the second timer must run once afterwards");
+      const laterId = processed();
+      hub.finish(later.run, later.token, laterReceipt, now + 304_000);
+      claimed = undefined;
+      if (freshDispatch) {
+        hub.tick(now + 305_000);
+        const last = hub.claimNext("receiver", "retry-timer-fresh-later", now + 305_000);
+        assert.ok(last);
+        claimed = last;
+        const lastReceipt = run(last);
+        assert.equal(lastReceipt.outcome, "done");
+        assert.equal(launches(), 4, "the fresh dispatch must also run once afterwards");
+        assert.deepEqual(new Set([laterId, processed()]), new Set([`retry-timer-two${suffix}`, "retry-timer-fresh"]));
+        hub.finish(last.run, last.token, lastReceipt, now + 305_000);
+        claimed = undefined;
+      } else {
+        assert.equal(laterId, `retry-timer-two${suffix}`);
+      }
+      hub.tick(now + 306_000);
+      assert.equal(hub.claimNext("receiver", `retry-timer-drained${suffix}`, now + 306_000), null);
+    } finally {
+      if (claimed) hub.finish(claimed.run, claimed.token, { outcome: "cancelled" });
+      writeFileSync(itemPath, JSON.stringify(item));
+      for (const path of [alignmentOutput, cmuxState, piLog, launchLog]) rmSync(path, { force: true });
+    }
+  });
+
+test("unrelated decided card with the same title cannot suppress a pending question", async () => {
+  const next = { ...item, id: "ABC-197", rootId: "ABC-197" };
+  const contextPath = join(home, "same-title-pending-context.json");
+  const receiver = join(dirname(fileURLToPath(import.meta.url)), "../examples/recipes/issue-tracker/receive-run.ts");
+  const run = (job: { run: number; context: unknown }) => {
+    writeFileSync(contextPath, JSON.stringify(job.context));
+    const child = spawnSync(process.execPath, [receiver], {
+      cwd: repo,
+      encoding: "utf8",
+      env: { ...process.env, AGENT_AUTOLOOP_CONTEXT: contextPath, AGENT_AUTOLOOP_RUN: String(job.run) },
+    });
+    assert.equal(child.status, 0, child.stderr);
+    const result = resultFrom(readMessage(child.stdout), {});
+    assert.equal(result.problem, undefined, child.stderr);
+    return result.result;
+  };
+  const now = Date.now() + 60_000;
+  let claimed: { run: number; token: string } | undefined;
+  try {
+    writeFileSync(itemPath, JSON.stringify(next));
+    for (const id of ["same-title-one", "same-title-two"])
+      await source.event({
+        id,
+        type: "issue.ready",
+        subject: next.id,
+        summary: id,
+        detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
+      });
+    const seed = hub.claimNext("receiver", "same-title-seed", now);
+    assert.ok(seed);
+    claimed = seed;
+    const seedResult = run(seed);
+    assert.equal(seedResult.ask?.[0]?.title, "请确认");
+    assert.equal(seedResult.later?.length, 1);
+    seedResult.later[0].at = new Date(now + 4000).toISOString();
+    hub.finish(seed.run, seed.token, seedResult, now);
+    claimed = undefined;
+    const card = (await owner.state()).cards.find((entry: { title: string }) => entry.title === "请确认");
+    assert.ok(card);
+    await owner.answer(card.id, { choice: 1 });
+    const answer = hub.claimNext("receiver", "same-title-answer", now + 1000);
+    assert.ok(answer);
+    claimed = answer;
+    hub.finish(answer.run, answer.token, { outcome: "done" }, now + 1000);
+    claimed = undefined;
+    hub.tick(now + 5000);
+    const pending = hub.claimNext("receiver", "same-title-pending", now + 5000);
+    assert.ok(pending);
+    claimed = pending;
+    assert.ok(pending.context.decided.some((entry) => entry.card === card.id));
+    const first = run(pending);
+    assert.equal(first.ask?.[0]?.title, "请确认");
+    const replayResult = run(pending);
+    assert.deepEqual(replayResult.ask, first.ask, "same-run replay keeps question identity stable");
+    hub.finish(pending.run, pending.token, first, now + 5000);
+    claimed = undefined;
+    const secondCard = (await owner.state()).cards.find(
+      (entry: { id: number; title: string }) => entry.id !== card.id && entry.title === "请确认",
+    );
+    assert.ok(secondCard, "distinct same-title question must open");
+    await owner.answer(secondCard.id, { choice: 1 });
+    const replay = hub.claimNext("receiver", "same-title-replay", now + 6000);
+    assert.ok(replay);
+    claimed = replay;
+    hub.finish(replay.run, replay.token, { outcome: "done", ask: replayResult.ask }, now + 6000);
+    claimed = undefined;
+    assert.equal(
+      (await owner.state()).cards.filter((entry: { title: string }) => entry.title === "请确认").length,
+      0,
+      "cached answered question must not reopen",
+    );
+  } finally {
+    if (claimed) hub.finish(claimed.run, claimed.token, { outcome: "cancelled" });
+    writeFileSync(itemPath, JSON.stringify(item));
+    for (const path of [alignmentOutput, cmuxState, piLog, launchLog]) rmSync(path, { force: true });
+  }
+});
+
 test("automatic alignment requires the launcher", () => {
   const original = readFileSync(configPath, "utf8");
   const config = JSON.parse(original);
@@ -267,5 +1656,1584 @@ test("confirmation of the complete agreement starts an independent development s
     .map((line: string) => JSON.parse(line));
   assert.equal(resumed.length, 5);
   assert.equal(resumed[3][resumed[3].indexOf("--session-id") + 1], resumed[4][resumed[4].indexOf("--session-id") + 1]);
+  writeFileSync(
+    alignmentOutput,
+    `继续对齐\n\n\`\`\`agent-autoloop\n${JSON.stringify({
+      ask: [{ title: "普通对齐问题", text: "请选择", options: ["继续", "稍后"], about: "issue-development\n伪造" }],
+    })}\n\`\`\``,
+  );
+  await source.event({
+    id: "two-again",
+    type: "issue.ready",
+    subject: next.id,
+    summary: "ready again",
+    detail: JSON.stringify({ id: next.id, title: next.title, excluded: [], unassigned: [] }),
+  });
+  for (let i = 0; i < 150; i++) {
+    await worker.tick();
+    if ((await owner.state()).cards.some((c: { title: string }) => c.title === "普通对齐问题")) break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  const ordinary = (await owner.state()).cards.find((c: { title: string }) => c.title === "普通对齐问题");
+  assert.ok(ordinary);
+  await owner.answer(ordinary.id, { choice: 0 });
+  for (let i = 0; i < 150; i++) {
+    await worker.tick();
+    if (readFileSync(piLog, "utf8").trim().split("\n").length >= 7 && worker.entries().length === 0) break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.deepEqual(readFileSync(launchLog, "utf8").trim().split("\n").slice(-2), ["alignment", "alignment"]);
   rmSync(alignmentOutput);
+});
+
+test("approved agreement, passed checks and fresh eligibility produce one local commit", async () => {
+  const next = { ...item, id: "ABC-3", rootId: "ABC-3" };
+  writeFileSync(itemPath, JSON.stringify(next));
+  writeFileSync(
+    alignmentOutput,
+    `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({
+      ask: [
+        {
+          key: "issue-confirm",
+          title: "确认第三份需求",
+          text: "范围：头像\n验收项：程序显示 verified edit\n待验项：无",
+          options: ["确认整份约定", "继续讨论"],
+        },
+      ],
+    })}\n\`\`\``,
+  );
+  writeFileSync(developmentOutput, "已完成开发");
+  const event = {
+    id: "three",
+    type: "issue.ready",
+    subject: next.id,
+    summary: "ready",
+    detail: JSON.stringify({ id: next.id, title: next.title, excluded: [], unassigned: [] }),
+  };
+  await source.event(event);
+  for (let i = 0; i < 150; i++) {
+    await worker.tick();
+    if ((await owner.state()).cards.some((c: { title: string }) => c.title === "确认第三份需求")) break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  const card = (await owner.state()).cards.find((c: { title: string }) => c.title === "确认第三份需求");
+  assert.ok(card);
+  const worktree = join(home, "hasaki-worktree-ABC-3-avatar");
+  const before = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
+  writeFileSync(developmentEdit, "verified edit");
+  await owner.answer(card.id, { choice: 0 });
+  for (let i = 0; i < 150; i++) {
+    await worker.tick();
+    if (readFileSync(piLog, "utf8").trim().split("\n").length >= 8 && worker.entries().length === 0) break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  const after = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
+  assert.ok(existsSync(checkLog), "the trusted check must run before committing");
+  assert.ok(
+    readFileSync(launchLog, "utf8").trim().split("\n").includes("check"),
+    "the check must use the restricted launcher",
+  );
+  assert.notEqual(after, before);
+  assert.equal(
+    execFileSync("git", ["rev-list", "--count", `${before}..HEAD`], { cwd: worktree, encoding: "utf8" }).trim(),
+    "1",
+  );
+  assert.equal(execFileSync("git", ["show", "HEAD:file"], { cwd: worktree, encoding: "utf8" }), "verified edit");
+  assert.equal(execFileSync("git", ["status", "--porcelain"], { cwd: worktree, encoding: "utf8" }), "");
+  const calls: string[][] = JSON.parse(readFileSync(cmuxState, "utf8")).calls;
+  const bSurface = calls.find((args) => args.includes("new-surface") && args.includes("--focus"));
+  assert.ok(bSurface);
+  assert.ok(bSurface.includes("false"));
+  const bCommand = bSurface[bSurface.indexOf("--command") + 1];
+  assert.match(bCommand, /open-session\.ts/);
+  assert.match(bCommand, /development/);
+  assert.match(bCommand, /workspace-1/);
+  assert.ok(calls.some((args) => args.includes("rename-tab") && args.includes("B · 开发")));
+  assert.ok(calls.some((args) => args.includes("rename-workspace") && args.some((arg) => arg.includes("已完成"))));
+  assert.match(readFileSync(desktopLog, "utf8"), /本地提交完成/);
+  await source.event(event);
+  await worker.tick();
+  assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), after);
+  assert.equal(
+    execFileSync("git", ["branch", "--list", "feature/jy/ABC-3-avatar"], {
+      cwd: join(home, "remote.git"),
+      encoding: "utf8",
+    }).trim(),
+    "",
+  );
+  rmSync(alignmentOutput);
+  rmSync(developmentOutput);
+  rmSync(developmentEdit);
+});
+
+test("an unverified development completion does not commit", async () => {
+  const config = JSON.parse(readFileSync(configPath, "utf8"));
+  delete config.developmentCheck;
+  writeFileSync(configPath, JSON.stringify(config));
+  writeFileSync(itemPath, JSON.stringify({ ...item, id: "ABC-2", rootId: "ABC-2" }));
+  const worktree = join(home, "hasaki-worktree-ABC-2-avatar");
+  const before = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
+  writeFileSync(join(worktree, "file"), "unverified edit");
+  writeFileSync(developmentOutput, "已完成开发");
+  const card = (await owner.state()).cards.find((c: { title: string }) => c.title === "开发问题");
+  assert.ok(card);
+  await owner.answer(card.id, { choice: 0 });
+  for (let i = 0; i < 150; i++) {
+    await worker.tick();
+    if (
+      (await owner.state()).cards.some((c: { text: string }) => c.text.includes("验证")) &&
+      worker.entries().length === 0
+    )
+      break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), before);
+  assert.ok((await owner.state()).cards.some((c: { text: string }) => c.text.includes("验证")));
+  rmSync(developmentOutput);
+});
+
+test("an open agreement card keeps its original proposal when a later proposal is issued", async () => {
+  const next = { ...item, id: "ABC-4", rootId: "ABC-4" };
+  writeFileSync(itemPath, JSON.stringify(next));
+  const proposal = (text: string) =>
+    `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({
+      ask: [{ key: "issue-confirm", title: "确认第四份需求", text, options: ["确认整份约定", "继续讨论"] }],
+    })}\n\`\`\``;
+  const firstText = "范围：第一版\n验收项：第一版\n待验项：无";
+  writeFileSync(alignmentOutput, proposal(firstText));
+  const event = {
+    type: "issue.ready",
+    subject: next.id,
+    summary: "ready",
+    detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
+  };
+  await source.event({ ...event, id: "four-first" });
+  for (let i = 0; i < 150; i++) {
+    await worker.tick();
+    if (
+      (await owner.state()).cards.some((c: { title: string }) => c.title === "确认第四份需求") &&
+      worker.entries().length === 0
+    )
+      break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  const card = (await owner.state()).cards.find((c: { title: string }) => c.title === "确认第四份需求");
+  assert.ok(card);
+  const callsBefore = readFileSync(piLog, "utf8").trim().split("\n").length;
+  writeFileSync(alignmentOutput, proposal("范围：第二版\n验收项：第二版\n待验项：无"));
+  await source.event({ ...event, id: "four-second" });
+  for (let i = 0; i < 150; i++) {
+    await worker.tick();
+    if (readFileSync(piLog, "utf8").trim().split("\n").length > callsBefore && worker.entries().length === 0) break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  await owner.answer(card.id, { choice: 0 });
+  for (let i = 0; i < 150; i++) {
+    await worker.tick();
+    if (readFileSync(piLog, "utf8").trim().split("\n").length > callsBefore + 1 && worker.entries().length === 0) break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(JSON.parse(readFileSync(join(home, "agreement.json"), "utf8")).text, firstText);
+  rmSync(alignmentOutput);
+});
+
+test("failed checks, changed content and lost eligibility never install a commit", async () => {
+  const config = JSON.parse(readFileSync(configPath, "utf8"));
+  config.developmentCheck = [check];
+  writeFileSync(configPath, JSON.stringify(config));
+  for (const [index, failure] of ["check", "core", "real", "content", "eligibility"].entries()) {
+    const id = `ABC-${index + 10}`;
+    const next = { ...item, id, rootId: id };
+    writeFileSync(itemPath, JSON.stringify(next));
+    const title = `确认故障需求 ${id}`;
+    writeFileSync(
+      alignmentOutput,
+      `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({
+        ask: [
+          {
+            key: "issue-confirm",
+            title,
+            text:
+              failure === "core"
+                ? "范围：头像\n验收项：程序显示 accepted\n待验项：无"
+                : failure === "real"
+                  ? "范围：头像\n验收项：真机显示\n待验项：核心功能需要真机"
+                  : "范围：头像\n验收项：显示\n待验项：无",
+            options: ["确认整份约定", "继续讨论"],
+          },
+        ],
+      })}\n\`\`\``,
+    );
+    writeFileSync(developmentOutput, "已完成开发");
+    writeFileSync(developmentEdit, "candidate");
+    await source.event({
+      id: `failure-${id}`,
+      type: "issue.ready",
+      subject: id,
+      summary: "ready",
+      detail: JSON.stringify({ id, excluded: [], unassigned: [] }),
+    });
+    for (let i = 0; i < 150; i++) {
+      await worker.tick();
+      if (
+        (await owner.state()).cards.some((c: { title: string }) => c.title === title) &&
+        worker.entries().length === 0
+      )
+        break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    const card = (await owner.state()).cards.find((c: { title: string }) => c.title === title);
+    assert.ok(card);
+    const worktree = join(home, `hasaki-worktree-${id}-avatar`);
+    const before = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
+    const action =
+      failure === "check"
+        ? { fail: true }
+        : failure === "core" || failure === "real"
+          ? {}
+          : failure === "content"
+            ? { path: join(worktree, "file"), value: "changed after check began" }
+            : { path: itemPath, value: JSON.stringify({ ...next, ownerId: "other" }) };
+    writeFileSync(checkAction, JSON.stringify(action));
+    await owner.answer(card.id, { choice: 0 });
+    for (let i = 0; i < 150; i++) {
+      await worker.tick();
+      if (
+        readFileSync(launchLog, "utf8")
+          .trim()
+          .split("\n")
+          .filter((line) => line === "check").length >=
+          index + 2 &&
+        worker.entries().length === 0
+      )
+        break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.equal(
+      execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(),
+      before,
+      failure,
+    );
+    rmSync(checkAction);
+  }
+  rmSync(alignmentOutput);
+  rmSync(developmentOutput);
+  rmSync(developmentEdit);
+});
+
+test("a question mentioning agreement sections cannot authorize development", async () => {
+  const next = { ...item, id: "ABC-20", rootId: "ABC-20" };
+  writeFileSync(itemPath, JSON.stringify(next));
+  writeFileSync(
+    alignmentOutput,
+    `请确认\n\n\`\`\`agent-autoloop\n${JSON.stringify({
+      ask: [
+        {
+          key: "issue-confirm",
+          title: "确认问题",
+          text: "范围、验收项和待验项需要调整吗？",
+          options: ["确认整份约定", "继续讨论"],
+        },
+      ],
+    })}\n\`\`\``,
+  );
+  const before = readFileSync(launchLog, "utf8")
+    .trim()
+    .split("\n")
+    .filter((line) => line === "development").length;
+  await source.event({
+    id: "question-only",
+    type: "issue.ready",
+    subject: next.id,
+    summary: "ready",
+    detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
+  });
+  for (let i = 0; i < 150; i++) {
+    await worker.tick();
+    if (
+      (await owner.state()).cards.some((c: { title: string }) => c.title === "请核对工作项和访问权限") &&
+      worker.entries().length === 0
+    )
+      break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(
+    (await owner.state()).cards.some((c: { title: string }) => c.title === "确认问题"),
+    false,
+  );
+  assert.equal(
+    readFileSync(launchLog, "utf8")
+      .trim()
+      .split("\n")
+      .filter((line) => line === "development").length,
+    before,
+  );
+  rmSync(alignmentOutput);
+});
+
+test("receiver recovers a moved task ref without running development twice", async () => {
+  const next = { ...item, id: "ABC-31", rootId: "ABC-31" };
+  writeFileSync(itemPath, JSON.stringify(next));
+  const title = "确认提交恢复需求";
+  writeFileSync(
+    alignmentOutput,
+    `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-confirm", title, text: "范围：恢复\n验收项：一次提交\n待验项：无", options: ["确认整份约定", "继续讨论"] }] })}\n\`\`\``,
+  );
+  writeFileSync(developmentOutput, "已完成开发");
+  writeFileSync(developmentEdit, "recovered edit");
+  const config = JSON.parse(readFileSync(configPath, "utf8"));
+  config.developmentCheck = [check];
+  writeFileSync(configPath, JSON.stringify(config));
+  await source.event({
+    id: "commit-recovery",
+    type: "issue.ready",
+    subject: next.id,
+    summary: "ready",
+    detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
+  });
+  for (let i = 0; i < 200; i++) {
+    await worker.tick();
+    if ((await owner.state()).cards.some((c: { title: string }) => c.title === title) && worker.entries().length === 0)
+      break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  const stateDir = join(repo, ".git", "issue-tracker-workspaces");
+  const routes = join(stateDir, "agreement-routes");
+  const routeName = readdirSync(routes).find(
+    (name) => JSON.parse(readFileSync(join(routes, name), "utf8")).title === title,
+  );
+  assert.ok(routeName);
+  const route = JSON.parse(readFileSync(join(routes, routeName), "utf8"));
+  const context = join(home, "commit-recovery-context.json");
+  writeFileSync(
+    context,
+    JSON.stringify({
+      events: [],
+      answers: [
+        {
+          card: 3100,
+          title,
+          options: ["确认整份约定", "继续讨论"],
+          choice: 0,
+          about: `${route.reference}\nissue-route:${routeName.replace(/\.json$/, "")}`,
+        },
+      ],
+    }),
+  );
+  const bin = join(home, "interrupt-bin");
+  mkdirSync(bin, { recursive: true });
+  const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+  const marker = join(home, "interrupt-update-ref");
+  writeFileSync(
+    join(bin, "git"),
+    `#!${process.execPath}\nimport {spawnSync} from 'node:child_process'; import {existsSync,rmSync} from 'node:fs'; const r=spawnSync(${JSON.stringify(realGit)},process.argv.slice(2),{stdio:'inherit',env:process.env}); if(r.status===0 && process.argv.includes('update-ref') && existsSync(${JSON.stringify(marker)})) {rmSync(${JSON.stringify(marker)}); process.kill(process.ppid,'SIGKILL');} process.exit(r.status ?? 1);`,
+    { mode: 0o700 },
+  );
+  const receiver = join(dirname(fileURLToPath(import.meta.url)), "../examples/recipes/issue-tracker/receive-run.ts");
+  const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, AGENT_AUTOLOOP_CONTEXT: context };
+  const worktree = join(home, "hasaki-worktree-ABC-31-avatar");
+  const before = execFileSync(realGit, ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
+  const originalRef = execFileSync(realGit, ["symbolic-ref", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
+  const originalTree = execFileSync(realGit, ["rev-parse", `${before}^{tree}`], {
+    cwd: worktree,
+    encoding: "utf8",
+  }).trim();
+  const advanced = execFileSync(
+    realGit,
+    [
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.invalid",
+      "commit-tree",
+      originalTree,
+      "-p",
+      before,
+      "-m",
+      "other writer",
+    ],
+    { cwd: worktree, encoding: "utf8" },
+  ).trim();
+  writeFileSync(developmentRefAction, JSON.stringify({ ref: originalRef, old: before, next: advanced }));
+  const changedDuringDevelopment = spawnSync(process.execPath, [receiver], { cwd: repo, env, encoding: "utf8" });
+  assert.match(changedDuringDevelopment.stderr, /Task ref changed/);
+  assert.doesNotMatch(changedDuringDevelopment.stdout, /已完成开发/);
+  assert.equal(execFileSync(realGit, ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), advanced);
+  rmSync(developmentRefAction);
+  execFileSync(realGit, ["update-ref", originalRef, before, advanced], { cwd: worktree });
+  writeFileSync(marker, "1");
+  const interrupted = spawnSync(process.execPath, [receiver], { cwd: repo, env, encoding: "utf8" });
+  assert.equal(interrupted.signal, "SIGKILL");
+  const committed = execFileSync(realGit, ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
+  assert.notEqual(committed, before);
+  const calls = readFileSync(launchLog, "utf8");
+  const ref = execFileSync(realGit, ["symbolic-ref", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
+  const tree = execFileSync(realGit, ["rev-parse", `${committed}^{tree}`], { cwd: worktree, encoding: "utf8" }).trim();
+  const unexpected = execFileSync(
+    realGit,
+    [
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.invalid",
+      "commit-tree",
+      tree,
+      "-p",
+      committed,
+      "-m",
+      "unexpected",
+    ],
+    { cwd: worktree, encoding: "utf8" },
+  ).trim();
+  execFileSync(realGit, ["update-ref", ref, unexpected, committed], { cwd: worktree });
+  const blocked = spawnSync(process.execPath, [receiver], { cwd: repo, env, encoding: "utf8" });
+  assert.match(blocked.stderr, /Task ref changed/);
+  assert.equal(readFileSync(launchLog, "utf8"), calls);
+  assert.equal(execFileSync(realGit, ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), unexpected);
+  execFileSync(realGit, ["update-ref", ref, committed, unexpected], { cwd: worktree });
+  const intentDir = join(stateDir, "commit-intents");
+  const intentPath = readdirSync(intentDir)
+    .map((name) => join(intentDir, name))
+    .find((path) => JSON.parse(readFileSync(path, "utf8")).commit === committed);
+  assert.ok(intentPath);
+  const originalIntent = JSON.parse(readFileSync(intentPath, "utf8"));
+  for (const change of [
+    { head: committed },
+    { tree: before },
+    { receipt: "没跑成：错误" },
+    { receipt: "另一个完成回执\n" },
+  ]) {
+    writeFileSync(intentPath, JSON.stringify({ ...originalIntent, ...change }));
+    const invalid = spawnSync(process.execPath, [receiver], { cwd: repo, env, encoding: "utf8" });
+    assert.doesNotMatch(invalid.stdout, /已完成开发/);
+    assert.equal(readFileSync(launchLog, "utf8"), calls);
+    assert.equal(execFileSync(realGit, ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), committed);
+    assert.notEqual(execFileSync(realGit, ["status", "--porcelain"], { cwd: worktree, encoding: "utf8" }), "");
+  }
+  writeFileSync(intentPath, JSON.stringify(originalIntent));
+  const currentAgreementPath = join(
+    stateDir,
+    `${createHash("sha256").update(next.id).digest("hex")}.agreement-current.json`,
+  );
+  const newerAgreement = "f".repeat(64);
+  writeFileSync(currentAgreementPath, newerAgreement);
+  const recovered = spawnSync(process.execPath, [receiver], { cwd: repo, env, encoding: "utf8" });
+  assert.equal(readFileSync(currentAgreementPath, "utf8"), newerAgreement);
+  assert.match(recovered.stdout, /已完成开发/);
+  assert.equal(readFileSync(launchLog, "utf8"), calls);
+  assert.equal(execFileSync(realGit, ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), committed);
+  assert.equal(execFileSync(realGit, ["status", "--porcelain"], { cwd: worktree, encoding: "utf8" }), "");
+  writeFileSync(intentPath, JSON.stringify({ ...originalIntent, tree: before }));
+  const invalidCached = spawnSync(process.execPath, [receiver], { cwd: repo, env, encoding: "utf8" });
+  assert.doesNotMatch(invalidCached.stdout, /已完成开发/);
+  assert.equal(readFileSync(launchLog, "utf8"), calls);
+  writeFileSync(intentPath, JSON.stringify(originalIntent));
+  const indirectRef = "refs/heads/indirect-task";
+  execFileSync(realGit, ["symbolic-ref", indirectRef, ref], { cwd: worktree });
+  execFileSync(realGit, ["symbolic-ref", "HEAD", indirectRef], { cwd: worktree });
+  const indirect = spawnSync(process.execPath, [receiver], { cwd: repo, env, encoding: "utf8" });
+  assert.doesNotMatch(indirect.stdout, /已完成开发/);
+  assert.equal(readFileSync(launchLog, "utf8"), calls);
+  execFileSync(realGit, ["symbolic-ref", "HEAD", ref], { cwd: worktree });
+  execFileSync(realGit, ["symbolic-ref", "--delete", indirectRef], { cwd: worktree });
+  rmSync(intentPath);
+  const missing = spawnSync(process.execPath, [receiver], { cwd: repo, env, encoding: "utf8" });
+  assert.doesNotMatch(missing.stdout, /已完成开发/);
+  assert.equal(readFileSync(launchLog, "utf8"), calls);
+  assert.equal(execFileSync(realGit, ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), committed);
+  writeFileSync(intentPath, JSON.stringify(originalIntent));
+  rmSync(alignmentOutput);
+  rmSync(developmentOutput);
+  rmSync(developmentEdit);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+});
+
+test("checked development survives a tracker outage before commit without rerunning", async () => {
+  const next = { ...item, id: "ABC-81", rootId: "ABC-81" };
+  const title = "确认核查后恢复";
+  writeFileSync(itemPath, JSON.stringify(next));
+  writeFileSync(
+    alignmentOutput,
+    `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-confirm", title, text: "范围：恢复\n验收项：一次提交\n待验项：无", options: ["确认整份约定", "继续讨论"] }] })}\n\`\`\``,
+  );
+  writeFileSync(developmentOutput, "已完成核查恢复");
+  writeFileSync(developmentEdit, "checked recovery");
+  const waitCard = async (name: string) => {
+    for (let i = 0; i < 200; i++) {
+      await worker.tick();
+      const card = (await owner.state()).cards.find(
+        (c: { title: string; state: string }) => c.title === name && c.state === "open",
+      );
+      if (card && worker.entries().length === 0) return card;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    throw new Error(`missing card: ${name}`);
+  };
+  let recoveryClaim: { run: number; token: string } | undefined;
+  try {
+    await source.event({
+      id: "checked-outage",
+      type: "issue.ready",
+      subject: next.id,
+      summary: "ready",
+      detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
+    });
+    const agreement = await waitCard(title);
+    writeFileSync(checkAction, JSON.stringify({ path: trackerDown, value: "down" }));
+    await owner.answer(agreement.id, { choice: 0 });
+    const recovery = await waitCard("请核对工作项和访问权限");
+    rmSync(checkAction, { force: true });
+    rmSync(trackerDown, { force: true });
+    writeFileSync(
+      alignmentOutput,
+      `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-confirm", title: "确认更新后的需求", text: "范围：新需求\n验收项：新验收\n待验项：无", options: ["确认整份约定", "继续讨论"] }] })}\n\`\`\``,
+    );
+    writeFileSync(
+      developmentOutput,
+      `需要确认\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ title: "新需求开发问题", text: "请选择", options: ["继续", "稍后"] }] })}\n\`\`\``,
+    );
+    await source.event({
+      id: "checked-recovery-new-agreement",
+      type: "issue.ready",
+      subject: next.id,
+      summary: "new agreement",
+      detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
+    });
+    const newer = await waitCard("确认更新后的需求");
+    await owner.answer(newer.id, { choice: 0 });
+    await waitCard("请核对工作项和访问权限");
+    const calls = readFileSync(launchLog, "utf8");
+    const worktree = join(home, "hasaki-worktree-ABC-81-avatar");
+    const before = execFileSync(realGit, ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
+    const ref = execFileSync(realGit, ["symbolic-ref", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
+    const context = join(home, "checked-recovery-context.json");
+    await owner.answer(recovery.id, { choice: 0 });
+    const job = hub.claimNext("receiver", "checked-recovery-claim", Date.now());
+    assert.ok(job);
+    recoveryClaim = job;
+    writeFileSync(context, JSON.stringify(job.context));
+    const receiver = join(dirname(fileURLToPath(import.meta.url)), "../examples/recipes/issue-tracker/receive-run.ts");
+    const attempt = (run: number) =>
+      spawnSync(process.execPath, [receiver], {
+        cwd: repo,
+        env: { ...process.env, AGENT_AUTOLOOP_CONTEXT: context, AGENT_AUTOLOOP_RUN: String(run) },
+        encoding: "utf8",
+      });
+    writeFileSync(join(worktree, "file"), "stale workspace");
+    const staleWorkspace = attempt(800001);
+    assert.match(staleWorkspace.stderr, /Checked content changed/);
+    assert.doesNotMatch(staleWorkspace.stdout, /已完成核查恢复/);
+    assert.equal(execFileSync(realGit, ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), before);
+    writeFileSync(join(worktree, "file"), "checked recovery");
+    const other = execFileSync(
+      realGit,
+      [
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit-tree",
+        `${before}^{tree}`,
+        "-p",
+        before,
+        "-m",
+        "other",
+      ],
+      { cwd: worktree, encoding: "utf8" },
+    ).trim();
+    execFileSync(realGit, ["update-ref", ref, other, before], { cwd: worktree });
+    const staleRef = attempt(800002);
+    assert.match(staleRef.stderr, /Task ref changed/);
+    assert.doesNotMatch(staleRef.stdout, /已完成核查恢复/);
+    assert.equal(execFileSync(realGit, ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), other);
+    execFileSync(realGit, ["update-ref", ref, before, other], { cwd: worktree });
+    assert.equal(readFileSync(launchLog, "utf8"), calls);
+    const currentAgreementPath = join(
+      repo,
+      ".git",
+      "issue-tracker-workspaces",
+      `${createHash("sha256").update(next.id).digest("hex")}.agreement-current.json`,
+    );
+    const newerAgreement = readFileSync(currentAgreementPath, "utf8");
+    const intentDir = join(repo, ".git", "issue-tracker-workspaces", "commit-intents");
+    const intentPath = readdirSync(intentDir)
+      .map((name) => join(intentDir, name))
+      .find((path) => JSON.parse(readFileSync(path, "utf8")).itemId === next.id);
+    assert.ok(intentPath);
+    const savedIntent = readFileSync(intentPath);
+    const oldAgreement = JSON.parse(savedIntent.toString()).agreement;
+    assert.notEqual(newerAgreement, oldAgreement);
+    const superseded = attempt(job.run);
+    assert.doesNotMatch(superseded.stdout, /已完成核查恢复/);
+    assert.equal(execFileSync(realGit, ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), before);
+    writeFileSync(currentAgreementPath, oldAgreement);
+    const completed = attempt(job.run);
+    assert.match(completed.stdout, /已完成核查恢复/);
+    const cmuxCalls: string[][] = JSON.parse(readFileSync(cmuxState, "utf8")).calls;
+    assert.ok(
+      cmuxCalls.some(
+        (args) =>
+          args.includes("rename-workspace") && args.some((arg) => arg.includes("ABC-81") && arg.includes("已完成")),
+      ),
+    );
+    assert.match(readFileSync(desktopLog, "utf8"), /ABC-81.*本地提交完成/);
+    const completion = resultFrom(readMessage(completed.stdout), {});
+    assert.equal(completion.problem, undefined);
+    const stateDir = join(repo, ".git", "issue-tracker-workspaces");
+    const receiptKey = createHash("sha256").update(`issue-receiver-run:${job.run}`).digest("hex");
+    const inventory = JSON.parse(readFileSync(join(stateDir, "receipts", `${receiptKey}.txt.inputs`), "utf8"));
+    assert.ok(inventory.answers.includes(recovery.id));
+    const now = Date.now();
+    await source.event({
+      id: "checked-recovery-queued",
+      type: "issue.ready",
+      subject: next.id,
+      summary: "queued",
+      detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
+    });
+    hub.finish(job.run, job.token, { outcome: "failed", error: "lost receiver result" }, now);
+    recoveryClaim = undefined;
+    const retry = hub.claimNext("receiver", "checked-recovery-retry", now + 301_000);
+    assert.ok(retry);
+    recoveryClaim = retry;
+    assert.equal(retry.run, job.run);
+    writeFileSync(context, JSON.stringify(retry.context));
+    const replay = attempt(retry.run);
+    const replayResult = resultFrom(readMessage(replay.stdout), {});
+    assert.equal(replayResult.result.outcome, "done", replay.stderr);
+    assert.match(replay.stdout, /已完成核查恢复/);
+    assert.ok(replayResult.result.later?.some((timer) => timer.key.startsWith("issue-pending:")));
+    rmSync(intentPath);
+    try {
+      const missingJournal = attempt(retry.run);
+      assert.doesNotMatch(missingJournal.stdout, /已完成核查恢复/);
+    } finally {
+      writeFileSync(intentPath, savedIntent);
+    }
+    hub.finish(retry.run, retry.token, replayResult.result, now + 301_000);
+    recoveryClaim = undefined;
+    assert.equal(readFileSync(launchLog, "utf8"), calls);
+    assert.match(
+      execFileSync(realGit, ["log", "-1", "--format=%s"], { cwd: worktree, encoding: "utf8" }),
+      /Complete ABC-81/,
+    );
+  } finally {
+    if (recoveryClaim) hub.finish(recoveryClaim.run, recoveryClaim.token, { outcome: "cancelled" });
+    for (const path of [checkAction, trackerDown, alignmentOutput, developmentOutput, developmentEdit])
+      rmSync(path, { force: true });
+  }
+});
+
+test("failed development retries with the same route and session", async () => {
+  const next = { ...item, id: "ABC-82", rootId: "ABC-82" };
+  const title = "确认失败后重试";
+  writeFileSync(itemPath, JSON.stringify(next));
+  writeFileSync(
+    alignmentOutput,
+    `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-confirm", title, text: "范围：重试\n验收项：一次提交\n待验项：无", options: ["确认整份约定", "继续讨论"] }] })}\n\`\`\``,
+  );
+  writeFileSync(developmentOutput, "没跑成：临时失败");
+  writeFileSync(developmentEdit, "retry development");
+  let claimed: { run: number; token: string } | undefined;
+  try {
+    await source.event({
+      id: "failed-development",
+      type: "issue.ready",
+      subject: next.id,
+      summary: "ready",
+      detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
+    });
+    let agreement;
+    for (let i = 0; i < 200; i++) {
+      await worker.tick();
+      agreement = (await owner.state()).cards.find(
+        (c: { title: string; state: string }) => c.title === title && c.state === "open",
+      );
+      if (agreement && worker.entries().length === 0) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok(agreement);
+    await owner.answer(agreement.id, { choice: 0 });
+    const now = Date.now();
+    const first = hub.claimNext("receiver", "failed-development-first", now);
+    assert.ok(first);
+    claimed = first;
+    const context = join(home, "failed-development-context.json");
+    const receiver = join(dirname(fileURLToPath(import.meta.url)), "../examples/recipes/issue-tracker/receive-run.ts");
+    const run = (job: typeof first) => {
+      writeFileSync(context, JSON.stringify(job.context));
+      return spawnSync(process.execPath, [receiver], {
+        cwd: repo,
+        env: { ...process.env, AGENT_AUTOLOOP_CONTEXT: context, AGENT_AUTOLOOP_RUN: String(job.run) },
+        encoding: "utf8",
+      });
+    };
+    const failed = resultFrom(readMessage(run(first).stdout), {});
+    assert.equal(failed.result.outcome, "failed");
+    hub.finish(first.run, first.token, failed.result, now);
+    claimed = undefined;
+    writeFileSync(developmentOutput, "已完成失败重试");
+    const retry = hub.claimNext("receiver", "failed-development-retry", now + 301_000);
+    assert.ok(retry);
+    claimed = retry;
+    const completed = resultFrom(readMessage(run(retry).stdout), {});
+    assert.equal(completed.result.outcome, "done");
+    assert.match(completed.result.summary ?? "", /已完成失败重试/);
+    const sessions = readFileSync(piLog, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as string[])
+      .filter((args) => args.includes("/ship-logic"))
+      .slice(-2)
+      .map((args) => args[args.indexOf("--session-id") + 1]);
+    assert.equal(sessions.length, 2);
+    assert.equal(sessions[0], sessions[1]);
+    hub.finish(retry.run, retry.token, completed.result, now + 301_000);
+    claimed = undefined;
+  } finally {
+    if (claimed) hub.finish(claimed.run, claimed.token, { outcome: "cancelled" });
+    for (const path of [alignmentOutput, developmentOutput, developmentEdit]) rmSync(path, { force: true });
+  }
+});
+
+for (const bundle of [false, true])
+  test(`cached non-commit receipt keeps merged answer and dispatch reachable${bundle ? " through a relay" : ""}`, async () => {
+    const next = { ...item, id: bundle ? "ABC-93-relay" : "ABC-93", rootId: bundle ? "ABC-93-relay" : "ABC-93" };
+    const title = bundle ? "确认缓存重试需求 relay" : "确认缓存重试需求";
+    const followUpTitle = bundle ? "缓存重试补充说明 relay" : "缓存重试补充说明";
+    writeFileSync(itemPath, JSON.stringify(next));
+    writeFileSync(
+      alignmentOutput,
+      `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({
+        ...(bundle
+          ? { later: Array.from({ length: 9 }, (_, index) => ({ key: `retry-operation-${index}`, cancel: true })) }
+          : {}),
+        ask: [
+          { title, text: "范围：缓存", options: ["确认整份约定", "继续讨论"] },
+          { title: followUpTitle, text: "补充说明", options: ["继续", "稍后"] },
+        ],
+      })}\n\`\`\``,
+    );
+    writeFileSync(
+      developmentOutput,
+      `需要确认开发细节\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ title: "缓存开发问题", text: "请选择", options: ["继续", "稍后"] }] })}\n\`\`\``,
+    );
+    const receiver = join(dirname(fileURLToPath(import.meta.url)), "../examples/recipes/issue-tracker/receive-run.ts");
+    const context = join(home, "receipt-retry-context.json");
+    const run = (job: { run: number; context: unknown }) => {
+      writeFileSync(context, JSON.stringify(job.context));
+      return spawnSync(process.execPath, [receiver], {
+        cwd: repo,
+        env: { ...process.env, AGENT_AUTOLOOP_CONTEXT: context, AGENT_AUTOLOOP_RUN: String(job.run) },
+        encoding: "utf8",
+      });
+    };
+    let claimed: { run: number; token: string } | undefined;
+    try {
+      await source.event({
+        id: bundle ? "receipt-original-relay" : "receipt-original",
+        type: "issue.ready",
+        subject: next.id,
+        summary: "ready",
+        detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
+      });
+      await source.event({
+        id: bundle ? "receipt-timer-pending-relay" : "receipt-timer-pending",
+        type: "issue.ready",
+        subject: next.id,
+        summary: "pending",
+        detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
+      });
+      if (bundle)
+        await source.event({
+          id: "receipt-timer-pending-two",
+          type: "issue.ready",
+          subject: next.id,
+          summary: "pending two",
+          detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
+        });
+      const now = Date.now();
+      const initial = hub.claimNext("receiver", "receipt-initial", now);
+      assert.ok(initial);
+      claimed = initial;
+      const initialOutput = run(initial);
+      const initialReceipt = resultFrom(readMessage(initialOutput.stdout), {});
+      assert.equal(initialReceipt.problem, undefined, initialOutput.stderr);
+      assert.ok(initialReceipt.result.later?.some((timer) => timer.key.startsWith("issue-pending:")));
+      for (const timer of initialReceipt.result.later ?? []) {
+        if (timer.key.startsWith("issue-pending:") && "at" in timer) timer.at = new Date(now + 30_000).toISOString();
+      }
+      hub.finish(initial.run, initial.token, initialReceipt.result, now);
+      claimed = undefined;
+      const agreement = (await owner.state()).cards.find(
+        (c: { title: string; state: string }) => c.title === title && c.state === "open",
+      );
+      assert.ok(agreement);
+      await owner.answer(agreement.id, { choice: 0 });
+      const first = hub.claimNext("receiver", "receipt-first", now + 10_000);
+      assert.ok(first);
+      claimed = first;
+      const completed = run(first);
+      assert.equal(completed.status, 0, completed.stderr);
+      assert.equal(resultFrom(readMessage(completed.stdout), {}).result.outcome, "done");
+      const calls = readFileSync(launchLog, "utf8");
+      const worktree = join(home, `hasaki-worktree-${next.id}-avatar`);
+      const head = execFileSync(realGit, ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
+      const followUp = (await owner.state()).cards.find((card: { title: string }) => card.title === followUpTitle);
+      assert.ok(followUp);
+      await owner.answer(followUp.id, { choice: 0, text: "缓存重试的原始回答" });
+      await source.event({
+        id: bundle ? "receipt-queued-relay" : "receipt-queued",
+        type: "issue.ready",
+        subject: next.id,
+        summary: "queued",
+        detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
+      });
+      hub.tick(now + 40_000);
+      hub.finish(first.run, first.token, { outcome: "failed", error: "lost receiver result" }, now + 40_000);
+      claimed = undefined;
+      const retry = hub.claimNext("receiver", "receipt-retry", now + 341_000);
+      assert.ok(retry);
+      claimed = retry;
+      assert.equal(retry.run, first.run);
+      assert.ok(retry.context.answers.some((answer) => answer.card === followUp.id));
+      assert.ok(
+        retry.context.events.some((event) => event.id === (bundle ? "receipt-queued-relay" : "receipt-queued")),
+      );
+      assert.ok(retry.context.timers.some((timer) => timer.key.startsWith("issue-pending:")));
+      const replay = run(retry);
+      assert.equal(replay.status, 0, replay.stderr);
+      const receipt = resultFrom(readMessage(replay.stdout), {});
+      assert.equal(receipt.problem, undefined);
+      assert.equal(receipt.result.outcome, "done", `${replay.stderr} ${JSON.stringify(retry.context.events)}`);
+      assert.equal(readFileSync(launchLog, "utf8"), calls);
+      assert.equal(execFileSync(realGit, ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), head);
+      const repeated = run(retry);
+      assert.equal(resultFrom(readMessage(repeated.stdout), {}).result.outcome, "done", repeated.stderr);
+      const inventoryPath = join(
+        repo,
+        ".git",
+        "issue-tracker-workspaces",
+        "receipts",
+        `${createHash("sha256").update(`issue-receiver-run:${retry.run}`).digest("hex")}.txt.inputs`,
+      );
+      const inventory = readFileSync(inventoryPath);
+      rmSync(inventoryPath);
+      const legacy = run(retry);
+      assert.equal(resultFrom(readMessage(legacy.stdout), {}).result.outcome, "failed", legacy.stderr);
+      writeFileSync(inventoryPath, inventory);
+      hub.finish(retry.run, retry.token, { outcome: "failed", error: "lost retry result" }, now + 341_000);
+      claimed = undefined;
+      const retryAgain = hub.claimNext("receiver", "receipt-retry-again", now + 942_000);
+      assert.ok(retryAgain);
+      claimed = retryAgain;
+      const replayAgain = resultFrom(readMessage(run(retryAgain).stdout), {});
+      assert.equal(replayAgain.problem, undefined);
+      assert.deepEqual(
+        replayAgain.result.later?.map((timer) => ({
+          key: timer.key,
+          about: "about" in timer ? timer.about : undefined,
+        })),
+        receipt.result.later?.map((timer) => ({ key: timer.key, about: "about" in timer ? timer.about : undefined })),
+      );
+      hub.finish(retryAgain.run, retryAgain.token, replayAgain.result, now + 942_000);
+      claimed = undefined;
+      const processed: string[] = [];
+      const answers: string[] = [];
+      let pendingProcessed = 0;
+      let secondPendingProcessed = 0;
+      const digest = createHash("sha256").update(next.id).digest("hex");
+      for (let i = 0; i < 12; i++) {
+        const at = now + 943_000 + i * 1000;
+        hub.tick(at);
+        const pending = hub.claimNext("receiver", `receipt-pending-${i}`, at);
+        if (!pending) break;
+        claimed = pending;
+        const before = readFileSync(launchLog, "utf8");
+        const continued = run(pending);
+        assert.equal(continued.status, 0, continued.stderr);
+        const materials = JSON.parse(
+          readFileSync(join(repo, ".git", "issue-tracker-workspaces", `${digest}.materials.json`), "utf8"),
+        );
+        if (readFileSync(launchLog, "utf8") !== before) {
+          processed.push(
+            ...materials.events
+              .filter((event: { id: string }) => event.id === (bundle ? "receipt-queued-relay" : "receipt-queued"))
+              .map((event: { id: string }) => event.id),
+          );
+          pendingProcessed += materials.events.filter(
+            (event: { id: string }) => event.id === (bundle ? "receipt-timer-pending-relay" : "receipt-timer-pending"),
+          ).length;
+          secondPendingProcessed += materials.events.filter(
+            (event: { id: string }) => event.id === "receipt-timer-pending-two",
+          ).length;
+          for (const answer of materials.answers) if (answer.card === followUp.id) answers.push(answer.text);
+        }
+        const result = resultFrom(readMessage(continued.stdout), {});
+        assert.equal(result.problem, undefined);
+        hub.finish(pending.run, pending.token, result.result, at);
+        claimed = undefined;
+      }
+      assert.deepEqual(processed, [bundle ? "receipt-queued-relay" : "receipt-queued"]);
+      assert.equal(pendingProcessed, 1);
+      assert.equal(secondPendingProcessed, bundle ? 1 : 0);
+      assert.deepEqual(answers, ["缓存重试的原始回答"]);
+    } finally {
+      if (claimed) hub.finish(claimed.run, claimed.token, { outcome: "cancelled" });
+      rmSync(alignmentOutput, { force: true });
+      rmSync(developmentOutput, { force: true });
+    }
+  });
+
+test("hub retry preserves a queued dispatch after the receiver is killed during commit", async () => {
+  const next = { ...item, id: "ABC-34", rootId: "ABC-34" };
+  const title = "确认重试提交恢复需求";
+  const followUpTitle = "补充重试说明";
+  writeFileSync(itemPath, JSON.stringify(next));
+  writeFileSync(
+    alignmentOutput,
+    `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({
+      ask: [
+        {
+          key: "issue-confirm",
+          title,
+          text: "范围：恢复\n验收项：一次提交\n待验项：无",
+          options: ["确认整份约定", "继续讨论"],
+        },
+        { title: followUpTitle, text: "补充说明", options: ["继续", "稍后"] },
+      ],
+    })}\n\`\`\``,
+  );
+  writeFileSync(developmentOutput, "已完成重试开发");
+  writeFileSync(developmentEdit, "retry edit");
+  const receiver = join(dirname(fileURLToPath(import.meta.url)), "../examples/recipes/issue-tracker/receive-run.ts");
+  const bin = join(home, "retry-interrupt-bin");
+  const marker = join(home, "retry-interrupt");
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(
+    join(bin, "git"),
+    `#!${process.execPath}\nimport {spawnSync} from 'node:child_process'; import {existsSync,rmSync} from 'node:fs'; const r=spawnSync(${JSON.stringify(realGit)},process.argv.slice(2),{stdio:'inherit',env:process.env}); if(r.status===0 && process.argv.includes('update-ref') && existsSync(${JSON.stringify(marker)})) {rmSync(${JSON.stringify(marker)}); process.kill(process.ppid,'SIGKILL');} process.exit(r.status ?? 1);`,
+    { mode: 0o700 },
+  );
+  const context = join(home, "retry-context.json");
+  const run = (job: { run: number; context: unknown }, interrupt: boolean) => {
+    writeFileSync(context, JSON.stringify(job.context));
+    return spawnSync(process.execPath, [receiver], {
+      cwd: repo,
+      env: {
+        ...process.env,
+        PATH: `${interrupt ? bin : recoveryBin}:${process.env.PATH}`,
+        AGENT_AUTOLOOP_CONTEXT: context,
+        AGENT_AUTOLOOP_RUN: String(job.run),
+      },
+      encoding: "utf8",
+    });
+  };
+  let claimed: { run: number; token: string } | undefined;
+  try {
+    await source.event({
+      id: "retry-original",
+      type: "issue.ready",
+      subject: next.id,
+      summary: "ready",
+      detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
+    });
+    let agreement;
+    for (let i = 0; i < 200; i++) {
+      await worker.tick();
+      agreement = (await owner.state()).cards.find(
+        (c: { title: string; state: string }) => c.title === title && c.state === "open",
+      );
+      if (agreement && worker.entries().length === 0) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok(agreement);
+    await owner.answer(agreement.id, { choice: 0 });
+    const now = Date.now();
+    const first = hub.claimNext("receiver", "retry-original-claim", now);
+    assert.ok(first);
+    claimed = first;
+    writeFileSync(marker, "1");
+    assert.equal(run(first, true).signal, "SIGKILL");
+    const worktree = join(home, "hasaki-worktree-ABC-34-avatar");
+    const committed = execFileSync(realGit, ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
+    const calls = readFileSync(launchLog, "utf8");
+    const followUp = (await owner.state()).cards.find((card: { title: string }) => card.title === followUpTitle);
+    assert.ok(followUp);
+    await owner.answer(followUp.id, { choice: 0, text: "重试合入的原始回答" });
+    await source.event({
+      id: "retry-queued",
+      type: "issue.ready",
+      subject: next.id,
+      summary: "queued",
+      detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
+    });
+    hub.finish(first.run, first.token, { outcome: "failed", error: "receiver killed" }, now);
+    claimed = undefined;
+    const retry = hub.claimNext("receiver", "retry-second-claim", now + 301_000);
+    assert.ok(retry);
+    claimed = retry;
+    assert.equal(retry.run, first.run);
+    assert.ok(retry.context.events.some((event) => event.id === "retry-queued"));
+    assert.ok(retry.context.answers.some((answer) => answer.card === followUp.id));
+    writeFileSync(trackerDown, "1");
+    const blocked = run(retry, false);
+    assert.equal(blocked.status, 0);
+    const blockedReceipt = resultFrom(readMessage(blocked.stdout), {});
+    assert.equal(blockedReceipt.problem, undefined);
+    const card = blockedReceipt.result.ask?.[0];
+    assert.ok(card);
+    const secondEvent = { ...retry.context.events.find((event) => event.id === "retry-queued"), id: "retry-queued-2" };
+    const open = [{ title: card.title }];
+    for (const event of [secondEvent, secondEvent]) {
+      const repeated = run({ ...retry, context: { ...retry.context, events: [event], open } }, false);
+      assert.equal(repeated.status, 0);
+      assert.equal(resultFrom(readMessage(repeated.stdout), {}).problem, undefined);
+    }
+    rmSync(trackerDown, { force: true });
+    const recovery = run(
+      {
+        run: retry.run + 1000000,
+        context: { ...retry.context, events: [], open: [], answers: [{ ...card, card: 987654, choice: 0 }] },
+      },
+      false,
+    );
+    assert.equal(recovery.status, 0);
+    const recoveryReceipt = resultFrom(readMessage(recovery.stdout), {});
+    assert.equal(recoveryReceipt.problem, undefined);
+    const timers = recoveryReceipt.result.later ?? [];
+    assert.ok(timers.length >= 2);
+    assert.equal(new Set(timers.map((timer) => timer.key)).size, timers.length);
+    assert.equal(execFileSync(realGit, ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), committed);
+    assert.equal(
+      readFileSync(launchLog, "utf8")
+        .split("\n")
+        .filter((line) => line === "development").length,
+      calls.split("\n").filter((line) => line === "development").length,
+    );
+    assert.match(recovery.stdout, /已完成重试开发/);
+    hub.finish(retry.run, retry.token, recoveryReceipt.result, now + 301_000);
+    claimed = undefined;
+    const processed: string[] = [];
+    const answers: string[] = [];
+    const digest = createHash("sha256").update(next.id).digest("hex");
+    for (let i = 0; i < 5; i++) {
+      const at = now + 302_000 + i * 1000;
+      hub.tick(at);
+      const continuation = hub.claimNext("receiver", `retry-pending-claim-${i}`, at);
+      if (!continuation) break;
+      claimed = continuation;
+      const continued = run(continuation, false);
+      assert.equal(continued.status, 0, continued.stderr);
+      const materials = JSON.parse(
+        readFileSync(join(repo, ".git", "issue-tracker-workspaces", `${digest}.materials.json`), "utf8"),
+      );
+      processed.push(
+        ...materials.events
+          .filter(
+            (event: { source: string; type: string; id: string }) =>
+              event.source === "issue-tracker" && event.type === "issue.ready" && event.id !== "retry-original",
+          )
+          .map((event: { id: string }) => event.id),
+      );
+      for (const answer of materials.answers) if (answer.card === followUp.id) answers.push(answer.text);
+      const receipt = resultFrom(readMessage(continued.stdout), {});
+      assert.equal(receipt.problem, undefined);
+      hub.finish(continuation.run, continuation.token, receipt.result, at);
+      claimed = undefined;
+    }
+    assert.deepEqual(processed.sort(), ["retry-queued", "retry-queued-2"]);
+    assert.deepEqual(answers, ["重试合入的原始回答"]);
+  } finally {
+    if (claimed) hub.finish(claimed.run, claimed.token, { outcome: "cancelled" });
+    rmSync(trackerDown, { force: true });
+    rmSync(marker, { force: true });
+    rmSync(alignmentOutput, { force: true });
+    rmSync(developmentOutput, { force: true });
+    rmSync(developmentEdit, { force: true });
+  }
+  await new Promise((resolve) => setTimeout(resolve, 20));
+});
+
+test("a recovery card continues the original commit after the task ref moves", async () => {
+  const next = { ...item, id: "ABC-32", rootId: "ABC-32" };
+  const title = "确认跨轮提交恢复需求";
+  writeFileSync(itemPath, JSON.stringify(next));
+  writeFileSync(
+    alignmentOutput,
+    `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-confirm", title, text: "范围：恢复\n验收项：一次提交\n待验项：无", options: ["确认整份约定", "继续讨论"] }] })}\n\`\`\``,
+  );
+  writeFileSync(developmentOutput, "已完成跨轮开发");
+  writeFileSync(developmentEdit, "cross-turn edit");
+  const config = JSON.parse(readFileSync(configPath, "utf8"));
+  config.developmentCheck = [check];
+  writeFileSync(configPath, JSON.stringify(config));
+  const waitForCard = async (cardTitle: string) => {
+    for (let i = 0; i < 200; i++) {
+      await worker.tick();
+      const card = (await owner.state()).cards.find(
+        (c: { title: string; state: string }) => c.title === cardTitle && c.state === "open",
+      );
+      if (card && worker.entries().length === 0) return card;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    throw new Error(`missing card: ${cardTitle}`);
+  };
+  await source.event({
+    id: "cross-turn-recovery",
+    type: "issue.ready",
+    subject: next.id,
+    summary: "ready",
+    detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
+  });
+  const agreement = await waitForCard(title);
+  const worktree = join(home, "hasaki-worktree-ABC-32-avatar");
+  const before = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
+  writeFileSync(recoveryMarker, "1");
+  try {
+    const executionsBefore = readFileSync(launchLog, "utf8")
+      .split("\n")
+      .filter((line) => line === "development").length;
+    await owner.answer(agreement.id, { choice: 0 });
+    const recovery = await waitForCard("请核对工作项和访问权限");
+    await owner.answer(recovery.id, { choice: 1 });
+    const deferred = await waitForCard("请核对工作项和访问权限");
+    assert.notEqual(deferred.id, recovery.id);
+    const committed = execFileSync(realGit, ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
+    assert.notEqual(committed, before);
+    const ref = execFileSync(realGit, ["symbolic-ref", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
+    const tree = execFileSync(realGit, ["rev-parse", `${committed}^{tree}`], {
+      cwd: worktree,
+      encoding: "utf8",
+    }).trim();
+    const unexpected = execFileSync(
+      realGit,
+      [
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit-tree",
+        tree,
+        "-p",
+        committed,
+        "-m",
+        "unexpected",
+      ],
+      { cwd: worktree, encoding: "utf8" },
+    ).trim();
+    execFileSync(realGit, ["update-ref", ref, unexpected, committed], { cwd: worktree });
+    await owner.answer(deferred.id, { choice: 0 });
+    const blocked = await waitForCard("请核对工作项和访问权限");
+    assert.notEqual(blocked.id, deferred.id);
+    assert.equal(execFileSync(realGit, ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), unexpected);
+    assert.equal(
+      readFileSync(launchLog, "utf8")
+        .split("\n")
+        .filter((line) => line === "development").length,
+      executionsBefore + 1,
+    );
+    execFileSync(realGit, ["update-ref", ref, committed, unexpected], { cwd: worktree });
+    await owner.answer(blocked.id, { choice: 0 });
+    for (let i = 0; i < 200; i++) {
+      await worker.tick();
+      if (
+        (await owner.state()).runs.some((run: { summary?: string }) => run.summary === "已完成跨轮开发") &&
+        worker.entries().length === 0
+      )
+        break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok((await owner.state()).runs.some((run: { summary?: string }) => run.summary === "已完成跨轮开发"));
+    assert.equal(
+      readFileSync(launchLog, "utf8")
+        .split("\n")
+        .filter((line) => line === "development").length,
+      executionsBefore + 1,
+    );
+    assert.equal(execFileSync(realGit, ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), committed);
+    assert.equal(
+      execFileSync(realGit, ["rev-list", "--count", `${before}..HEAD`], { cwd: worktree, encoding: "utf8" }).trim(),
+      "1",
+    );
+    assert.equal(execFileSync(realGit, ["status", "--porcelain"], { cwd: worktree, encoding: "utf8" }), "");
+  } finally {
+    rmSync(recoveryMarker, { force: true });
+    rmSync(alignmentOutput);
+    rmSync(developmentOutput);
+    rmSync(developmentEdit);
+  }
+});
+
+test("distinct dispatches keep separate recovery cards and resume after a shared outage", async () => {
+  const next = { ...item, id: "ABC-96", rootId: "ABC-96" };
+  const receiver = join(dirname(fileURLToPath(import.meta.url)), "../examples/recipes/issue-tracker/receive-run.ts");
+  const contextPath = join(home, "distinct-recovery-context.json");
+  const now = Date.now() + 10_000;
+  const run = (job: { run: number; context: unknown }) => {
+    writeFileSync(contextPath, JSON.stringify(job.context));
+    const child = spawnSync(process.execPath, [receiver], {
+      cwd: repo,
+      encoding: "utf8",
+      env: { ...process.env, AGENT_AUTOLOOP_CONTEXT: contextPath, AGENT_AUTOLOOP_RUN: String(job.run) },
+    });
+    assert.equal(child.status, 0, child.stderr);
+    const parsed = resultFrom(readMessage(child.stdout), {});
+    assert.equal(parsed.problem, undefined, child.stderr);
+    assert.ok(
+      !parsed.result.ask?.some((ask) => ask.title === "请核对工作项和访问权限") || existsSync(trackerDown),
+      child.stderr,
+    );
+    return parsed.result;
+  };
+  let claimed: { run: number; token: string } | undefined;
+  try {
+    writeFileSync(itemPath, JSON.stringify(next));
+    const existingCards = new Set((await owner.state()).cards.map((card: { id: number }) => card.id));
+    writeFileSync(trackerDown, "down");
+    const dispatched = new Map<string, unknown>();
+    for (const id of ["distinct-outage-one", "distinct-outage-two"]) {
+      await source.event({
+        id,
+        type: "issue.ready",
+        subject: next.id,
+        summary: "ready",
+        detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [], marker: id }),
+      });
+      const job = hub.claimNext("receiver", `claim-${id}`, now);
+      assert.ok(job);
+      dispatched.set(
+        id,
+        job.context.events.find((event) => event.id === id),
+      );
+      claimed = job;
+      const receipt = run(job);
+      assert.equal(receipt.outcome, "done");
+      hub.finish(job.run, job.token, receipt, now);
+      claimed = undefined;
+    }
+    const cards = (await owner.state()).cards.filter(
+      (card: { id: number; title: string; state: string }) =>
+        !existingCards.has(card.id) && card.title === "请核对工作项和访问权限" && card.state === "open",
+    );
+    assert.equal(cards.length, 2, "each saved dispatch needs its own recovery card");
+    await owner.answer(cards[0].id, { choice: 0 });
+    await owner.answer(cards[1].id, { choice: 0 });
+    rmSync(trackerDown);
+    writeFileSync(alignmentOutput, "完成");
+    const first = hub.claimNext("receiver", "distinct-recovery-merged", now + 1000);
+    assert.ok(first);
+    claimed = first;
+    assert.equal(first.context.answers.length, 2);
+    let receipt = run(first);
+    assert.equal(receipt.outcome, "done");
+    const materialsPath = join(
+      repo,
+      ".git",
+      "issue-tracker-workspaces",
+      `${createHash("sha256").update(next.id).digest("hex")}.materials.json`,
+    );
+    const seen = () => {
+      const materials = JSON.parse(readFileSync(materialsPath, "utf8"));
+      const event = materials.events.find((entry: { type: string }) => entry.type === "issue.ready");
+      const answer = materials.answers.find((entry: { card: number }) =>
+        cards.some((card: { id: number }) => card.id === entry.card),
+      );
+      const id: string = event.id;
+      const card: number = answer.card;
+      assert.deepEqual(event, dispatched.get(id));
+      assert.deepEqual(
+        answer,
+        first.context.answers.find((entry) => entry.card === card),
+      );
+      return { id, card };
+    };
+    const processed = [seen()];
+    hub.finish(first.run, first.token, receipt, now + 1000);
+    claimed = undefined;
+    assert.ok(receipt.later?.some((timer) => timer.key.startsWith("issue-pending:")));
+    hub.tick(now + 5000);
+    const second = hub.claimNext("receiver", "distinct-recovery-deferred", now + 5000);
+    assert.ok(second);
+    claimed = second;
+    receipt = run(second);
+    assert.equal(receipt.outcome, "done");
+    assert.ok(!receipt.ask?.some((ask) => ask.title === "请核对工作项和访问权限"), JSON.stringify(receipt));
+    processed.push(seen());
+    assert.deepEqual(processed.map((entry) => entry.id).sort(), ["distinct-outage-one", "distinct-outage-two"]);
+    assert.deepEqual(processed.map((entry) => entry.card).sort(), cards.map((card: { id: number }) => card.id).sort());
+    hub.finish(second.run, second.token, receipt, now + 5000);
+    claimed = undefined;
+  } finally {
+    if (claimed) hub.finish(claimed.run, claimed.token, { outcome: "cancelled" });
+    writeFileSync(itemPath, JSON.stringify(item));
+    for (const path of [trackerDown, alignmentOutput, cmuxState, piLog, launchLog]) rmSync(path, { force: true });
+  }
+});
+
+test("outage card retains separate development answers through deferral", async () => {
+  const next = { ...item, id: "ABC-33", rootId: "ABC-33" };
+  writeFileSync(itemPath, JSON.stringify(next));
+  writeFileSync(
+    alignmentOutput,
+    `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-confirm", title: "确认多答复需求", text: "范围：恢复\n验收项：保留回答\n待验项：无", options: ["确认整份约定", "继续讨论"] }] })}\n\`\`\``,
+  );
+  writeFileSync(
+    developmentOutput,
+    `需要确认\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: ["开发问题一", "开发问题二"].map((title) => ({ title, text: "请选择", options: ["继续", "稍后"] })) })}\n\`\`\``,
+  );
+  const waitForCard = async (title: string) => {
+    for (let i = 0; i < 200; i++) {
+      await worker.tick();
+      const card = (await owner.state()).cards.find(
+        (c: { title: string; state: string }) => c.title === title && c.state === "open",
+      );
+      if (card && worker.entries().length === 0) return card;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    throw new Error(`missing card: ${title}`);
+  };
+  try {
+    await source.event({
+      id: "multiple-outage-answers",
+      type: "issue.ready",
+      subject: next.id,
+      summary: "ready",
+      detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
+    });
+    const agreement = await waitForCard("确认多答复需求");
+    await owner.answer(agreement.id, { choice: 0 });
+    const first = await waitForCard("开发问题一");
+    const second = await waitForCard("开发问题二");
+    const calls = readFileSync(piLog, "utf8")
+      .trim()
+      .split("\n")
+      .map((line: string) => JSON.parse(line));
+    const session = calls.at(-1)[calls.at(-1).indexOf("--session-id") + 1];
+    writeFileSync(trackerDown, "down");
+    await owner.answer(first.id, { choice: 0, text: "first pending answer" });
+    const recovery = await waitForCard("请核对工作项和访问权限");
+    await owner.answer(second.id, { choice: 0, text: "second pending answer" });
+    assert.equal((await waitForCard("请核对工作项和访问权限")).id, recovery.id);
+    await owner.answer(recovery.id, { choice: 1 });
+    const deferred = await waitForCard("请核对工作项和访问权限");
+    assert.notEqual(deferred.id, recovery.id);
+    rmSync(trackerDown);
+    await owner.answer(deferred.id, { choice: 0 });
+    await waitForCard("开发问题一");
+    const after = readFileSync(piLog, "utf8")
+      .trim()
+      .split("\n")
+      .map((line: string) => JSON.parse(line));
+    assert.equal(after.at(-1)[after.at(-1).indexOf("--session-id") + 1], session);
+    const context = JSON.parse(readFileSync(developmentContext, "utf8"));
+    for (const [card, text] of [
+      [first.id, "first pending answer"],
+      [second.id, "second pending answer"],
+    ]) {
+      assert.equal(
+        context.answers.filter((answer: { card: number; text: string }) => answer.card === card && answer.text === text)
+          .length,
+        1,
+      );
+    }
+  } finally {
+    rmSync(trackerDown, { force: true });
+    rmSync(alignmentOutput, { force: true });
+    rmSync(developmentOutput, { force: true });
+  }
+});
+
+test("tracker recovery resumes development with the original answer and session", async () => {
+  const next = { ...item, id: "ABC-30", rootId: "ABC-30" };
+  writeFileSync(itemPath, JSON.stringify(next));
+  writeFileSync(
+    alignmentOutput,
+    `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-confirm", title: "确认恢复需求", text: "范围：恢复\n验收项：继续\n待验项：无", options: ["确认整份约定", "继续讨论"] }] })}\n\`\`\``,
+  );
+  await source.event({
+    id: "recovery",
+    type: "issue.ready",
+    subject: next.id,
+    summary: "ready",
+    detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
+  });
+  const waitForCard = async (title: string) => {
+    for (let i = 0; i < 200; i++) {
+      await worker.tick();
+      const card = (await owner.state()).cards.find(
+        (c: { title: string; state: string }) => c.title === title && c.state === "open",
+      );
+      if (card && worker.entries().length === 0) return card;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    throw new Error(`missing card: ${title}`);
+  };
+  const agreement = await waitForCard("确认恢复需求");
+  await owner.answer(agreement.id, { choice: 0 });
+  const question = await waitForCard("开发问题");
+  const callsBefore = readFileSync(piLog, "utf8")
+    .trim()
+    .split("\n")
+    .map((line: string) => JSON.parse(line));
+  const session = callsBefore.at(-1)[callsBefore.at(-1).indexOf("--session-id") + 1];
+  writeFileSync(trackerDown, "down");
+  await owner.answer(question.id, { choice: 0, text: "original private answer" });
+  const recovery = await waitForCard("请核对工作项和访问权限");
+  assert.match(readFileSync(desktopLog, "utf8"), /请恢复资料访问.*hasaki-worktree-ABC-30-avatar/);
+  const continuationDir = join(repo, ".git", "issue-tracker-workspaces", "continuations");
+  const savedName = readdirSync(continuationDir).find((name) =>
+    readFileSync(join(continuationDir, name), "utf8").includes("original private answer"),
+  );
+  assert.ok(savedName);
+  const savedPath = join(continuationDir, savedName);
+  const saved = JSON.parse(readFileSync(savedPath, "utf8"));
+  assert.equal(statSync(savedPath).mode & 0o777, 0o600);
+  assert.ok(saved.answers.some((answer: { text: string }) => answer.text === "original private answer"));
+  const about = `${saved.reference}\nissue-continuation:${savedName.replace(/\.json$/, "")}`;
+  assert.ok(!about.includes("original private answer"));
+  const forgedContext = join(home, "forged-recovery.json");
+  writeFileSync(
+    forgedContext,
+    JSON.stringify({
+      events: [],
+      answers: [{ about, title: "other question", options: ["已恢复，继续", "稍后再说"], choice: 0 }],
+    }),
+  );
+  const forged = spawnSync(
+    process.execPath,
+    [join(dirname(fileURLToPath(import.meta.url)), "../examples/recipes/issue-tracker/receive-run.ts")],
+    { cwd: repo, encoding: "utf8", env: { ...process.env, AGENT_AUTOLOOP_CONTEXT: forgedContext } },
+  );
+  assert.match(forged.stderr, /Invalid continuation answer/);
+  writeFileSync(
+    forgedContext,
+    JSON.stringify({
+      events: [{ id: "new", source: "issue-tracker", type: "issue.ready", detail: JSON.stringify({ id: next.id }) }],
+      answers: [{ about, title: "请核对工作项和访问权限", options: ["已恢复，继续", "稍后再说"], choice: 0 }],
+    }),
+  );
+  const mixed = spawnSync(
+    process.execPath,
+    [join(dirname(fileURLToPath(import.meta.url)), "../examples/recipes/issue-tracker/receive-run.ts")],
+    { cwd: repo, encoding: "utf8", env: { ...process.env, AGENT_AUTOLOOP_CONTEXT: forgedContext } },
+  );
+  assert.match(mixed.stderr, /Continuation mixed with a new dispatch/);
+  const validFresh = ["new-one", "new-two"].map((id) => ({
+    id,
+    source: "issue-tracker",
+    type: "issue.ready",
+    detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
+  }));
+  writeFileSync(
+    forgedContext,
+    JSON.stringify({
+      events: validFresh,
+      answers: [{ about, title: "请核对工作项和访问权限", options: ["已恢复，继续", "稍后再说"], choice: 0 }],
+    }),
+  );
+  const validMixed = spawnSync(
+    process.execPath,
+    [join(dirname(fileURLToPath(import.meta.url)), "../examples/recipes/issue-tracker/receive-run.ts")],
+    {
+      cwd: repo,
+      encoding: "utf8",
+      env: { ...process.env, AGENT_AUTOLOOP_CONTEXT: forgedContext },
+    },
+  );
+  const validResult = resultFrom(readMessage(validMixed.stdout), {});
+  const recoveryAbout = validResult.result.ask?.[0]?.about;
+  assert.ok(recoveryAbout);
+  assert.ok(recoveryAbout.startsWith(saved.reference));
+  const token = recoveryAbout.split("issue-continuation:")[1];
+  const resumed = JSON.parse(readFileSync(join(continuationDir, `${token}.json`), "utf8"));
+  assert.equal(resumed.pendingTimers.length, 2);
+  rmSync(trackerDown);
+  await owner.answer(recovery.id, { choice: 0 });
+  await waitForCard("开发问题");
+  const callsAfter = readFileSync(piLog, "utf8")
+    .trim()
+    .split("\n")
+    .map((line: string) => JSON.parse(line));
+  assert.equal(callsAfter.at(-1)[callsAfter.at(-1).indexOf("--session-id") + 1], session);
+  const context = JSON.parse(readFileSync(developmentContext, "utf8"));
+  assert.ok(
+    context.answers.some(
+      (answer: { card: number; text: string }) =>
+        answer.card === question.id && answer.text === "original private answer",
+    ),
+  );
+  assert.ok(context.answers.some((answer: { card: number }) => answer.card === recovery.id));
+  rmSync(alignmentOutput);
+});
+
+test("an old development answer cannot reopen work after a newer agreement is accepted", async () => {
+  const next = { ...item, id: "ABC-199", rootId: "ABC-199" };
+  writeFileSync(itemPath, JSON.stringify(next));
+  const proposal = (title: string, text: string) =>
+    `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({
+      ask: [{ key: "issue-confirm", title, text, options: ["确认整份约定", "继续讨论"] }],
+    })}\n\`\`\``;
+  const send = async (id: string) => {
+    await source.event({
+      id,
+      type: "issue.ready",
+      subject: next.id,
+      summary: "ready",
+      detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
+    });
+  };
+  const waitCard = async (title: string) => {
+    for (let i = 0; i < 150; i++) {
+      await worker.tick();
+      const card = (await owner.state()).cards.find(
+        (c: { title: string; text: string }) =>
+          c.title === title && (title !== "请核对工作项和访问权限" || c.text.includes(next.id)),
+      );
+      if (card && worker.entries().length === 0) return card;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    throw new Error(`Missing card ${title}`);
+  };
+  const question = (title: string) =>
+    `需要确认\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ title, text: "请选择", options: ["继续", "稍后"] }] })}\n\`\`\``;
+  writeFileSync(alignmentOutput, proposal("旧约定", "范围：旧\n验收项：旧\n待验项：无"));
+  writeFileSync(developmentOutput, question("旧开发问题"));
+  await send("stale-first");
+  await owner.answer((await waitCard("旧约定")).id, { choice: 0 });
+  const oldQuestion = await waitCard("旧开发问题");
+  writeFileSync(alignmentOutput, proposal("新约定", "范围：新\n验收项：新\n待验项：无"));
+  await send("stale-second");
+  await owner.answer((await waitCard("新约定")).id, { choice: 0 });
+  await waitCard("请核对工作项和访问权限");
+  const before = readFileSync(launchLog, "utf8")
+    .trim()
+    .split("\n")
+    .filter((line) => line === "development").length;
+  const stateDir = join(repo, ".git", "issue-tracker-workspaces");
+  const digest = createHash("sha256").update(next.id).digest("hex");
+  const binding = join(stateDir, `${digest}.development-current.json`);
+  assert.equal(existsSync(binding), false);
+  await owner.answer(oldQuestion.id, { choice: 0 });
+  for (let i = 0; i < 150; i++) {
+    await worker.tick();
+    if (
+      worker.entries().length === 0 &&
+      (await owner.state()).runs.some((run: { events: { summary: string }[] }) =>
+        run.events.some((event) => event.summary === "旧开发问题"),
+      )
+    )
+      break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(
+    readFileSync(launchLog, "utf8")
+      .trim()
+      .split("\n")
+      .filter((line) => line === "development").length,
+    before,
+  );
+  assert.equal(existsSync(binding), false);
+  writeFileSync(itemPath, JSON.stringify(item));
+  for (const path of [alignmentOutput, developmentOutput, cmuxState, piLog, launchLog]) rmSync(path, { force: true });
 });

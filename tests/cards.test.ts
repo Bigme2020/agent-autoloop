@@ -62,6 +62,19 @@ test("the same question isn't asked twice while it's open, and can be asked agai
   assert.equal(all("SELECT id FROM cards").length, 3);
 });
 
+test("once questions remain deduplicated after an answer and do not collide with ordinary keys", () => {
+  clean();
+  ingest("app", note(1), at(0));
+  let job = claim("w1", at(0))!;
+  finish(job.run, job.token, { outcome: "done", ask: [{ ...question, once: true }, question] }, at(0));
+  assert.equal(all("SELECT id FROM cards").length, 2);
+  const id = one<{ id: number }>("SELECT id FROM cards WHERE title = ? ORDER BY id", [question.title])!.id;
+  answer(id, { choice: 0, by: "me" }, at(1));
+  job = claim("w1", at(1))!;
+  finish(job.run, job.token, { outcome: "done", ask: [{ ...question, once: true }] }, at(2));
+  assert.equal(all("SELECT id FROM cards").length, 2);
+});
+
 test("an answer wakes the thread that asked, in its session, with what it left for itself; the card then shows what was done", () => {
   clean();
   const { id } = asked(1);

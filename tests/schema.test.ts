@@ -40,6 +40,22 @@ test("wire schemas agree with event and receipt boundaries", () => {
   }
 });
 
+test("once questions require a nonblank explicit key and schema agrees", () => {
+  const base = { title: "选", text: "内容", options: ["一", "二"] };
+  for (const [extra, valid] of [
+    [{ once: true, key: "instance" }, true],
+    [{ once: false }, true],
+    [{ once: true }, false],
+    [{ once: true, key: "  " }, false],
+    [{ once: "true", key: "x" }, false],
+  ] as const) {
+    const receipt = { outcome: "done", ask: [{ ...base, ...extra }] };
+    assert.equal(checkSchema("result", receipt).length === 0, valid);
+    if (valid) assert.doesNotThrow(() => parseResult(receipt));
+    else assert.throws(() => parseResult(receipt));
+  }
+});
+
 test("schema checks reject inherited names and incomplete tasks or question cards", () => {
   assert.ok(checkSchema("event", { id: "x", type: "one", constructor: "unexpected" }).length);
   assert.ok(checkSchema("job", { run: 1, token: "t", rule: {}, agent: {}, context: {} }).length);

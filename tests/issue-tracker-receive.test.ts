@@ -99,7 +99,7 @@ test("only a claimed and freshly eligible item creates a persistent worktree", a
     race = false;
     writeFileSync(
       join(home, "fake-launcher"),
-      `#!${process.execPath}\nconst fs=require('node:fs'), cp=require('node:child_process'); const p=${JSON.stringify(join(home, "control.json"))}; const extra=fs.existsSync(p)?JSON.parse(fs.readFileSync(p)):{}; const r=cp.spawnSync(process.argv[3],process.argv.slice(4),{stdio:['inherit','inherit','inherit',process.argv.includes('--no-tools')?'ignore':3],env:{...process.env,...extra,FAKE_PI_LOG:${JSON.stringify(join(home, "pi.log"))}}}); process.exit(r.status ?? 1);`,
+      `#!${process.execPath}\nconst fs=require('node:fs'), cp=require('node:child_process'); if(process.argv[2]==='preflight') {console.log(JSON.stringify({uid:process.getuid()+1,writable:[]})); process.exit(0);} const p=${JSON.stringify(join(home, "control.json"))}; const extra=fs.existsSync(p)?JSON.parse(fs.readFileSync(p)):{}; const r=cp.spawnSync(process.argv[3],process.argv.slice(4),{stdio:['inherit','inherit','inherit',process.argv.includes('--no-tools')?'ignore':3],env:{...process.env,...extra,FAKE_PI_LOG:${JSON.stringify(join(home, "pi.log"))}}}); process.exit(r.status ?? 1);`,
       { mode: 0o700 },
     );
     const pi = join(home, "fake-pi.mjs");

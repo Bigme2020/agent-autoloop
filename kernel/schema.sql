@@ -100,6 +100,7 @@ CREATE TABLE timers (
   about TEXT NOT NULL,
   at TEXT NOT NULL,
   event_id INTEGER,
+  once INTEGER,
   created_at TEXT NOT NULL
 );
 

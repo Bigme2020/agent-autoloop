@@ -123,6 +123,45 @@ test("a run's look-again fires once at its time, on its thread, in its session, 
   );
 });
 
+test("once timers survive late receipts after firing while ordinary keys remain reusable", () => {
+  clean();
+  const timer = { key: "stable", at: new Date(at(1)).toISOString(), about: "check", once: true };
+  ingest("app", { id: "once-seed", type: "feedback.new", subject: "#1" }, at(0));
+  const late = claim("w1", at(0))!;
+  heartbeat("w1", [], at(6));
+  tick(at(6));
+  ingest("app", { id: "once-publish", type: "feedback.new", subject: "#1" }, at(6));
+  const publisher = claim("w1", at(6))!;
+  finish(publisher.run, publisher.token, { outcome: "done", later: [timer] }, at(6));
+  tick(at(7));
+  const fired = claim("w1", at(7))!;
+  assert.equal(fired.context.timers[0].key, "stable");
+  finish(fired.run, fired.token, { outcome: "done" }, at(7));
+  finish(late.run, late.token, { outcome: "done", later: [timer] }, at(8));
+  tick(at(8));
+  assert.equal(all("SELECT id FROM timers WHERE event_id IS NULL").length, 0);
+  assert.equal(claim("w1", at(8)), null);
+});
+
+test("a cancelled once timer cannot be republished by a late receipt", () => {
+  clean();
+  const timer = { key: "stable", at: new Date(at(10)).toISOString(), about: "check", once: true };
+  ingest("app", { id: "cancel-late", type: "feedback.new", subject: "#1" }, at(0));
+  const late = claim("w1", at(0))!;
+  heartbeat("w1", [], at(6));
+  tick(at(6));
+  ingest("app", { id: "cancel-publish", type: "feedback.new", subject: "#1" }, at(6));
+  const publisher = claim("w1", at(6))!;
+  finish(publisher.run, publisher.token, { outcome: "done", later: [timer] }, at(6));
+  ingest("app", { id: "cancel-request", type: "feedback.new", subject: "#1" }, at(7));
+  const canceller = claim("w1", at(7))!;
+  assert.equal(canceller.context.waiting[0].key, timer.key);
+  finish(canceller.run, canceller.token, { outcome: "done", later: [{ key: timer.key, cancel: true }] }, at(7));
+  finish(late.run, late.token, { outcome: "done", later: [timer] }, at(8));
+  tick(at(10));
+  assert.equal(all("SELECT id FROM timers WHERE key = 'stable' AND event_id > 0").length, 0);
+});
+
 test("the same key moves a timer; another thread has its own; a run sees what's waiting and can cancel it", () => {
   clean();
   const end = (n: number, now: number, later: object[]) => {

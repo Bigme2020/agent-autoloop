@@ -118,7 +118,7 @@ function createCard(draft: Draft, spec: Row) {
   const cards = rows(draft.view, "cards", { key: spec.key, ...(!spec.once && { state: "open" }) }, 1, true);
   const existing = cards.findLast((card) => card.key === spec.key && (spec.once || card.state === "open"));
   if (existing) return { card: existing.id, duplicate: true };
-  const { once, run, options, fyi, quiet, ...fields } = spec;
+  const { once: _once, run, options, fyi, quiet, ...fields } = spec;
   const stored = {
     run_id: run ?? null,
     options: JSON.stringify(options ?? []),
@@ -195,7 +195,10 @@ function cardFromReceipt(draft: Draft, run: Row, kind: string, card: Row) {
   const session = draft.view.get("runs", run.id)!.session;
   const quiet = kind === "notice" && ruleNamed(draft, run.rule)?.tell === "never";
   const origin = { source: sourceOf(draft.view, run.id), agent: run.agent, session, run: run.id };
-  const key = `thread:${run.rule}:${run.lane}:${name}`;
+  const key =
+    kind === "ask" && card.once === true
+      ? `ask-once:${JSON.stringify([run.rule, run.lane, name])}`
+      : `thread:${run.rule}:${run.lane}:${name}`;
   createCard(draft, { ...card, hops: hopsOf(draft, run), key, kind, quiet, ...threadOf(run), ...origin });
 }
 
@@ -291,18 +294,34 @@ function retryLater(draft: Draft, run: Row, result: Result) {
 
 function scheduleReview(draft: Draft, run: Row, later: Later) {
   const { rule, lane } = run;
-  const existing = rows(draft.view, "timers", { rule, lane, key: later.key, event_id: null }).find(
-    (timer) => timer.rule === rule && timer.lane === lane && timer.key === later.key && timer.event_id === null,
+  const matching = rows(draft.view, "timers", { rule, lane, key: later.key }).filter(
+    (timer) => timer.rule === rule && timer.lane === lane && timer.key === later.key,
   );
   if (later.cancel) {
-    if (existing) set(draft, "timers", existing.id, null);
+    for (const timer of matching) {
+      if (timer.event_id !== null) continue;
+      // Event IDs start at 1. Keep cancelled once publications out of the due index.
+      if (timer.once) put(draft, "timers", timer.id, { event_id: 0 });
+      else set(draft, "timers", timer.id, null);
+    }
     return;
   }
+  const existing = matching.find((timer) => Boolean(timer.once) === Boolean(later.once) && timer.event_id === null);
+  if (later.once && matching.some((timer) => timer.once)) return;
   const session = draft.view.get("runs", run.id)!.session;
   const fields = { at: iso(Date.parse(later.at!)), about: later.about, session, hops: hopsOf(draft, run) };
   if (existing) return void put(draft, "timers", existing.id, fields);
   const source = sourceOf(draft.view, run.id) ?? SCHEDULE;
-  add(draft, "timers", { ...fields, rule, lane, key: later.key, source, event_id: null, created_at: draft.at });
+  add(draft, "timers", {
+    ...fields,
+    rule,
+    lane,
+    key: later.key,
+    source,
+    event_id: null,
+    once: later.once ? 1 : null,
+    created_at: draft.at,
+  });
 }
 
 /** A receipt takes effect here, all of it in the one fact. */

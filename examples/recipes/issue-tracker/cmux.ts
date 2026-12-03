@@ -215,6 +215,7 @@ export function developmentEntry(
   entry: Entry,
   cwd: string,
   session: string,
+  openCommand: string,
 ): Entry {
   const hash = createHash("sha256").update(itemId).digest("hex");
   const path = join(stateDir, `${hash}.development.json`);
@@ -224,10 +225,12 @@ export function developmentEntry(
       saved.workspace === entry.workspace &&
       saved.window === entry.window &&
       saved.session === session &&
-      typeof saved.surface === "string"
+      typeof saved.surface === "string" &&
+      saved.openCommand === openCommand
     )
       return saved;
-    throw new Error("Invalid development entry");
+    if (saved.workspace !== entry.workspace || saved.window !== entry.window || saved.session !== session)
+      throw new Error("Invalid development entry");
   }
   const call = (...args: string[]) => {
     const result = spawnSync(command, ["--json", "--id-format", "uuids", ...args], {
@@ -249,6 +252,8 @@ export function developmentEntry(
     "false",
     "--cwd",
     cwd,
+    "--command",
+    `printf '%s\\n' '${openCommand.replace(/'/g, "'\\''")}'`,
   );
   if (typeof created.surface_id !== "string") throw new Error("Invalid cmux surface");
   call(
@@ -261,14 +266,45 @@ export function developmentEntry(
     created.surface_id,
     "B · 开发",
   );
-  const result = { workspace: entry.workspace, window: entry.window, surface: created.surface_id, session };
+  const result = {
+    workspace: entry.workspace,
+    window: entry.window,
+    surface: created.surface_id,
+    session,
+    openCommand,
+  };
   const temporary = `${path}.${process.pid}.tmp`;
   writeFileSync(temporary, JSON.stringify(result), { mode: 0o600 });
   renameSync(temporary, path);
   return result;
 }
 
-export function notifyAlignment(command: string, entry: Entry): void {
+export function completeWorkspace(command: string, entry: Entry, title: string): void {
+  const label = `${title} · 已完成`
+    .replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, "")
+    .slice(0, 300);
+  const result = spawnSync(
+    command,
+    ["rename-workspace", "--window", entry.window, "--workspace", entry.workspace, label],
+    {
+      stdio: "ignore",
+      timeout: 15000,
+    },
+  );
+  if (result.error || result.status !== 0) throw new Error("cmux workspace update failed");
+  spawnSync(
+    "osascript",
+    [
+      "-e",
+      'on run argv\ndisplay notification (item 1 of argv) with title "工作项进展"\nend run',
+      "--",
+      `${title}：本地提交完成`,
+    ],
+    { stdio: "ignore" },
+  );
+}
+
+export function notifyAlignment(command: string, entry: Entry, development = false): void {
   const result = spawnSync(
     command,
     [
@@ -280,9 +316,9 @@ export function notifyAlignment(command: string, entry: Entry): void {
       "--surface",
       entry.surface,
       "--title",
-      "工作项需要你确认",
+      development ? "开发需要你处理" : "工作项需要你确认",
       "--body",
-      "打开需求对齐标签页查看。",
+      development ? "打开开发标签页查看。" : "打开需求对齐标签页查看。",
     ],
     { stdio: "ignore", timeout: 15000 },
   );

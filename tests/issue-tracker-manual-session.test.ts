@@ -2,15 +2,133 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { lockWorkspace } from "../examples/recipes/issue-tracker/workspace-lock.ts";
+import { alignmentSession } from "../examples/recipes/issue-tracker/cmux.ts";
+
+test("manual B resume requires the current matching route and starts the original isolated session", () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-manual-b-"));
+  try {
+    spawnSync("git", ["init", dir]);
+    const item = "ABC-1",
+      digest = createHash("sha256").update(item).digest("hex");
+    const agreement = { title: "confirmed", text: "scope", options: ["yes", "no"] };
+    const hash = createHash("sha256").update(JSON.stringify(agreement)).digest("hex");
+    const token = "a".repeat(64),
+      session = alignmentSession(`development:${item}:${hash}`);
+    const route = {
+      kind: "agreement",
+      hash,
+      itemId: item,
+      session,
+      reference: `issue-tracker-dispatch:${"b".repeat(64)}`,
+      title: agreement.title,
+      options: agreement.options,
+    };
+    const entry = { workspace: "workspace-1", window: "window-1", surface: "surface-b", session };
+    mkdirSync(join(dir, "agreements"));
+    mkdirSync(join(dir, "agreement-routes"));
+    writeFileSync(join(dir, "agreements", `${digest}.${hash}.json`), JSON.stringify(agreement));
+    const routePath = join(dir, "agreement-routes", `${token}.json`);
+    writeFileSync(routePath, JSON.stringify(route));
+    const currentPath = join(dir, `${digest}.development-current.json`);
+    writeFileSync(currentPath, JSON.stringify({ token, route, entry }));
+    writeFileSync(join(dir, `${digest}.development.json`), JSON.stringify(entry));
+    writeFileSync(
+      join(dir, `${digest}.alignment.json`),
+      JSON.stringify({ path: dir, entry: { ...entry, session: alignmentSession(item) } }),
+    );
+    writeFileSync(join(dir, `${digest}.materials.json`), JSON.stringify({ events: [], answers: [] }));
+    const pi = join(dir, "pi"),
+      launcher = join(dir, "launcher"),
+      log = join(dir, "launch.json"),
+      config = join(dir, "config.json");
+    writeFileSync(
+      pi,
+      `#!${process.execPath}\nrequire('node:fs').writeFileSync(process.env.ISSUE_TRACKER_RECEIVER_OUTPUT, JSON.stringify({item:{id:'ABC-1'},path:process.cwd(),materials:{}}));`,
+      { mode: 0o700 },
+    );
+    writeFileSync(
+      launcher,
+      `#!${process.execPath}\nconst fs=require('node:fs'); if(process.argv[2]==='preflight'){console.log(JSON.stringify({uid:process.getuid()+1,writable:[]}));} else fs.writeFileSync(${JSON.stringify(log)},JSON.stringify({args:process.argv,env:process.env,agreement:fs.readFileSync(3,'utf8'),cwd:process.cwd()}));`,
+      { mode: 0o700 },
+    );
+    writeFileSync(
+      config,
+      JSON.stringify({
+        repo: dir,
+        alignmentSkill: "/a",
+        alignmentTools: "read",
+        mcpConfig: "/m",
+        alignmentMcpConfig: "/am",
+        developmentLauncher: launcher,
+        alignmentSessionDir: dir,
+        developmentSkill: "/b",
+        developmentTools: "read,write",
+        developmentSessionDir: "/sessions-b",
+      }),
+    );
+    const args = [
+      join(import.meta.dirname, "../examples/recipes/issue-tracker/open-session.ts"),
+      config,
+      "/adapter",
+      dir,
+      item,
+      session,
+      dir,
+      "development",
+      hash,
+      token,
+      entry.window,
+      entry.workspace,
+    ];
+    const opts = {
+      cwd: dir,
+      encoding: "utf8" as const,
+      env: { ...process.env, ISSUE_TRACKER_PI: pi, ISSUE_TRACKER_SOURCE_KEY_FILE: "secret" },
+    };
+    assert.equal(spawnSync(process.execPath, args, opts).status, 0);
+    const launch = JSON.parse(readFileSync(log, "utf8"));
+    assert.equal(launch.args[2], "development");
+    assert.equal(launch.args[launch.args.indexOf("--session-id") + 1], session);
+    assert.equal(launch.args[launch.args.indexOf("--session-dir") + 1], "/sessions-b");
+    assert.equal(launch.cwd, realpathSync(dir));
+    assert.equal(launch.env.ISSUE_TRACKER_SOURCE_KEY_FILE, undefined);
+    assert.equal(launch.env.ISSUE_TRACKER_RECEIVER_CONFIG, undefined);
+    assert.deepEqual(JSON.parse(launch.agreement), agreement);
+    unlinkSync(log);
+    const unlock = lockWorkspace(dir, `alignment:${item}`);
+    assert.notEqual(spawnSync(process.execPath, args, opts).status, 0);
+    unlock();
+    const wrongSession = [...args];
+    wrongSession[5] = "wrong-session";
+    assert.notEqual(spawnSync(process.execPath, wrongSession, opts).status, 0);
+    unlinkSync(currentPath);
+    assert.notEqual(spawnSync(process.execPath, args, opts).status, 0);
+    for (const changed of [
+      { token: "c".repeat(64), route, entry },
+      { token, route, entry: { ...entry, workspace: "wrong" } },
+      { token, route: { ...route, hash: "d".repeat(64) }, entry },
+    ]) {
+      writeFileSync(currentPath, JSON.stringify(changed));
+      assert.notEqual(spawnSync(process.execPath, args, opts).status, 0);
+    }
+    writeFileSync(currentPath, JSON.stringify({ token, route, entry }));
+    unlinkSync(routePath);
+    assert.notEqual(spawnSync(process.execPath, args, opts).status, 0);
+    assert.throws(() => readFileSync(log));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test("manual resume uses the same lock and trusted Pi resources", () => {
   const dir = mkdtempSync(join(tmpdir(), "issue-manual-"));
   try {
+    spawnSync("git", ["init", dir]);
     const pi = join(dir, "pi"),
       log = join(dir, "pi.json"),
       config = join(dir, "config.json"),
@@ -53,7 +171,7 @@ test("manual resume uses the same lock and trusted Pi resources", () => {
     assert.notEqual(missing.status, 0, "manual alignment must not start without the trusted launcher");
     writeFileSync(
       launcher,
-      `#!${process.execPath}\nconst fs=require('node:fs'), cp=require('node:child_process'); fs.writeFileSync(${JSON.stringify(launchLog)}, JSON.stringify({args:process.argv,secret:process.env.ISSUE_TRACKER_RECEIVER_CONFIG})); const r=cp.spawnSync(process.argv[3], process.argv.slice(4), {stdio:'inherit',env:{...process.env,FAKE_LOG:${JSON.stringify(log)}}}); process.exit(r.status ?? 1);`,
+      `#!${process.execPath}\nconst fs=require('node:fs'), cp=require('node:child_process'); if(process.argv[2]==='preflight') { console.log(JSON.stringify({uid:process.getuid()+1,writable:[]})); process.exit(0); } fs.writeFileSync(${JSON.stringify(launchLog)}, JSON.stringify({args:process.argv,secret:process.env.ISSUE_TRACKER_RECEIVER_CONFIG})); const r=cp.spawnSync(process.argv[3], process.argv.slice(4), {stdio:'inherit',env:{...process.env,FAKE_LOG:${JSON.stringify(log)}}}); process.exit(r.status ?? 1);`,
       { mode: 0o700 },
     );
     writeFileSync(

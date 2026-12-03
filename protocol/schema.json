@@ -86,8 +86,16 @@
         "key": {
           "type": "string",
           "maxLength": 100
-        }
+        },
+        "once": { "type": "boolean" }
       },
+      "anyOf": [
+        { "properties": { "once": { "const": false } } },
+        {
+          "required": ["once", "key"],
+          "properties": { "once": { "const": true }, "key": { "type": "string", "minLength": 1, "pattern": "\\S" } }
+        }
+      ],
       "required": ["title", "text", "options"],
       "additionalProperties": false,
       "oneOf": [
@@ -223,7 +231,8 @@
               "maxLength": 4000,
               "minLength": 1,
               "pattern": "\\S"
-            }
+            },
+            "once": { "type": "boolean" }
           },
           "required": ["key", "at", "about"],
           "additionalProperties": false

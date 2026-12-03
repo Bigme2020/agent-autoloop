@@ -5,7 +5,45 @@ import { mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { alignmentEntry } from "../examples/recipes/issue-tracker/cmux.ts";
+import { alignmentEntry, developmentEntry } from "../examples/recipes/issue-tracker/cmux.ts";
+
+test("development tab displays its bound reopen command in the background", () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-cmux-b-"));
+  try {
+    const command = join(dir, "cmux"),
+      log = join(dir, "calls.json");
+    writeFileSync(
+      command,
+      `#!${process.execPath}\nconst fs=require('node:fs'); const a=process.argv.slice(2); fs.appendFileSync(${JSON.stringify(log)},JSON.stringify(a)+'\\n'); console.log(JSON.stringify(a.includes('new-surface')?{surface_id:'b-surface'}:{}));`,
+      { mode: 0o700 },
+    );
+    const entry = { workspace: "workspace-1", window: "window-1", surface: "a-surface", session: "a-session" };
+    developmentEntry(command, dir, "ABC-1", entry, dir, "b-session", "reopen-b-session");
+    const calls = readFileSync(log, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    const created = calls.find((args: string[]) => args.includes("new-surface"));
+    assert.equal(created[created.indexOf("--workspace") + 1], "workspace-1");
+    assert.equal(created[created.indexOf("--focus") + 1], "false");
+    assert.match(created[created.indexOf("--command") + 1], /reopen-b-session/);
+    const statePath = join(dir, `${createHash("sha256").update("ABC-1").digest("hex")}.development.json`);
+    writeFileSync(statePath, JSON.stringify({ ...entry, surface: "old-blank", session: "b-session" }));
+    const replacement = developmentEntry(command, dir, "ABC-1", entry, dir, "b-session", "reopen-b-session");
+    assert.equal(replacement.surface, "b-surface");
+    assert.equal(replacement.session, "b-session");
+    assert.equal(
+      readFileSync(log, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line))
+        .filter((args: string[]) => args.includes("new-surface")).length,
+      2,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test("background entry is reused and a closed workspace resumes the same session", () => {
   const dir = mkdtempSync(join(tmpdir(), "issue-cmux-"));

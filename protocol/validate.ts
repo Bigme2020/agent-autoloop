@@ -3,8 +3,10 @@
 import { InputError } from "../kernel/errors.ts";
 
 export const EVENT_TYPE = /^[a-z][a-z0-9_.-]{0,63}$/;
-export type Later = { key: string; at?: string; about?: string; cancel?: boolean };
-export type Ask = { title: string; text: string; options: string[]; recommend?: number; about?: string; key?: string };
+export type Later = { key: string; at?: string; about?: string; cancel?: boolean; once?: boolean };
+export type Ask = { title: string; text: string; options: string[]; recommend?: number; about?: string } & (
+  { once: true; key: string } | { once?: false; key?: string }
+);
 export type Notice = { title: string; text: string; key?: string };
 export type Usage = { input?: number; output?: number; cached?: number; cost?: number };
 
@@ -102,7 +104,8 @@ export function dateTime(value: unknown): boolean {
 }
 
 const validAsk = (ask: Item) =>
-  only(ask, ["title", "text", "options", "recommend", "about", "key"]) &&
+  only(ask, ["title", "text", "options", "recommend", "about", "key", "once"]) &&
+  (ask.once === undefined || ask.once === false || (ask.once === true && text(ask.key, 100))) &&
   text(ask.title, 200) &&
   text(ask.text, 4000) &&
   optional(ask.about, 4000) &&
@@ -129,11 +132,14 @@ const validResolve = (item: Item) =>
   text(item.reason, 1000);
 
 const validLater = (later: Item) =>
-  only(later, ["key", "at", "about", "cancel"]) &&
+  only(later, ["key", "at", "about", "cancel", "once"]) &&
   text(later.key, 100) &&
   (later.cancel === true
-    ? later.at === undefined
-    : dateTime(later.at) && text(later.about, 4000) && later.cancel === undefined);
+    ? later.at === undefined && later.once === undefined
+    : dateTime(later.at) &&
+      text(later.about, 4000) &&
+      later.cancel === undefined &&
+      (later.once === undefined || typeof later.once === "boolean"));
 
 const validUsage = (usage: unknown) =>
   usage === undefined ||
