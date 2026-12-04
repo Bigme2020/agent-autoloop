@@ -11,6 +11,109 @@ import { createServer } from "node:http";
 import { publishPending } from "../examples/recipes/issue-tracker/publish.ts";
 import { poll } from "../examples/recipes/issue-tracker/poll.ts";
 import type { WorkItem } from "../examples/recipes/issue-tracker/eligibility.ts";
+import { setup } from "./helpers.ts";
+import type { Fact } from "../kernel/evolve.ts";
+
+const hubHome = setup("issue-import-hub");
+const rulesPath = join(hubHome, "rules.json");
+writeFileSync(
+  rulesPath,
+  JSON.stringify({
+    sources: { "issue-tracker": { name: "fixture" } },
+    agents: { receiver: { name: "receiver", worker: "local", use: "command", command: ["true"] } },
+    channels: {},
+    rules: [{ name: "pilot", when: { source: "issue-tracker", types: ["issue.ready"] }, to: "receiver", cwd: "/tmp" }],
+  }),
+);
+process.env.AGENT_AUTOLOOP_RULES = rulesPath;
+
+test("imports full owner stream facts for new and already queued runs and rejects inconsistent route proof atomically", async () => {
+  const hub = await import("../host/runtime.ts");
+  const { makeHandler } = await import("../host/server.ts");
+  const runtime = makeHandler("test");
+  const source = hub.addKey("source", "issue-tracker");
+  const owner = hub.addKey("owner", "owner");
+  const path = join(hubHome, "state.json");
+  const initial = { accepted: ["parent", "second"], ancestry: {}, coverage: {}, events: [] };
+  writeFileSync(path, JSON.stringify(initial));
+  const facts: Fact[] = [];
+  try {
+    for (const id of initial.accepted) {
+      const before = hub.getView().seq;
+      const response = await runtime.handle(
+        new Request("http://local/v1/events", {
+          method: "POST",
+          headers: { authorization: `Bearer ${source}` },
+          body: JSON.stringify({
+            id: createHash("sha256").update(`issue-tracker:${id}`).digest("hex"),
+            type: "issue.ready",
+            subject: "same",
+            detail: JSON.stringify({ id, unassigned: [`${id}-child`] }),
+          }),
+        }),
+      );
+      assert.equal(response.status, 200);
+      assert.deepEqual((await response.json()).routed, ["pilot"]);
+      const stream = await runtime.handle(
+        new Request(`http://local/v1/stream?after=${before}`, { headers: { authorization: `Bearer ${owner}` } }),
+      );
+      const reader = stream.body!.getReader();
+      const text = new TextDecoder().decode((await reader.read()).value);
+      await reader.cancel();
+      const data = text.match(/^data: (.+)$/m);
+      assert.ok(data);
+      facts.push(JSON.parse(data[1]));
+    }
+    assert.ok(facts.every((fact) => fact.changes.some((change: { table: string }) => change.table === "run_events")));
+    assert.equal(
+      facts[1].changes.some((change: { table: string }) => change.table === "runs"),
+      false,
+    );
+    const link = facts[0].changes.find((change: { table: string }) => change.table === "run_events");
+    const event = facts[0].changes.find((change: { table: string }) => change.table === "events")!;
+    const run = facts[0].changes.find((change: { table: string }) => change.table === "runs")!;
+    const invalid = [
+      { ...facts[0], type: "event" },
+      {
+        ...facts[0],
+        changes: facts[0].changes.map((change) =>
+          change === run ? { ...run, row: { ...run.row, rule: "other" } } : change,
+        ),
+      },
+      {
+        ...facts[0],
+        changes: facts[0].changes.map((change) =>
+          change === event ? { ...event, row: { ...event.row, routed: '["pilot","other"]' } } : change,
+        ),
+      },
+      { ...facts[0], changes: facts[0].changes.filter((change: { table: string }) => change.table !== "run_events") },
+      {
+        ...facts[0],
+        changes: facts[0].changes.map((change: { table: string }) =>
+          change === link ? { ...link, key: "999:999" } : change,
+        ),
+      },
+      {
+        ...facts[0],
+        changes: facts[0].changes.map((change: { table: string }) =>
+          change === link ? { ...link, row: { ...link.row, event_id: 999 } } : change,
+        ),
+      },
+    ];
+    for (const bad of invalid) {
+      assert.throws(() => reconciliation.importReservations(path, [bad, facts[1]]));
+      assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), initial);
+    }
+    reconciliation.importReservations(path, facts);
+    assert.deepEqual(JSON.parse(readFileSync(path, "utf8")).reservations, {
+      parent: ["parent-child"],
+      second: ["second-child"],
+    });
+  } finally {
+    runtime.close();
+    hub.db.close();
+  }
+});
 
 for (const outcome of ["delivered", "unsent"] as const) {
   test(`reconcile ${outcome} requires a quarantined attempt and is safe to retry`, () => {
@@ -215,6 +318,7 @@ test("legacy accepted scope holds dispatch until routed owner evidence restores 
             detail: JSON.stringify({ id: "parent", unassigned: ["child"] }),
           },
         },
+        { table: "run_events", key: "1:1", row: { run_id: 1, event_id: 1 } },
       ],
     };
     reconciliation.importReservations(path, [fact]);
@@ -261,6 +365,7 @@ test("legacy import requires complete routed matching facts, preserves reservati
             detail: JSON.stringify({ id, unassigned: children }),
           },
         },
+        { table: "run_events", key: "1:1", row: { run_id: 1, event_id: 1 } },
       ],
     });
     const valid = fact("parent", ["child"]);
@@ -404,6 +509,7 @@ test("restored reservations gate queued children and retain ambiguous sends whil
               detail: JSON.stringify({ id: "parent", unassigned: ["unsent", "ambiguous"] }),
             },
           },
+          { table: "run_events", key: "1:1", row: { run_id: 1, event_id: 1 } },
         ],
       },
     ]);

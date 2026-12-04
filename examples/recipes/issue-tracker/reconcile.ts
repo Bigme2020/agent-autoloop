@@ -68,10 +68,12 @@ export function importReservations(path: string, facts: unknown): void {
           throw new Error("Invalid event evidence");
         }
         if (
+          fact.type !== "ingest" ||
           row.type !== "issue.ready" ||
           !Array.isArray(routed) ||
           !routed.length ||
           !routed.every((name) => typeof name === "string" && name.trim()) ||
+          new Set(routed).size !== routed.length ||
           !detail ||
           typeof detail !== "object" ||
           !("id" in detail) ||
@@ -82,6 +84,36 @@ export function importReservations(path: string, facts: unknown): void {
           new Set(detail.unassigned).size !== detail.unassigned.length
         )
           throw new Error("Invalid event evidence");
+        const links = fact.changes.filter(
+          (entry: { table?: unknown; row?: { event_id?: unknown } }) =>
+            entry &&
+            typeof entry === "object" &&
+            entry.table === "run_events" &&
+            entry.row &&
+            typeof entry.row === "object" &&
+            entry.row.event_id === row.id,
+        ) as { key?: unknown; row: { run_id: number } }[];
+        if (
+          links.length !== routed.length ||
+          links.some(
+            (link) =>
+              !Number.isSafeInteger(link.row.run_id) ||
+              link.row.run_id < 1 ||
+              link.key !== `${link.row.run_id}:${row.id}`,
+          ) ||
+          new Set(links.map((link) => link.row.run_id)).size !== links.length ||
+          links.some((link) =>
+            fact.changes.some(
+              (entry: { table?: unknown; key?: unknown; row?: { rule?: unknown } | null }) =>
+                entry &&
+                typeof entry === "object" &&
+                entry.table === "runs" &&
+                entry.key === String(link.row.run_id) &&
+                (!entry.row || !routed.includes(entry.row.rule)),
+            ),
+          )
+        )
+          throw new Error("Invalid routing evidence");
         const children: string[] = detail.unassigned;
         const previous = found.get(id) ?? state.reservations?.[id];
         if (previous && (previous.length !== children.length || previous.some((child) => !children.includes(child))))
