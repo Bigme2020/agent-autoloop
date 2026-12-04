@@ -26,6 +26,7 @@ export function importReservations(path: string, facts: unknown): void {
       state.accepted.map((id) => [createHash("sha256").update(`issue-tracker:${id}`).digest("hex"), id]),
     );
     const found = new Map<string, string[]>();
+    const runRules = new Map<string, string>();
     for (const fact of facts) {
       if (
         !fact ||
@@ -39,6 +40,18 @@ export function importReservations(path: string, facts: unknown): void {
         !Array.isArray(fact.changes)
       )
         throw new Error("Invalid fact export");
+      for (const change of fact.changes) {
+        if (!change || typeof change !== "object" || change.table !== "runs" || typeof change.key !== "string")
+          continue;
+        if (
+          change.row &&
+          typeof change.row === "object" &&
+          String(change.row.id) === change.key &&
+          typeof change.row.rule === "string"
+        )
+          runRules.set(change.key, change.row.rule);
+        else runRules.delete(change.key);
+      }
       for (const change of fact.changes) {
         if (
           !change ||
@@ -102,16 +115,8 @@ export function importReservations(path: string, facts: unknown): void {
               link.key !== `${link.row.run_id}:${row.id}`,
           ) ||
           new Set(links.map((link) => link.row.run_id)).size !== links.length ||
-          links.some((link) =>
-            fact.changes.some(
-              (entry: { table?: unknown; key?: unknown; row?: { rule?: unknown } | null }) =>
-                entry &&
-                typeof entry === "object" &&
-                entry.table === "runs" &&
-                entry.key === String(link.row.run_id) &&
-                (!entry.row || !routed.includes(entry.row.rule)),
-            ),
-          )
+          new Set(links.map((link) => runRules.get(String(link.row.run_id)))).size !== routed.length ||
+          links.some((link) => !routed.includes(runRules.get(String(link.row.run_id))))
         )
           throw new Error("Invalid routing evidence");
         const children: string[] = detail.unassigned;

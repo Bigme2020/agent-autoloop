@@ -69,11 +69,23 @@ test("imports full owner stream facts for new and already queued runs and reject
       facts[1].changes.some((change: { table: string }) => change.table === "runs"),
       false,
     );
-    const link = facts[0].changes.find((change: { table: string }) => change.table === "run_events");
+    const link = facts[0].changes.find((change: { table: string }) => change.table === "run_events")!;
+    const secondLink = facts[1].changes.find((change: { table: string }) => change.table === "run_events")!;
+    assert.equal(secondLink.row!.run_id, link.row!.run_id);
+    const secondEvent = facts[1].changes.find((change: { table: string }) => change.table === "events")!;
+    const badSecond = {
+      ...facts[1],
+      changes: facts[1].changes.map((change) =>
+        change === secondEvent ? { ...secondEvent, row: { ...secondEvent.row, routed: '["other"]' } } : change,
+      ),
+    };
+    assert.throws(() => reconciliation.importReservations(path, [facts[0], badSecond]));
+    assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), initial);
     const event = facts[0].changes.find((change: { table: string }) => change.table === "events")!;
     const run = facts[0].changes.find((change: { table: string }) => change.table === "runs")!;
     const invalid = [
       { ...facts[0], type: "event" },
+      { ...facts[0], changes: facts[0].changes.filter((change) => change.table !== "runs") },
       {
         ...facts[0],
         changes: facts[0].changes.map((change) =>
@@ -318,6 +330,7 @@ test("legacy accepted scope holds dispatch until routed owner evidence restores 
             detail: JSON.stringify({ id: "parent", unassigned: ["child"] }),
           },
         },
+        { table: "runs", key: "1", row: { id: 1, rule: "pilot" } },
         { table: "run_events", key: "1:1", row: { run_id: 1, event_id: 1 } },
       ],
     };
@@ -365,6 +378,7 @@ test("legacy import requires complete routed matching facts, preserves reservati
             detail: JSON.stringify({ id, unassigned: children }),
           },
         },
+        { table: "runs", key: "1", row: { id: 1, rule: "pilot" } },
         { table: "run_events", key: "1:1", row: { run_id: 1, event_id: 1 } },
       ],
     });
@@ -509,6 +523,7 @@ test("restored reservations gate queued children and retain ambiguous sends whil
               detail: JSON.stringify({ id: "parent", unassigned: ["unsent", "ambiguous"] }),
             },
           },
+          { table: "runs", key: "1", row: { id: 1, rule: "pilot" } },
           { table: "run_events", key: "1:1", row: { run_id: 1, event_id: 1 } },
         ],
       },
