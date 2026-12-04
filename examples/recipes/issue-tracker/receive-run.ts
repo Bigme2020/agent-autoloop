@@ -518,6 +518,8 @@ try {
       throw new Error("Invalid continuation answer");
     const saved = JSON.parse(readFileSync(join(continuationDir, `${match[2]}.json`), "utf8"));
     if (saved.reference !== match[1] || !Array.isArray(saved.answers)) throw new Error("Invalid continuation");
+    const indexPath = join(continuationDir, `${createHash("sha256").update(match[1]).digest("hex")}.open`);
+    if (existsSync(indexPath) && readFileSync(indexPath, "utf8") === match[2]) rmSync(indexPath);
     if (continuationReference && continuationReference !== match[1]) {
       const token = createHash("sha256").update(`${turnKey}:continuation:${answer.card}`).digest("hex");
       addPendingTimer(storePending(token, { reference: match[1], answer }));

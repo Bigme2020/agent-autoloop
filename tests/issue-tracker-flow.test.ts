@@ -173,6 +173,16 @@ after(() => {
 const address = server.address();
 assert.ok(address && typeof address !== "string");
 const url = `http://127.0.0.1:${address.port}`;
+const fixtureFetch = globalThis.fetch;
+globalThis.fetch = async (input, init) => {
+  try {
+    return await fixtureFetch(input, init);
+  } catch (error) {
+    const eventId = typeof init?.body === "string" ? /"id":"([^"\\]*)"/.exec(init.body)?.[1] : undefined;
+    console.error("Fixture request failed", init?.method ?? "GET", String(input).replace(url, ""), eventId ?? "");
+    throw error;
+  }
+};
 const source = hubClient(url, sourceKey),
   owner = hubClient(url, ownerKey),
   worker = createWorker({ hub: hubClient(url, workerKey), name: "receiver", wait: 0 });
@@ -2671,7 +2681,21 @@ async function screenshotRecovery(
     content: existsSync(path) ? readFileSync(path) : undefined,
   }));
   const config = JSON.parse(readFileSync(configPath, "utf8"));
+  let foreignRecovery: number | undefined;
   try {
+    if (installState === "writeback") {
+      await source.event({ id: "other-recovery", type: "issue.ready", subject: "SHOT-OTHER", summary: "ready" });
+      const job = hub.claimNext("receiver", "other-recovery", Date.now());
+      assert.ok(job);
+      assert.equal(job.context.events[0].subject, "SHOT-OTHER");
+      hub.finish(job.run, job.token, {
+        outcome: "done",
+        ask: [{ title: "请核对工作项和访问权限", text: "另一事项等待恢复", options: ["已恢复，继续", "稍后再说"] }],
+      });
+      const cards = hub.all<{ id: number }>("SELECT id FROM cards WHERE run_id=?", [job.run]);
+      assert.equal(cards.length, 1);
+      foreignRecovery = cards[0].id;
+    }
     writeFileSync(
       pi,
       originalPi.replaceAll(
@@ -2955,6 +2979,7 @@ async function screenshotRecovery(
       }),
     );
   } finally {
+    if (foreignRecovery !== undefined) await owner.resolve(foreignRecovery, "测试结束");
     rmSync(checkAction, { force: true });
     rmSync(trackerDown, { force: true });
     rmSync(recoveryMarker, { force: true });
