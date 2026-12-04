@@ -565,11 +565,11 @@ for (const variant of ["normal", "snapshotless", "unbound", "child-owner", "chil
     }
   });
 
-for (const scopeChange of [false, true])
-  test(`material changed during checks cannot be installed${scopeChange ? " when child ownership changes" : ""}`, async () => {
-    const id = scopeChange ? "ABC-398" : "ABC-98";
+for (const scopeChange of ["parent", "owner", "child"] as const)
+  test(`material changed during checks cannot be installed: ${scopeChange}`, async () => {
+    const id = scopeChange === "owner" ? "ABC-398" : scopeChange === "child" ? "ABC-498" : "ABC-98";
     const child = { ...item, id: `${id}-child`, rootId: id, parentId: id, type: "TASK", ownerId: null, title: "Child" };
-    const next = { ...item, id, rootId: id, ...(scopeChange ? { children: [child] } : {}) };
+    const next = { ...item, id, rootId: id, ...(scopeChange !== "parent" ? { children: [child] } : {}) };
     writeFileSync(itemPath, JSON.stringify(next));
     writeFileSync(
       alignmentOutput,
@@ -582,9 +582,11 @@ for (const scopeChange of [false, true])
       JSON.stringify({
         path: itemPath,
         value: JSON.stringify(
-          scopeChange
+          scopeChange === "owner"
             ? { ...next, children: [{ ...child, ownerId: "colleague" }] }
-            : { ...next, description: "requirements changed during check" },
+            : scopeChange === "child"
+              ? { ...next, children: [{ ...child, description: "changed acceptance criterion" }] }
+              : { ...next, description: "requirements changed during check" },
         ),
       }),
     );
@@ -594,7 +596,7 @@ for (const scopeChange of [false, true])
         type: "issue.ready",
         subject: next.id,
         summary: "ready",
-        detail: JSON.stringify({ id: next.id, excluded: [], unassigned: scopeChange ? [child.id] : [] }),
+        detail: JSON.stringify({ id: next.id, excluded: [], unassigned: scopeChange !== "parent" ? [child.id] : [] }),
       });
       for (let i = 0; i < 150; i++) {
         await worker.tick();

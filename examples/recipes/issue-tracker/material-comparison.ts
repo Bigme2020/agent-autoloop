@@ -5,6 +5,7 @@ type Materials = {
   excluded: unknown;
   unassigned: unknown;
   eligibleChildren?: unknown;
+  children?: (MaterialItem & { id: string })[];
   documents: unknown;
 };
 
@@ -27,6 +28,7 @@ export function materialContent(materials: Materials) {
     excluded: ids(materials.excluded),
     unassigned: ids(materials.unassigned),
     eligibleChildren: ids(materials.eligibleChildren ?? []),
+    children: (materials.children ?? []).map((child) => ({ id: child.id, ...content(child) })),
     documents: Array.isArray(materials.documents)
       ? materials.documents.map((document: unknown) =>
           document && typeof document === "object" && "text" in document && typeof document.text === "string"

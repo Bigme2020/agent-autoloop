@@ -156,6 +156,11 @@ export async function receive(
     .filter((entry) => entry.ownerId === null && !parents(entry).some((parent) => excluded.includes(parent.id)))
     .map((entry) => entry.id)
     .sort();
+  const children = descendants.filter((entry) => unassigned.includes(entry.id)).sort((a, b) => a.id.localeCompare(b.id));
+  for (const child of children) {
+    const url = child.titleDocumentUrl?.trim();
+    if (url && !documents.some((document) => document.url === url)) documents.push({ url, text: await deps.read(url) });
+  }
   eligibleChildren.sort();
   const equal = (a: string[], b: string[]) => a.length === b.length && b.every((id) => a.includes(id));
   if (!established && (!equal(data.excluded, excluded) || !equal(data.unassigned, unassigned)))
@@ -194,7 +199,7 @@ export async function receive(
     return {
       path,
       item,
-      materials: { item, parents: parents(item), excluded, unassigned, eligibleChildren, documents },
+      materials: { item, parents: parents(item), excluded, unassigned, eligibleChildren, children, documents },
     };
   } finally {
     unlock();
