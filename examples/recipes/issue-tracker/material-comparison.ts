@@ -44,8 +44,11 @@ export function materialsChanged(previous: Materials, current: Materials, agreem
   const after = materialContent(current);
   if (JSON.stringify(before) === JSON.stringify(after)) return false;
   const marker = agreement?.match(/〔文档范围：(https?:\/\/[^\s|〕]+) \| (# [^\n〕]+)〕/g);
+  const scopeLines = agreement?.split(/\r?\n/).filter((line) => /^范围[：:]/.test(line)) ?? [];
   if (
     marker?.length !== 1 ||
+    scopeLines.length !== 1 ||
+    !scopeLines[0].includes(marker[0]) ||
     !Array.isArray(previous.documents) ||
     !Array.isArray(current.documents) ||
     !Array.isArray(before.documents) ||
@@ -57,7 +60,19 @@ export function materialsChanged(previous: Materials, current: Materials, agreem
   const [url, heading] = match.slice(1);
   const section = (document: unknown) => {
     if (!document || typeof document !== "object" || !("url" in document) || !("text" in document)) return;
-    if (document.url !== url || typeof document.text !== "string" || /[<`~]/.test(document.text)) return;
+    if (document.url !== url || typeof document.text !== "string" || /[<`~\[\]\\&\r]/.test(document.text)) return;
+    // Only plain paragraphs and unambiguous ATX headings can safely exclude other sections.
+    const lines = document.text.split("\n");
+    if (
+      lines.some(
+        (line) =>
+          /^[ \t>+*\-]/.test(line) ||
+          /^\d+[.)] /.test(line) ||
+          /^=+\s*$/.test(line) ||
+          (line.startsWith("#") && !/^#{1,6} [\p{L}\p{N}]+(?: [\p{L}\p{N}]+)*$/u.test(line)),
+      )
+    )
+      return;
     const matches = [...document.text.matchAll(/^# [^\n]*$/gm)];
     const headings = matches.map((entry) => entry[0]);
     if (headings.filter((value) => value === heading).length !== 1) return;

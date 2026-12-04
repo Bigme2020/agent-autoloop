@@ -51,3 +51,49 @@ test("ambiguous fenced or HTML content is not normalized", () => {
   assert.equal(materialsChanged(materials("```\n# Scope #\n```"), materials("```\n# Scope\n```")), true);
   assert.equal(materialsChanged(materials("<div>\n# Scope #\n</div>"), materials("<div>\n# Scope\n</div>")), true);
 });
+
+const url = "https://example.invalid/prd";
+const marker = `〔文档范围：${url} | # 头像〕`;
+const agreement = `范围：头像${marker}\n验收项：显示头像\n待验项：无`;
+const scopedMaterials = (text: string) => ({
+  item: { title: "头像", description: "需求" },
+  parents: [],
+  excluded: [],
+  unassigned: [],
+  documents: [{ url, text }],
+});
+
+test("unique plain sections ignore unrelated body edits but detect selected edits", () => {
+  const previous = scopedMaterials("# 头像\n显示头像\n# 支付\n旧内容");
+  assert.equal(materialsChanged(previous, scopedMaterials("# 头像\n显示头像\n# 支付\n新内容"), agreement), false);
+  assert.equal(materialsChanged(previous, scopedMaterials("# 头像\n显示全部头像\n# 支付\n旧内容"), agreement), true);
+});
+
+test("ambiguous normalized headings fall back to the whole document", () => {
+  const previous = scopedMaterials("# 头像\n显示头像\n#  头像\n旧验收");
+  assert.equal(materialsChanged(previous, scopedMaterials("# 头像\n显示头像\n#  头像\n新验收"), agreement), true);
+});
+
+test("references can make another section part of the selected acceptance criteria", () => {
+  const previous = scopedMaterials("# 头像\n## 验收\n[验收标准][criteria]\n# 支付\n[criteria]: /old");
+  assert.equal(
+    materialsChanged(
+      previous,
+      scopedMaterials("# 头像\n## 验收\n[验收标准][criteria]\n# 支付\n[criteria]: /new"),
+      agreement,
+    ),
+    true,
+  );
+});
+
+test("a marker outside the scope line does not narrow the agreement", () => {
+  const previous = scopedMaterials("# 头像\n显示头像\n# 支付\n旧内容");
+  assert.equal(
+    materialsChanged(
+      previous,
+      scopedMaterials("# 头像\n显示头像\n# 支付\n新内容"),
+      `范围：头像\n验收项：显示头像\n待验项：${marker}`,
+    ),
+    true,
+  );
+});
