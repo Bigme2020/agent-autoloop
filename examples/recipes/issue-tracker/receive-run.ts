@@ -837,8 +837,25 @@ try {
         },
       );
       if (answers.length !== recovered.context.answers.length) {
-        if (!answers.length && !original.events.length && !(original.timers?.length || pendingTimers.size))
+        const obsoleteCards = recovered.context.answers
+          .filter((answer: { card?: unknown }) => !answers.includes(answer) && Number.isSafeInteger(answer.card))
+          .map((answer: { card: number }) => `card:${answer.card}`);
+        const isObsoleteNotification = ({ id: eventId, type }: { id?: unknown; type?: unknown }) =>
+          type === "card.answered" &&
+          typeof eventId === "string" &&
+          obsoleteCards.some(
+            (id: string) =>
+              eventId === id || (eventId.startsWith(`${id}:`) && /^:[1-9][0-9]*$/.test(eventId.slice(id.length))),
+          );
+        if (
+          !answers.length &&
+          !original.events.some((event: { id?: unknown; type?: unknown }) => !isObsoleteNotification(event)) &&
+          !(original.timers?.length || pendingTimers.size)
+        )
           throw new Error("Development agreement is no longer current");
+        recovered.context.events = recovered.context.events.filter(
+          (event: { id?: unknown; type?: unknown }) => !isObsoleteNotification(event),
+        );
         recovered.context.answers = answers;
         continuation.answers = answers;
       }

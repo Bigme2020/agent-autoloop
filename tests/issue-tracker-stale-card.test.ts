@@ -10,13 +10,16 @@ import { fileURLToPath } from "node:url";
 import { alignmentSession } from "../examples/recipes/issue-tracker/cmux.ts";
 
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
-for (const [name, choice, outage, fresh, mixed] of [
-  ["continue discussion with a closed pane", 1, false, false, false],
-  ["approval during tracker outage", 0, true, false, false],
-  ["current approval during tracker outage", 0, true, true, false],
-  ["mixed obsolete and current answers during tracker outage", 1, true, false, true],
+for (const [name, choice, outage, fresh, mixed, extra] of [
+  ["continue discussion with a closed pane", 1, false, false, false, ""],
+  ["approval during tracker outage", 0, true, false, false, ""],
+  ["current approval during tracker outage", 0, true, true, false, ""],
+  ["mixed obsolete and current answers during tracker outage", 1, true, false, true, ""],
+  ["obsolete answer with fresh dispatch", 1, true, false, false, "dispatch"],
+  ["obsolete answer with unrelated card notification", 1, true, false, false, "card"],
+  ["obsolete answer with timer wake-up", 1, true, false, false, "timer"],
 ] as const) {
-  test(`${name} ${fresh ? "keeps outage recovery" : "has no side effects when obsolete"}`, () => {
+  test(`${name} ${fresh || mixed || extra ? "keeps outage recovery" : "has no side effects when obsolete"}`, () => {
     const home = mkdtempSync(join(tmpdir(), "stale-card-"));
     try {
       const repo = join(home, "repo");
@@ -90,7 +93,40 @@ for (const [name, choice, outage, fresh, mixed] of [
       writeFileSync(
         context,
         JSON.stringify({
-          events: [],
+          events: [
+            {
+              id: "card:1:1",
+              source: "issue-tracker",
+              sourceName: "issue-tracker",
+              type: "card.answered",
+              subject: id,
+              summary: title,
+              detail: "",
+              link: "",
+              receivedAt: "2026-01-01T00:00:00.000Z",
+              hops: 0,
+            },
+            ...(mixed
+              ? [
+                  {
+                    id: "card:2",
+                    source: "issue-tracker",
+                    sourceName: "issue-tracker",
+                    type: "card.answered",
+                    subject: id,
+                    summary: title,
+                    detail: "",
+                    link: "",
+                    receivedAt: "2026-01-01T00:00:00.000Z",
+                    hops: 0,
+                  },
+                ]
+              : []),
+            ...(extra === "dispatch" ? [event] : []),
+            ...(extra === "card" ? [{ id: "card:10", source: "issue-tracker", type: "card.answered" }] : []),
+            ...(extra === "timer" ? [{ id: "timer:1", source: "issue-tracker", type: "timer.due" }] : []),
+          ],
+          timers: extra === "timer" ? [{ key: "wake", about: "check", at: "2026-01-01T00:00:00.000Z" }] : [],
           answers: [
             { card: 1, about: `${reference}\nissue-route:${token}`, title, options, choice },
             ...(mixed
@@ -147,7 +183,7 @@ for (const [name, choice, outage, fresh, mixed] of [
       );
       assert.equal(readFileSync(materials, "utf8"), "original materials");
       assert.equal(readFileSync(binding, "utf8"), "{}");
-      if (fresh || mixed) {
+      if (fresh || mixed || extra) {
         assert.equal(existsSync(calls), true);
         assert.match(run.stdout, /请核对工作项和访问权限/);
         if (mixed) {
@@ -194,7 +230,9 @@ for (const [name, choice, outage, fresh, mixed] of [
               },
             },
           );
-          assert.deepEqual(JSON.parse(readFileSync(resumed, "utf8")).answers[0], saved.answers[0]);
+          const resumedContext = JSON.parse(readFileSync(resumed, "utf8"));
+          assert.deepEqual(resumedContext.answers[0], saved.answers[0]);
+          assert.ok(!resumedContext.events.some((event: { id: string }) => event.id === "card:1:1"));
         }
       } else {
         assert.equal(existsSync(calls), false, "obsolete answer must not call tracker or cmux");
