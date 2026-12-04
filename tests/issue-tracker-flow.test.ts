@@ -594,6 +594,82 @@ for (const variant of ["normal", "snapshotless", "unbound", "child-owner", "chil
     }
   });
 
+for (const changedSection of ["outside", "acceptance"] as const)
+  test(`confirmed document scope is checked before installation: ${changedSection}`, async () => {
+    const id = changedSection === "outside" ? "ABC-598" : "ABC-698";
+    const docUrl = "https://example.invalid/prd";
+    const documentPath = join(home, "scoped-document.txt");
+    const fakeLark = join(desktopBin, "lark-cli");
+    const next = { ...item, id, rootId: id, titleDocumentUrl: docUrl };
+    writeFileSync(itemPath, JSON.stringify(next));
+    writeFileSync(documentPath, "# 头像\n显示头像\n# 支付\n旧内容");
+    writeFileSync(
+      fakeLark,
+      `#!${process.execPath}\nconst t=require('node:fs').readFileSync(${JSON.stringify(documentPath)},'utf8');const n=[...t].length;console.log(JSON.stringify({ok:true,identity:'user',data:{doc_id:'prd',markdown:t,has_more:false,offset:0,next_offset:n,total_length:n}}));\n`,
+      { mode: 0o700 },
+    );
+    writeFileSync(
+      alignmentOutput,
+      `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-confirm", title: `确认文档范围 ${id}`, text: `范围：头像〔文档范围：${docUrl} | # 头像〕\n验收项：显示头像\n待验项：无`, options: ["确认整份约定", "继续讨论"] }] })}\n\`\`\``,
+    );
+    writeFileSync(developmentOutput, "已完成开发");
+    writeFileSync(developmentEdit, "verified edit");
+    writeFileSync(
+      checkAction,
+      JSON.stringify({
+        path: documentPath,
+        value:
+          changedSection === "outside" ? "# 头像\n显示头像\n# 支付\n新内容" : "# 头像\n显示所有头像\n# 支付\n旧内容",
+      }),
+    );
+    try {
+      await source.event({
+        id: `scope-document-${id}`,
+        type: "issue.ready",
+        subject: id,
+        summary: "ready",
+        detail: JSON.stringify({ id, excluded: [], unassigned: [] }),
+      });
+      for (let i = 0; i < 150; i++) {
+        await worker.tick();
+        if (
+          (await owner.state()).cards.some((c: { title: string }) => c.title === `确认文档范围 ${id}`) &&
+          worker.entries().length === 0
+        )
+          break;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      const card = (await owner.state()).cards.find((c: { title: string }) => c.title === `确认文档范围 ${id}`);
+      assert.ok(card);
+      const worktree = join(home, `hasaki-worktree-${id}-avatar`);
+      const before = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
+      await approveAgreement(card);
+      for (let i = 0; i < 150; i++) {
+        await worker.tick();
+        if (existsSync(checkLog) && worker.entries().length === 0) break;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      assert.ok(existsSync(checkLog));
+      const after = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
+      assert.equal(after === before, changedSection === "acceptance");
+    } finally {
+      writeFileSync(itemPath, JSON.stringify(item));
+      for (const path of [
+        documentPath,
+        fakeLark,
+        alignmentOutput,
+        developmentOutput,
+        developmentEdit,
+        checkAction,
+        checkLog,
+        cmuxState,
+        piLog,
+        launchLog,
+      ])
+        rmSync(path, { force: true });
+    }
+  });
+
 for (const scopeChange of ["parent", "owner", "child"] as const)
   test(`material changed during checks cannot be installed: ${scopeChange}`, async () => {
     const id = scopeChange === "owner" ? "ABC-398" : scopeChange === "child" ? "ABC-498" : "ABC-98";

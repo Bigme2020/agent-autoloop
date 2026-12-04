@@ -39,6 +39,41 @@ export function materialContent(materials: Materials) {
   };
 }
 
-export function materialsChanged(previous: Materials, current: Materials) {
-  return JSON.stringify(materialContent(previous)) !== JSON.stringify(materialContent(current));
+export function materialsChanged(previous: Materials, current: Materials, agreement?: string) {
+  const before = materialContent(previous);
+  const after = materialContent(current);
+  if (JSON.stringify(before) === JSON.stringify(after)) return false;
+  const marker = agreement?.match(/〔文档范围：(https?:\/\/[^\s|〕]+) \| (# [^\n〕]+)〕/g);
+  if (
+    marker?.length !== 1 ||
+    !Array.isArray(previous.documents) ||
+    !Array.isArray(current.documents) ||
+    !Array.isArray(before.documents) ||
+    !Array.isArray(after.documents)
+  )
+    return true;
+  const match = /^〔文档范围：(https?:\/\/[^\s|〕]+) \| (# [^\n〕]+)〕$/.exec(marker[0]);
+  if (!match) return true;
+  const [url, heading] = match.slice(1);
+  const section = (document: unknown) => {
+    if (!document || typeof document !== "object" || !("url" in document) || !("text" in document)) return;
+    if (document.url !== url || typeof document.text !== "string" || /[<`~]/.test(document.text)) return;
+    const matches = [...document.text.matchAll(/^# [^\n]*$/gm)];
+    const headings = matches.map((entry) => entry[0]);
+    if (headings.filter((value) => value === heading).length !== 1) return;
+    const index = headings.indexOf(heading);
+    return {
+      headings,
+      body: document.text.slice(matches[index].index, matches[index + 1]?.index),
+      prefix: document.text.slice(0, matches[0].index),
+    };
+  };
+  const oldIndex = previous.documents.findIndex((document) => section(document));
+  const newIndex = current.documents.findIndex((document) => section(document));
+  if (oldIndex < 0 || oldIndex !== newIndex) return true;
+  const oldSection = section(previous.documents[oldIndex]);
+  const newSection = section(current.documents[newIndex]);
+  if (JSON.stringify(oldSection) !== JSON.stringify(newSection)) return true;
+  before.documents[oldIndex] = after.documents[newIndex];
+  return JSON.stringify(before) !== JSON.stringify(after);
 }

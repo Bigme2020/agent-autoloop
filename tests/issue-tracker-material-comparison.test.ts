@@ -1,4 +1,4 @@
-// Failure mode: harmless Markdown heading formatting forces another alignment, or substantive changes go unnoticed.
+// Failure mode: harmless Markdown heading formatting forces another alignment, or substantive changes go unnoticed; unverified document scope lets relevant edits through.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { materialsChanged } from "../examples/recipes/issue-tracker/material-comparison.ts";
@@ -21,6 +21,30 @@ test("equivalent heading formatting preserves the agreement but acceptance chang
     materialsChanged(original, materials("# Scope\nShow preview.\n\n## Acceptance\nShow all frames.")),
     true,
   );
+});
+
+test("confirmed exact document section permits only outside edits", () => {
+  const url = "https://example.invalid/prd";
+  const agreement = `范围：头像〔文档范围：${url} | # 头像〕\n验收项：显示头像\n待验项：无`;
+  const withDocument = (text: string) => ({ ...materials("requirements"), documents: [{ url, text }] });
+  const old = withDocument("# 头像\n显示头像\n# 支付\n原内容");
+  assert.equal(materialsChanged(old, withDocument("# 头像\n显示头像\n# 支付\n新内容"), agreement), false);
+  assert.equal(materialsChanged(old, withDocument("# 头像\n显示所有头像\n# 支付\n原内容"), agreement), true);
+  assert.equal(materialsChanged(old, withDocument("# 头像\n显示头像\n# 支付\n新内容")), true);
+  assert.equal(
+    materialsChanged(old, withDocument("# 头像\n显示头像\n# 支付\n新内容"), agreement.replace("# 头像", "# 头象")),
+    true,
+  );
+  assert.equal(
+    materialsChanged(
+      withDocument("#  头像\n显示头像\n# 支付\n旧内容"),
+      withDocument("#  头像\n显示头像\n# 支付\n新内容"),
+      agreement,
+    ),
+    true,
+  );
+  assert.equal(materialsChanged(old, withDocument("# 头像\n显示头像\n# 头像\n新内容"), agreement), true);
+  assert.equal(materialsChanged(old, withDocument("# 头像\n显示头像\n# 支付\n```\n新内容\n```"), agreement), true);
 });
 
 test("ambiguous fenced or HTML content is not normalized", () => {

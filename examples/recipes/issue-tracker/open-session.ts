@@ -49,6 +49,7 @@ try {
   let agreementPath: string | undefined;
   let developmentSkill = config.developmentSkill;
   let previousMaterials: Parameters<typeof materialsChanged>[0] | undefined;
+  let agreementText: string | undefined;
   let alignmentSessionId: string | undefined;
   if (phase !== undefined) {
     if (
@@ -88,6 +89,7 @@ try {
     )
       throw new Error("Development route changed");
     previousMaterials = route.materials;
+    if (agreement.materialSnapshot !== undefined) agreementText = agreement.text;
     alignmentSessionId = alignment.entry?.session;
     const bindingPath = join(stateDir, "agreements", `${digest}.${hash}.binding.json`);
     if (existsSync(bindingPath)) {
@@ -171,7 +173,8 @@ try {
     )
       throw new Error("工作区或工作项不匹配，请检查后重试。");
     const context = JSON.parse(readFileSync(materialPath, "utf8"));
-    const changed = agreementPath && (!previousMaterials || materialsChanged(previousMaterials, result.materials));
+    const changed =
+      agreementPath && (!previousMaterials || materialsChanged(previousMaterials, result.materials, agreementText));
     const temp = `${materialPath}.${process.pid}.tmp`;
     writeFileSync(
       temp,
