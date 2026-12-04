@@ -1,7 +1,7 @@
 // Failure modes: a snapshot-less frontend intent with stale screenshot evidence launches B, issues a new screenshot route, or completes a partially installed commit without approved material provenance; confirmed eligibility loss is mistaken for an access outage or replayed into new work; frontend selection can be forged or lost, or commit activity can bypass screenshot approval and actual installation; Git objects, refs or the real index are not hardened before the installed checkpoint; staged edits after an installed commit's lost writeback response are overwritten or block recovery; mixed and repeated wake-ups duplicate work or suppress unrelated questions; a completed claim loses wrapped pending timers; a pending bundle becomes unreachable after its claiming run expires while a late result remains valid; an old development answer restarts work after a newer agreement was accepted; distinct dispatches for one item lose recovery cards during an outage; a successful checked development result is rerun after a tracker outage; a failed development result is cached across hub retries; a cached receipt loses inputs merged into the same run; a claimed job loses its session or pending answers across separate outage turns and deferral; a fresh dispatch hides an agreement or development answer; batched dispatches are stranded or exceed the receipt timer limit; full receipts delay cancellation or moves of imminent timers; cached commit completions lack proof or use indirect HEAD refs.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -2236,10 +2236,16 @@ test("design choice pauses when frontend skill is missing", async () => {
       title: card.title,
       text: "范围：头像\n验收项：显示头像\n待验项：无",
       options: legacyOptions,
+      materialSnapshot: createHash("sha256").update(JSON.stringify(route.materials)).digest("hex"),
     };
+    const legacyDesignHash = createHash("sha256")
+      .update(JSON.stringify({ title: card.title, text: legacyAgreement.text, options: card.options }))
+      .digest("hex");
+    writeFileSync(join(directory, `${digest}.${legacyDesignHash}.design.json`), JSON.stringify({ mode: "frontend" }));
     const legacyHash = createHash("sha256").update(JSON.stringify(legacyAgreement)).digest("hex");
     const legacyToken = "a".repeat(64);
     writeFileSync(join(directory, `${digest}.${legacyHash}.json`), JSON.stringify(legacyAgreement));
+    writeFileSync(join(repo, ".git", "issue-tracker-workspaces", `${digest}.agreement-current.json`), legacyHash);
     writeFileSync(
       join(routes, `${legacyToken}.json`),
       JSON.stringify({
@@ -2270,7 +2276,7 @@ test("design choice pauses when frontend skill is missing", async () => {
       env: { ...process.env, AGENT_AUTOLOOP_CONTEXT: context },
       encoding: "utf8",
     });
-    assert.match(legacy.stderr, /Design choice/);
+    assert.match(legacy.stderr, /Design choice/, legacy.stdout);
     assert.equal(readFileSync(launchLog, "utf8").slice(before.length).includes("development"), false);
     await owner.resolve(recovery.id, "测试结束");
   } finally {
@@ -3150,7 +3156,7 @@ test("failed checks, changed content and lost eligibility never install a commit
   rmSync(developmentEdit);
 });
 
-test("manual stop between verification and lock prevents approved development and installation", async () => {
+test("manual stop wins the shared lock before approved development and installation", async () => {
   const next = { ...item, id: "RACE-STOP-05", rootId: "RACE-STOP-05" };
   const title = "并发停止前确认需求";
   writeFileSync(itemPath, JSON.stringify(next));
@@ -3180,11 +3186,12 @@ test("manual stop between verification and lock prevents approved development an
   const stateDir = join(repo, ".git", "issue-tracker-workspaces");
   const digest = createHash("sha256").update(next.id).digest("hex");
   const saved = JSON.parse(readFileSync(join(stateDir, `${digest}.alignment.json`), "utf8"));
-  const stoppedPi = join(home, "race-stopped-pi"),
-    racePi = join(home, "race-approved-pi");
+  const stoppedPi = join(home, "race-stopped-pi");
+  const entered = join(home, "race-stop-entered");
+  const release = join(home, "race-stop-release");
   writeFileSync(
     stoppedPi,
-    `#!${process.execPath}\nrequire('node:fs').writeFileSync(process.env.ISSUE_TRACKER_RECEIVER_OUTPUT,JSON.stringify({ineligible:true,item:{id:${JSON.stringify(next.id)},title:'Avatar'}}));`,
+    `#!${process.execPath}\nconst fs=require('node:fs'); fs.writeFileSync(${JSON.stringify(entered)},''); while(!fs.existsSync(${JSON.stringify(release)})) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,10); fs.writeFileSync(process.env.ISSUE_TRACKER_RECEIVER_OUTPUT,JSON.stringify({ineligible:true,item:{id:${JSON.stringify(next.id)},title:'Avatar'}}));`,
     { mode: 0o700 },
   );
   const manualArgs = [
@@ -3196,16 +3203,23 @@ test("manual stop between verification and lock prevents approved development an
     saved.entry.session,
     join(stateDir, "sessions"),
   ];
-  writeFileSync(
-    racePi,
-    `#!${process.execPath}\nconst cp=require('node:child_process'); const r=cp.spawnSync(${JSON.stringify(pi)},process.argv.slice(2),{env:process.env,stdio:'inherit'}); if(r.status!==0) process.exit(r.status ?? 1); const m=cp.spawnSync(process.execPath,${JSON.stringify(manualArgs)},{cwd:${JSON.stringify(saved.path)},env:{...process.env,ISSUE_TRACKER_PI:${JSON.stringify(stoppedPi)}},stdio:'ignore'}); if(m.status===0) process.exit(9);`,
-    { mode: 0o700 },
-  );
   const before = execFileSync("git", ["rev-parse", "HEAD"], { cwd: saved.path, encoding: "utf8" });
   const launches = readFileSync(launchLog, "utf8");
+  const manual = spawn(process.execPath, manualArgs, {
+    cwd: saved.path,
+    env: { ...process.env, ISSUE_TRACKER_PI: stoppedPi },
+    stdio: "ignore",
+  });
+  const finished = new Promise<number | null>((resolve, reject) => {
+    manual.once("error", reject);
+    manual.once("exit", resolve);
+  });
   try {
-    process.env.ISSUE_TRACKER_PI = racePi;
+    for (let i = 0; i < 200 && !existsSync(entered); i++) await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.ok(existsSync(entered), "manual stop acquired the alignment lock");
     await owner.answer(confirmation.id, { choice: 0 });
+    writeFileSync(release, "");
+    assert.notEqual(await finished, 0);
     for (let i = 0; i < 200; i++) {
       await worker.tick();
       if (existsSync(join(stateDir, `${digest}.stopped.json`)) && worker.entries().length === 0) break;
@@ -3215,7 +3229,7 @@ test("manual stop between verification and lock prevents approved development an
     assert.equal(readFileSync(launchLog, "utf8"), launches);
     assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: saved.path, encoding: "utf8" }), before);
   } finally {
-    process.env.ISSUE_TRACKER_PI = pi;
+    manual.kill();
     rmSync(alignmentOutput, { force: true });
   }
 });
