@@ -195,6 +195,43 @@ test("a reserved child cannot dispatch after moving beneath an excluded group", 
   }
 });
 
+test("legacy attempted parent keeps its recorded child reservation when its send is ambiguous", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-poll-"));
+  try {
+    let root = item("root");
+    const group = item("group", { type: "TASK", rootId: "root", parentId: "root", ownerId: "other" });
+    let child = item("child", { type: "TASK", rootId: "root", parentId: "root", ownerId: null });
+    const tracker: Tracker = {
+      async search() {
+        return {
+          metadata: { page: { offset: 0, total: 1, nextOffset: null } },
+          data: { items: [root], treeItems: [root, group, child] },
+        };
+      },
+      async detail(id) {
+        return { data: [root, group, child].find((entry) => entry.id === id)! };
+      },
+    };
+    const path = join(dir, "state.json");
+    await poll(tracker, pilot, path);
+    root = { ...root, ownerId: "me" };
+    await poll(tracker, pilot, path);
+    const state = JSON.parse(readFileSync(path, "utf8"));
+    delete state.reservations;
+    state.attempted = [state.events[0].id];
+    writeFileSync(path, JSON.stringify(state));
+    child = { ...child, parentId: "group", ownerId: "me" };
+    const result = await poll(tracker, pilot, path);
+    assert.equal(result.blocked, true);
+    assert.deepEqual(
+      result.events.map((event) => event.subject),
+      ["root"],
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("an accepted parent keeps newly eligible covered child work deduplicated", async () => {
   const dir = mkdtempSync(join(tmpdir(), "issue-poll-"));
   try {

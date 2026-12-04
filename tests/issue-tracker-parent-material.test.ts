@@ -127,6 +127,23 @@ test("a child receives its freshly rechecked parent PRD as data", async () => {
     child.description = "Acceptance changed after confirmation.";
     const changed = await receive(parentContext, { repo, categoryId: "avatar", memberId: "me" }, tracker, childDeps);
     assert.equal(materialsChanged(snapshot, changed.materials), true);
+
+    child.ownerId = null;
+    child.status = "COMPLETED";
+    const excludedContext = {
+      ...parentContext,
+      events: [
+        { ...parentContext.events[0], detail: JSON.stringify({ id: "root", excluded: ["child"], unassigned: [] }) },
+      ],
+    };
+    child.ownerId = "colleague";
+    child.status = "TODO";
+    const excluded = await receive(excludedContext, { repo, categoryId: "avatar", memberId: "me" }, tracker, childDeps);
+    assert.deepEqual(excluded.scopeExpansion, []);
+    child.ownerId = null;
+    child.status = "COMPLETED";
+    const terminal = await receive(excludedContext, { repo, categoryId: "avatar", memberId: "me" }, tracker, childDeps);
+    assert.deepEqual(terminal.scopeExpansion, []);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

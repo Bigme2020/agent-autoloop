@@ -172,6 +172,8 @@ try {
       realpathSync(result.path) !== realpathSync(process.cwd())
     )
       throw new Error("工作区或工作项不匹配，请检查后重试。");
+    if (Array.isArray(result.scopeExpansion) && result.scopeExpansion.length)
+      throw new Error("新增子项可能已独立派发，请先协调范围后继续。");
     const context = JSON.parse(readFileSync(materialPath, "utf8"));
     const changed =
       agreementPath && (!previousMaterials || materialsChanged(previousMaterials, result.materials, agreementText));

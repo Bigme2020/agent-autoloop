@@ -140,6 +140,20 @@ export async function poll(
   state.coverage = Object.assign(Object.create(null), state.coverage);
   const reservations: Record<string, string[]> = Object.assign(Object.create(null), state.reservations);
   state.reservations = reservations;
+  for (const event of state.events) {
+    const detail: unknown = JSON.parse(event.detail);
+    if (
+      detail &&
+      typeof detail === "object" &&
+      "id" in detail &&
+      typeof detail.id === "string" &&
+      "unassigned" in detail &&
+      Array.isArray(detail.unassigned) &&
+      detail.unassigned.every((id) => typeof id === "string") &&
+      !Object.hasOwn(reservations, detail.id)
+    )
+      reservations[detail.id] = detail.unassigned;
+  }
   if (!initial) {
     const quarantined = new Set<string>();
     for (const event of state.events) {

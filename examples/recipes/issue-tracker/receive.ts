@@ -158,7 +158,14 @@ export async function receive(
     .sort();
   const originalUnassigned: string[] = data.unassigned;
   const scopeExpansion = [...new Set([...unassigned, ...eligibleChildren])]
-    .filter((id) => !originalUnassigned.includes(id))
+    .filter((id) => {
+      const child = rows.get(id);
+      return (
+        !originalUnassigned.includes(id) &&
+        child?.deletedAt === null &&
+        (child.status === "TODO" || child.status === "IN_PROGRESS")
+      );
+    })
     .sort();
   const children = descendants
     .filter((entry) => unassigned.includes(entry.id) || eligibleChildren.includes(entry.id))

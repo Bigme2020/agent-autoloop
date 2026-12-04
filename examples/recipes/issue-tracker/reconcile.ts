@@ -36,6 +36,14 @@ export function reconcile(path: string, id: string, attempt: number, outcome: Ou
     if (!detail || typeof detail !== "object" || !("id" in detail) || typeof detail.id !== "string")
       throw new Error("Invalid pending event");
     if (outcome === "delivered") {
+      if (
+        "unassigned" in detail &&
+        Array.isArray(detail.unassigned) &&
+        detail.unassigned.every((id) => typeof id === "string")
+      ) {
+        state.reservations ??= Object.create(null);
+        state.reservations![detail.id] ??= detail.unassigned;
+      }
       if (!state.accepted.includes(detail.id)) state.accepted.push(detail.id);
     } else {
       delete state.ancestry[detail.id];

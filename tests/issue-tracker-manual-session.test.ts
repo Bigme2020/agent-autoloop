@@ -65,7 +65,7 @@ test("manual B resume requires the current matching route and starts the origina
       config = join(dir, "config.json");
     writeFileSync(
       pi,
-      `#!${process.execPath}\nrequire('node:fs').writeFileSync(process.env.ISSUE_TRACKER_RECEIVER_OUTPUT, JSON.stringify({item:{id:'ABC-1'},path:process.cwd(),materials:JSON.parse(process.env.FAKE_MATERIALS)}));`,
+      `#!${process.execPath}\nrequire('node:fs').writeFileSync(process.env.ISSUE_TRACKER_RECEIVER_OUTPUT, JSON.stringify({item:{id:'ABC-1'},path:process.cwd(),materials:JSON.parse(process.env.FAKE_MATERIALS),scopeExpansion:JSON.parse(process.env.FAKE_EXPANSION || '[]')}));`,
       { mode: 0o700 },
     );
     writeFileSync(
@@ -148,6 +148,12 @@ test("manual B resume requires the current matching route and starts the origina
     assert.notEqual(changed.status, 0, "changed materials must prevent development");
     assert.match(changed.stderr, /需求对齐/);
     assert.ok(changed.stderr.includes(alignmentSession(item)), "reopen command must use the original A session");
+    assert.throws(() => readFileSync(log));
+    const expanded = spawnSync(process.execPath, args, {
+      ...opts,
+      env: { ...opts.env, FAKE_EXPANSION: JSON.stringify(["child"]) },
+    });
+    assert.notEqual(expanded.status, 0, "manual continuation must respect the overlap hold");
     assert.throws(() => readFileSync(log));
     assert.equal(spawnSync(process.execPath, args, opts).status, 0);
     const launch = JSON.parse(readFileSync(log, "utf8"));

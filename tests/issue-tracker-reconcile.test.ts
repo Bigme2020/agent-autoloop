@@ -13,7 +13,7 @@ for (const outcome of ["delivered", "unsent"] as const) {
     const dir = mkdtempSync(join(tmpdir(), "issue-reconcile-"));
     try {
       const path = join(dir, "issue-tracker-state.json");
-      const event = { id: "stable", detail: JSON.stringify({ id: "parent" }) };
+      const event = { id: "stable", detail: JSON.stringify({ id: "parent", unassigned: ["child"] }) };
       writeFileSync(
         path,
         JSON.stringify({
@@ -34,6 +34,7 @@ for (const outcome of ["delivered", "unsent"] as const) {
       assert.deepEqual(result.accepted, outcome === "delivered" ? ["parent"] : []);
       assert.equal(Object.hasOwn(result.ancestry, "parent"), outcome === "delivered");
       assert.equal(Object.hasOwn(result.coverage, "parent"), outcome === "delivered");
+      assert.deepEqual(result.reservations?.parent, outcome === "delivered" ? ["child"] : undefined);
       reconcile(path, "stable", 1, outcome);
       assert.throws(() => reconcile(path, "stable", 1, outcome === "unsent" ? "delivered" : "unsent"));
     } finally {
