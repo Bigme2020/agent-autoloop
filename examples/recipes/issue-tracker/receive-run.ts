@@ -1546,9 +1546,9 @@ try {
             throw new Error("Eligibility recheck failed");
           const fresh = checkEligibility();
           if (fresh?.item?.id !== itemId || fresh.path !== result.path) throw new Error("Eligibility recheck failed");
+          if (intent.installed !== intent.commit && Array.isArray(fresh.scopeExpansion) && fresh.scopeExpansion.length)
+            throw new Error("Work item scope expansion requires coordination");
           if (current === intent.head) {
-            if (Array.isArray(fresh.scopeExpansion) && fresh.scopeExpansion.length)
-              throw new Error("Work item scope expansion requires coordination");
             rejectChangedMaterials(fresh);
           } else if (intent.installed !== intent.commit && !approvedMaterials(fresh))
             throw new Error("Requirement materials changed");

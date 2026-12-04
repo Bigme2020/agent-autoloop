@@ -1,4 +1,4 @@
-// Failure modes: accepted parent scope changes are blocked before realignment or start duplicate child work; a snapshot-less frontend intent with stale screenshot evidence launches B, issues a new screenshot route, or completes a partially installed commit without approved material provenance; confirmed eligibility loss is mistaken for an access outage or replayed into new work; frontend selection can be forged or lost, or commit activity can bypass screenshot approval and actual installation; Git objects, refs or the real index are not hardened before the installed checkpoint; staged edits after an installed commit's lost writeback response are overwritten or block recovery; mixed and repeated wake-ups duplicate work or suppress unrelated questions; a completed claim loses wrapped pending timers; a pending bundle becomes unreachable after its claiming run expires while a late result remains valid; an old development answer restarts work after a newer agreement was accepted; distinct dispatches for one item lose recovery cards during an outage; a successful checked development result is rerun after a tracker outage; a failed development result is cached across hub retries; a cached receipt loses inputs merged into the same run; a claimed job loses its session or pending answers across separate outage turns and deferral; a fresh dispatch hides an agreement or development answer; batched dispatches are stranded or exceed the receipt timer limit; full receipts delay cancellation or moves of imminent timers; cached commit completions lack proof or use indirect HEAD refs.
+// Failure modes: a reopened unassigned terminal child allows partially installed commit recovery to alter the index or publish before scope is resolved; accepted parent scope changes are blocked before realignment or start duplicate child work; a snapshot-less frontend intent with stale screenshot evidence launches B, issues a new screenshot route, or completes a partially installed commit without approved material provenance; confirmed eligibility loss is mistaken for an access outage or replayed into new work; frontend selection can be forged or lost, or commit activity can bypass screenshot approval and actual installation; Git objects, refs or the real index are not hardened before the installed checkpoint; staged edits after an installed commit's lost writeback response are overwritten or block recovery; mixed and repeated wake-ups duplicate work or suppress unrelated questions; a completed claim loses wrapped pending timers; a pending bundle becomes unreachable after its claiming run expires while a late result remains valid; an old development answer restarts work after a newer agreement was accepted; distinct dispatches for one item lose recovery cards during an outage; a successful checked development result is rerun after a tracker outage; a failed development result is cached across hub retries; a cached receipt loses inputs merged into the same run; a claimed job loses its session or pending answers across separate outage turns and deferral; a fresh dispatch hides an agreement or development answer; batched dispatches are stranded or exceed the receipt timer limit; full receipts delay cancellation or moves of imminent timers; cached commit completions lack proof or use indirect HEAD refs.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
@@ -3592,7 +3592,16 @@ test("a question mentioning agreement sections cannot authorize development", as
 
 test("receiver recovers a moved task ref without running development twice", async () => {
   const next = { ...item, id: "ABC-31", rootId: "ABC-31" };
-  writeFileSync(itemPath, JSON.stringify(next));
+  const child = {
+    ...item,
+    id: "ABC-31-child",
+    rootId: next.id,
+    parentId: next.id,
+    type: "TASK",
+    ownerId: "colleague",
+    status: "COMPLETED",
+  };
+  writeFileSync(itemPath, JSON.stringify({ ...next, children: [child] }));
   const title = "确认提交恢复需求";
   writeFileSync(
     alignmentOutput,
@@ -3608,7 +3617,7 @@ test("receiver recovers a moved task ref without running development twice", asy
     type: "issue.ready",
     subject: next.id,
     summary: "ready",
-    detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
+    detail: JSON.stringify({ id: next.id, excluded: [child.id], unassigned: [] }),
   });
   for (let i = 0; i < 200; i++) {
     await worker.tick();
@@ -3620,12 +3629,43 @@ test("receiver recovers a moved task ref without running development twice", asy
     (card: { title: string; state: string }) => card.title === title && card.state === "open",
   );
   assert.ok(designCard);
-  await chooseDesign(designCard);
+  rmSync(developmentOutput);
+  await approveAgreement(designCard);
+  let question;
+  for (let i = 0; i < 200; i++) {
+    await worker.tick();
+    question = (await owner.state()).cards.find(
+      (card: { title: string; state: string }) => card.title === "开发问题" && card.state === "open",
+    );
+    if (question && worker.entries().length === 0) break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.ok(question);
+  const terminalChild = { ...child, ownerId: null };
+  writeFileSync(itemPath, JSON.stringify({ ...next, children: [terminalChild] }));
+  const revisedTitle = "确认提交恢复后的范围";
+  writeFileSync(
+    alignmentOutput,
+    `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-confirm", title: revisedTitle, text: "范围：恢复\n验收项：一次提交\n待验项：无", options: ["确认整份约定", "继续讨论"] }] })}\n\`\`\``,
+  );
+  await owner.answer(question.id, { choice: 0 });
+  let revised;
+  for (let i = 0; i < 200; i++) {
+    await worker.tick();
+    revised = (await owner.state()).cards.find(
+      (card: { title: string; state: string }) => card.title === revisedTitle && card.state === "open",
+    );
+    if (revised && worker.entries().length === 0) break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.ok(revised);
+  await chooseDesign(revised);
+  writeFileSync(developmentOutput, "已完成开发");
   const stateDir = join(repo, ".git", "issue-tracker-workspaces");
   const routes = join(stateDir, "agreement-routes");
   const routeName = readdirSync(routes).find((name) => {
     const route = JSON.parse(readFileSync(join(routes, name), "utf8"));
-    return route.title === title && route.kind === "agreement";
+    return route.title === revisedTitle && route.kind === "agreement";
   });
   assert.ok(routeName);
   const route = JSON.parse(readFileSync(join(routes, routeName), "utf8"));
@@ -3637,7 +3677,7 @@ test("receiver recovers a moved task ref without running development twice", asy
       answers: [
         {
           card: 3100,
-          title,
+          title: revisedTitle,
           options: ["确认逻辑开发", "继续讨论"],
           choice: 0,
           about: `${route.reference}\nissue-route:${routeName.replace(/\.json$/, "")}`,
@@ -3726,6 +3766,19 @@ test("receiver recovers a moved task ref without running development twice", asy
   assert.ok(intentPath);
   const originalIntent = JSON.parse(readFileSync(intentPath, "utf8"));
   assert.equal(originalIntent.installed, undefined);
+  const originalIntentText = readFileSync(intentPath, "utf8");
+  const originalIndex = execFileSync(realGit, ["write-tree"], { cwd: worktree, encoding: "utf8" }).trim();
+  const originalWork = readFileSync(join(worktree, "file"), "utf8");
+  const originalProgress = readFileSync(progressLog, "utf8");
+  writeFileSync(itemPath, JSON.stringify({ ...next, children: [{ ...terminalChild, status: "TODO" }] }));
+  const expanded = spawnSync(process.execPath, [receiver], { cwd: repo, env, encoding: "utf8" });
+  assert.match(expanded.stderr, /scope expansion requires coordination/);
+  assert.equal(readFileSync(intentPath, "utf8"), originalIntentText);
+  assert.equal(execFileSync(realGit, ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), committed);
+  assert.equal(execFileSync(realGit, ["write-tree"], { cwd: worktree, encoding: "utf8" }).trim(), originalIndex);
+  assert.equal(readFileSync(join(worktree, "file"), "utf8"), originalWork);
+  assert.equal(readFileSync(progressLog, "utf8"), originalProgress);
+  writeFileSync(itemPath, JSON.stringify({ ...next, children: [terminalChild] }));
   writeFileSync(join(worktree, "file"), "staged after interrupted install");
   execFileSync(realGit, ["add", "file"], { cwd: worktree });
   const interruptedIndex = execFileSync(realGit, ["write-tree"], { cwd: worktree, encoding: "utf8" }).trim();
