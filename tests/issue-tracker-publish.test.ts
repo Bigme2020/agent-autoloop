@@ -7,6 +7,19 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { publishPending } from "../examples/recipes/issue-tracker/publish.ts";
 
+test("legacy hold does not publish already pending events", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-publish-"));
+  try {
+    const path = join(dir, "state.json");
+    const state = { accepted: ["parent"], events: [{ id: "pending", detail: "{}" }] };
+    writeFileSync(path, JSON.stringify(state));
+    assert.equal(await publishPending("http://127.0.0.1:1", "fake", path), false);
+    assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), state);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("quarantined work does not prevent publishing unrelated work", async () => {
   const dir = mkdtempSync(join(tmpdir(), "issue-publish-"));
   const seen: string[] = [];
@@ -72,7 +85,14 @@ test("a partial batch resumes at the unacknowledged event with its original scop
     }));
     writeFileSync(
       path,
-      JSON.stringify({ baseline: [], pending: [], accepted: [], ancestry: { one: [], two: [] }, events }),
+      JSON.stringify({
+        baseline: [],
+        pending: [],
+        accepted: [],
+        ancestry: { one: [], two: [] },
+        reservations: { one: [], two: [] },
+        events,
+      }),
     );
     await assert.rejects(publishPending(`http://127.0.0.1:${address.port}`, "fake-source-key", path));
     assert.deepEqual(JSON.parse(readFileSync(path, "utf8")).events, [events[1]]);
@@ -156,6 +176,7 @@ test("a lost response retries the same event and acknowledges it only after a du
         pending: [],
         accepted: [],
         ancestry: { one: [] },
+        reservations: { one: [] },
         events: [
           {
             id: "stable",

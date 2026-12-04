@@ -8,6 +8,7 @@ type State = {
   pending: string[];
   accepted: string[];
   ancestry: Record<string, string[]>;
+  reservations?: Record<string, string[]>;
   events: Event[];
   unrouted?: string[];
   quarantined?: string[];
@@ -16,6 +17,7 @@ type State = {
 };
 export async function publishPending(url: string, key: string, path: string): Promise<boolean> {
   const state: State = JSON.parse(readFileSync(path, "utf8"));
+  if (state.accepted.some((id) => !Object.hasOwn(state.reservations ?? {}, id))) return false;
   const client = hubClient(url, key);
   let unrouted = false;
   for (const event of [...state.events]) {

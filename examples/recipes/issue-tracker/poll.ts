@@ -154,6 +154,11 @@ export async function poll(
     )
       reservations[detail.id] = detail.unassigned;
   }
+  if (state.accepted.some((id) => !Object.hasOwn(reservations, id))) {
+    writeFileSync(`${path}.tmp`, JSON.stringify(state), { mode: 0o600 });
+    renameSync(`${path}.tmp`, path);
+    return { events: [], blocked: true };
+  }
   if (!initial) {
     const quarantined = new Set<string>();
     for (const event of state.events) {
