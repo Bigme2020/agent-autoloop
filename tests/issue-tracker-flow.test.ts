@@ -1,4 +1,4 @@
-// Failure modes: a reopened unassigned terminal child allows partially installed commit recovery to alter the index or publish before scope is resolved; accepted parent scope changes are blocked before realignment or start duplicate child work; a snapshot-less frontend intent with stale screenshot evidence launches B, issues a new screenshot route, or completes a partially installed commit without approved material provenance; confirmed eligibility loss is mistaken for an access outage or replayed into new work; frontend selection can be forged or lost, or commit activity can bypass screenshot approval and actual installation; Git objects, refs or the real index are not hardened before the installed checkpoint; staged edits after an installed commit's lost writeback response are overwritten or block recovery; mixed and repeated wake-ups duplicate work or suppress unrelated questions; a completed claim loses wrapped pending timers; a pending bundle becomes unreachable after its claiming run expires while a late result remains valid; an old development answer restarts work after a newer agreement was accepted; distinct dispatches for one item lose recovery cards during an outage; a successful checked development result is rerun after a tracker outage; a failed development result is cached across hub retries; a cached receipt loses inputs merged into the same run; a claimed job loses its session or pending answers across separate outage turns and deferral; a fresh dispatch hides an agreement or development answer; batched dispatches are stranded or exceed the receipt timer limit; full receipts delay cancellation or moves of imminent timers; cached commit completions lack proof or use indirect HEAD refs.
+// Failure modes: a design revision changes at the final pre-write check and leaves an intent that blocks realignment; a reopened unassigned terminal child allows partially installed commit recovery to alter the index or publish before scope is resolved; accepted parent scope changes are blocked before realignment or start duplicate child work; a snapshot-less frontend intent with stale screenshot evidence launches B, issues a new screenshot route, or completes a partially installed commit without approved material provenance; confirmed eligibility loss is mistaken for an access outage or replayed into new work; frontend selection can be forged or lost, or commit activity can bypass screenshot approval and actual installation; Git objects, refs or the real index are not hardened before the installed checkpoint; staged edits after an installed commit's lost writeback response are overwritten or block recovery; mixed and repeated wake-ups duplicate work or suppress unrelated questions; a completed claim loses wrapped pending timers; a pending bundle becomes unreachable after its claiming run expires while a late result remains valid; an old development answer restarts work after a newer agreement was accepted; distinct dispatches for one item lose recovery cards during an outage; a successful checked development result is rerun after a tracker outage; a failed development result is cached across hub retries; a cached receipt loses inputs merged into the same run; a claimed job loses its session or pending answers across separate outage turns and deferral; a fresh dispatch hides an agreement or development answer; batched dispatches are stranded or exceed the receipt timer limit; full receipts delay cancellation or moves of imminent timers; cached commit completions lack proof or use indirect HEAD refs.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
@@ -189,7 +189,11 @@ globalThis.fetch = async (input, init) => {
 const source = hubClient(url, sourceKey),
   owner = hubClient(url, ownerKey),
   worker = createWorker({ hub: hubClient(url, workerKey), name: "receiver", wait: 0 });
-async function chooseDesign(card: { id: number; title: string; options: string[] }, frontend = false) {
+async function chooseDesign(
+  card: { id: number; title: string; options: string[] },
+  frontend = false,
+  revision = "fixture-revision",
+) {
   assert.deepEqual(card.options, ["有设计稿", "没有设计稿", "继续讨论"]);
   if (frontend) {
     const config = JSON.parse(readFileSync(configPath, "utf8"));
@@ -199,7 +203,7 @@ async function chooseDesign(card: { id: number; title: string; options: string[]
       JSON.stringify({
         ...config,
         designReferences: { ...config.designReferences, [id]: `design://${id}` },
-        designVerifier: [process.execPath, "-e", "process.stdout.write('fixture-revision')", "--"],
+        designVerifier: [process.execPath, "-e", `process.stdout.write(${JSON.stringify(revision)})`, "--"],
       }),
     );
   }
@@ -222,8 +226,9 @@ async function approveAgreement(
   card: { id: number; title: string; options: string[] },
   frontend = false,
   text?: string,
+  revision?: string,
 ) {
-  const confirmation = await chooseDesign(card, frontend);
+  const confirmation = await chooseDesign(card, frontend, revision);
   await owner.answer(confirmation.id, text ? { choice: 0, text } : { choice: 0 });
   return confirmation;
 }
@@ -2685,22 +2690,37 @@ test("old screenshot cannot approve identical agreement after material changes",
 
 async function screenshotRecovery(
   installState:
-    "attempted" | "ambiguous" | "writeback" | "legacy-material" | "legacy-partial" | "design-partial" | undefined,
+    | "attempted"
+    | "ambiguous"
+    | "writeback"
+    | "legacy-material"
+    | "legacy-partial"
+    | "design-partial"
+    | "late-new"
+    | "late-recovery"
+    | "late-ambiguous"
+    | undefined,
 ) {
   const id =
-    installState === "design-partial"
-      ? "SHOT-7"
-      : installState === "legacy-partial"
-        ? "SHOT-6"
-        : installState === "legacy-material"
-          ? "SHOT-5"
-          : installState === "writeback"
-            ? "SHOT-4"
-            : installState === "ambiguous"
-              ? "SHOT-3"
-              : installState
-                ? "SHOT-1"
-                : "SHOT-2";
+    installState === "late-ambiguous"
+      ? "SHOT-10"
+      : installState === "late-new"
+        ? "SHOT-8"
+        : installState === "late-recovery"
+          ? "SHOT-9"
+          : installState === "design-partial"
+            ? "SHOT-7"
+            : installState === "legacy-partial"
+              ? "SHOT-6"
+              : installState === "legacy-material"
+                ? "SHOT-5"
+                : installState === "writeback"
+                  ? "SHOT-4"
+                  : installState === "ambiguous"
+                    ? "SHOT-3"
+                    : installState
+                      ? "SHOT-1"
+                      : "SHOT-2";
   const title = `确认截图需求 ${id}`;
   const next = { ...item, id, rootId: id };
   const originalPi = readFileSync(pi, "utf8");
@@ -2826,6 +2846,80 @@ async function screenshotRecovery(
     assertAgreementOnly();
     assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), before);
     writeFileSync(developmentOutput, "已完成开发");
+    if (installState === "late-new" || installState === "late-recovery" || installState === "late-ambiguous") {
+      const localGit = (...args: string[]) => execFileSync(realGit, args, { cwd: worktree, encoding: "utf8" }).trim();
+      const stateDir = join(repo, ".git", "issue-tracker-workspaces");
+      const intents = join(stateDir, "commit-intents");
+      let trigger = replacement;
+      if (installState !== "late-new") {
+        writeFileSync(checkAction, JSON.stringify({ path: trackerDown, value: "down" }));
+        await owner.answer(replacement.id, { choice: 0 });
+        trigger = await waitCard("请核对工作项和访问权限");
+        rmSync(trackerDown);
+        rmSync(checkAction, { force: true });
+        if (installState === "late-ambiguous") {
+          const pending = readdirSync(intents)
+            .map((name) => JSON.parse(readFileSync(join(intents, name), "utf8")))
+            .find((intent) => intent.itemId === id);
+          assert.ok(pending);
+          localGit("update-ref", pending.ref, pending.commit, pending.head);
+          localGit("update-ref", pending.ref, pending.head, pending.commit);
+        }
+      }
+      const counter = join(home, `late-design-count-${id}`);
+      writeFileSync(counter, "0");
+      const currentConfig = JSON.parse(readFileSync(configPath, "utf8"));
+      const intentState = join(home, `late-design-intent-${id}`);
+      currentConfig.designVerifier = [
+        process.execPath,
+        "-e",
+        `const fs=require('node:fs'); const p=${JSON.stringify(counter)}; const n=Number(fs.readFileSync(p))+1; fs.writeFileSync(p,String(n)); if(n===3) { const d=${JSON.stringify(intents)}; const f=fs.readdirSync(d).map(x=>JSON.parse(fs.readFileSync(d+'/'+x))).find(x=>x.itemId===${JSON.stringify(id)}); fs.writeFileSync(${JSON.stringify(intentState)},f.installState); } process.stdout.write(n >= 3 ? 'fixture-revision-2' : 'fixture-revision')`,
+        "--",
+      ];
+      writeFileSync(configPath, JSON.stringify(currentConfig));
+      const index = localGit("write-tree");
+      const calls = readFileSync(piLog, "utf8")
+        .trim()
+        .split("\n")
+        .map((line: string) => JSON.parse(line));
+      const alignment = calls.find((args: string[]) => args.includes(`${id} · 需求对齐`));
+      await owner.answer(trigger.id, { choice: 0 });
+      const blocked = await waitCard("请核对工作项和访问权限");
+      assert.match(blocked.text, installState === "late-ambiguous" ? /无法确认先前的提交是否曾经安装/ : /设计/);
+      assert.equal(readFileSync(counter, "utf8"), "3");
+      assert.equal(readFileSync(intentState, "utf8"), "unattempted");
+      assert.equal(localGit("rev-parse", "HEAD"), before);
+      assert.equal(localGit("write-tree"), index);
+      assertAgreementOnly();
+      const pending = readdirSync(intents).some(
+        (name) => JSON.parse(readFileSync(join(intents, name), "utf8")).itemId === id,
+      );
+      if (installState === "late-ambiguous") {
+        assert.ok(pending);
+        return;
+      }
+      assert.ok(!pending);
+      writeFileSync(
+        developmentOutput,
+        `请验收截图\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-screenshot", title: "验收截图", text: "请查看截图", options: ["通过", "修改"], about: "screenshot.png" }] })}\n\`\`\``,
+      );
+      await owner.answer(blocked.id, { choice: 0 });
+      const renewed = await waitCard(title);
+      const resumed = readFileSync(piLog, "utf8")
+        .trim()
+        .split("\n")
+        .map((line: string) => JSON.parse(line))
+        .at(-1);
+      assert.equal(resumed[resumed.indexOf("--session-id") + 1], alignment[alignment.indexOf("--session-id") + 1]);
+      const confirmation = await approveAgreement(renewed, true, undefined, "fixture-revision-2");
+      assert.match(confirmation.text, /fixture-revision-2/);
+      const fresh = await waitCard("验收截图");
+      assert.notEqual(fresh.id, replacement.id);
+      assert.equal(localGit("rev-parse", "HEAD"), before);
+      assert.equal(localGit("write-tree"), index);
+      assertAgreementOnly();
+      return;
+    }
     writeFileSync(checkAction, JSON.stringify({ path: trackerDown, value: "down" }));
     await owner.answer(replacement.id, { choice: 0 });
     const outage = await waitCard("请核对工作项和访问权限");
@@ -3054,6 +3148,9 @@ async function screenshotRecovery(
     }
   }
 }
+
+for (const installState of ["late-new", "late-recovery", "late-ambiguous"] as const)
+  test(`late design drift permits fresh approval (${installState})`, () => screenshotRecovery(installState));
 
 for (const installState of ["attempted", undefined, "ambiguous"] as const)
   test(`frontend screenshots wait for the human before committing (${installState ?? "legacy"})`, () =>

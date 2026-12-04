@@ -1401,8 +1401,7 @@ try {
           route?.materials &&
           createHash("sha256").update(JSON.stringify(route.materials)).digest("hex") === agreement.materialSnapshot &&
           !materialsChanged(route.materials, fresh.materials, agreement.text);
-        const rejectChangedMaterials = (fresh: typeof result) => {
-          if (approvedMaterials(fresh)) return;
+        const invalidateUninstalledIntent = () => {
           const intent = JSON.parse(readFileSync(intentPath, "utf8"));
           refTransaction(intent.head);
           const reflog = spawnSync("git", ["reflog", "show", "--format=%H", pinnedRef], {
@@ -1422,7 +1421,23 @@ try {
           renameSync(intentPath, join(invalidatedDir, `${restoredIntentKey ?? turnKey}.json`));
           restoredIntentKey = undefined;
           restoredIntentRequired = false;
+        };
+        const rejectChangedMaterials = (fresh: typeof result) => {
+          if (approvedMaterials(fresh)) return;
+          invalidateUninstalledIntent();
           throw new Error("Requirement materials changed");
+        };
+        const verifyDesignBeforeInstall = (canInvalidate: boolean) => {
+          if (selected.mode !== "frontend") return;
+          try {
+            verifyDesign(config, itemId, selected.design);
+          } catch (error) {
+            if (error instanceof Error && error.message === "Design changed" && canInvalidate) {
+              invalidateUninstalledIntent();
+              rmSync(screenshotCurrentPath, { force: true });
+            }
+            throw error;
+          }
         };
         const markInstalled = () => {
           const temporary = `${intentPath}.${process.pid}.installed.tmp`;
@@ -1637,12 +1652,12 @@ try {
             const indexTree = git("write-tree");
             if (indexTree !== git("rev-parse", `${intent.head}^{tree}`) && indexTree !== intent.tree)
               throw new Error("Workspace index changed");
+            verifyDesignBeforeInstall(current === intent.head);
             if (current === intent.head && intent.installState === "unattempted") {
               const temporary = `${intentPath}.${process.pid}.tmp`;
               writeFileSync(temporary, JSON.stringify({ ...intent, installState: "attempted" }), { mode: 0o600 });
               renameSync(temporary, intentPath);
             }
-            if (selected.mode === "frontend") verifyDesign(config, itemId, selected.design);
             refTransaction(current, current === intent.head ? intent.commit : undefined);
             git("read-tree", intent.commit);
             refTransaction(intent.commit);
@@ -1951,13 +1966,13 @@ try {
                   if (readFileSync(currentAgreementPath, "utf8") !== route.hash)
                     throw new Error("Development agreement is no longer current");
                 }
+                verifyDesignBeforeInstall(true);
                 const installing = JSON.parse(readFileSync(intentPath, "utf8"));
                 const installingTemp = `${intentPath}.${process.pid}.tmp`;
                 writeFileSync(installingTemp, JSON.stringify({ ...installing, installState: "attempted" }), {
                   mode: 0o600,
                 });
                 renameSync(installingTemp, intentPath);
-                if (selected.mode === "frontend") verifyDesign(config, itemId, selected.design);
                 refTransaction(head, commit);
                 realIndex("read-tree", commit);
                 refTransaction(commit);
