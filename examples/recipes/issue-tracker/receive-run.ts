@@ -35,6 +35,7 @@ import { preflight, protectedWorkspace } from "./launcher-preflight.ts";
 import { publishProgress } from "./progress.ts";
 import { readableScreenshot } from "./screenshot.ts";
 import { materialsChanged } from "./material-comparison.ts";
+import { designEvidence, verifyDesign } from "./design-evidence.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "issue-receiver-"));
 let reference = "";
@@ -1030,7 +1031,7 @@ try {
       hash: string,
       title: unknown,
       options: unknown,
-      binding?: { mode: string; skill: string },
+      binding?: { mode: string; skill: string; design?: { reference: string; revision: string } },
       screenshot?: { source: string; image: string; tree: string; head: string; nonce: string },
     ) => {
       const token = randomBytes(32).toString("hex");
@@ -1085,6 +1086,28 @@ try {
       renameSync(materialTemp, materialPath);
       route = undefined;
     }
+    const verificationIntentPath = join(stateDir, "commit-intents", `${restoredIntentKey ?? turnKey}.json`);
+    const verificationIntent = existsSync(verificationIntentPath)
+      ? JSON.parse(readFileSync(verificationIntentPath, "utf8"))
+      : undefined;
+    const installedProof =
+      verificationIntent &&
+      typeof verificationIntent.commit === "string" &&
+      verificationIntent.installed === verificationIntent.commit;
+    if (route?.binding?.mode === "frontend") {
+      const pending = verificationIntent;
+      if (!pending || pending.installed !== pending.commit) {
+        try {
+          verifyDesign(config, itemId, route.binding.design);
+        } catch (error) {
+          if (error instanceof Error && error.message === "Design changed" && pending)
+            throw new Error("Design changed during commit installation");
+          if (!(error instanceof Error) || error.message !== "Design changed") throw error;
+          rmSync(join(stateDir, `${digest}.screenshot-current.json`), { force: true });
+          route = undefined;
+        }
+      }
+    }
     const currentDevelopmentPath = join(stateDir, `${digest}.development-current.json`);
     const previousDevelopment = existsSync(currentDevelopmentPath)
       ? JSON.parse(readFileSync(currentDevelopmentPath, "utf8"))
@@ -1100,7 +1123,6 @@ try {
       const answer = recovered.context.answers.find(
         (candidate: { about?: unknown }) => JSON.stringify(routeFor(candidate, itemId)) === JSON.stringify(route),
       );
-      const bindingPath = join(agreementDir, `${digest}.${route.hash}.binding.json`);
       const choicePath = join(agreementDir, `${digest}.${route.hash}.design.json`);
       const mode = answer?.choice === 0 ? "frontend" : "logic";
       if (existsSync(choicePath)) {
@@ -1112,13 +1134,7 @@ try {
       const skill = mode === "frontend" ? config.frontendSkill : config.developmentSkill;
       if (typeof skill !== "string" || !skill)
         throw new Error(mode === "frontend" ? "Missing frontendSkill" : "Selected development skill is not configured");
-      const selected = { mode, skill };
-      if (existsSync(bindingPath)) {
-        const saved = JSON.parse(readFileSync(bindingPath, "utf8"));
-        if (saved.mode !== mode || saved.skill !== skill) throw new Error("Development binding changed");
-      } else {
-        writeFileSync(bindingPath, JSON.stringify(selected), { mode: 0o600, flag: "wx" });
-      }
+      const selected = { mode, skill, ...(mode === "frontend" ? { design: designEvidence(config, itemId) } : {}) };
       const agreement = JSON.parse(readFileSync(join(agreementDir, `${digest}.${route.hash}.json`), "utf8"));
       if (
         createHash("sha256").update(JSON.stringify(agreement)).digest("hex") !== route.hash ||
@@ -1126,12 +1142,24 @@ try {
           createHash("sha256").update(JSON.stringify(route.materials)).digest("hex") !== agreement.materialSnapshot)
       )
         throw new Error("Agreement content changed");
+      const acceptedAgreement = selected.design ? { ...agreement, design: selected.design } : agreement;
+      const acceptedHash = createHash("sha256").update(JSON.stringify(acceptedAgreement)).digest("hex");
+      const acceptedPath = join(agreementDir, `${digest}.${acceptedHash}.json`);
+      if (!existsSync(acceptedPath))
+        writeFileSync(acceptedPath, JSON.stringify(acceptedAgreement), { mode: 0o600, flag: "wx" });
+      const bindingPath = join(agreementDir, `${digest}.${acceptedHash}.binding.json`);
+      if (existsSync(bindingPath)) {
+        const saved = JSON.parse(readFileSync(bindingPath, "utf8"));
+        if (JSON.stringify(saved) !== JSON.stringify(selected)) throw new Error("Development binding changed");
+      } else {
+        writeFileSync(bindingPath, JSON.stringify(selected), { mode: 0o600, flag: "wx" });
+      }
       const options = [mode === "frontend" ? "确认前端设计开发" : "确认逻辑开发", "继续讨论"];
       const ask = {
         title: agreement.title,
-        text: agreement.text,
+        text: `${agreement.text}${selected.design ? `\n设计资料：${selected.design.reference}\n设计版本：${selected.design.revision}` : ""}`,
         options,
-        about: issueRoute("agreement", route.hash, agreement.title, options, selected),
+        about: issueRoute("agreement", acceptedHash, agreement.title, options, selected),
       };
       const outputText = withPendingTimer(
         `待你处理：请确认需求范围\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [ask] }).replace(/`/g, "\\u0060")}\n\`\`\`\n`,
@@ -1185,11 +1213,7 @@ try {
         throw new Error("Invalid development binding");
       if (existsSync(bindingPath)) {
         const saved = JSON.parse(readFileSync(bindingPath, "utf8"));
-        if (
-          saved.mode !== selected.mode ||
-          (route.kind === "development" && route.binding && saved.skill !== selected.skill)
-        )
-          throw new Error("Development binding changed");
+        if (JSON.stringify(saved) !== JSON.stringify(selected)) throw new Error("Development binding changed");
         selected.skill = saved.skill;
       } else {
         writeFileSync(bindingPath, JSON.stringify(selected), { mode: 0o600, flag: "wx" });
@@ -1203,6 +1227,11 @@ try {
           createHash("sha256").update(JSON.stringify(route.materials)).digest("hex") !== agreement.materialSnapshot)
       )
         throw new Error("Agreement content changed");
+      if (!installedProof && selected.mode === "frontend") {
+        if (JSON.stringify(agreement.design) !== JSON.stringify(selected.design))
+          throw new Error("Invalid design evidence");
+        verifyDesign(config, itemId, selected.design);
+      }
       if (!restoredIntentKey && !existsSync(join(stateDir, "commit-intents", `${turnKey}.json`))) {
         if (route.kind === "agreement" || !currentAgreement) {
           const temporary = `${currentAgreementPath}.${process.pid}.tmp`;
@@ -1613,6 +1642,7 @@ try {
               writeFileSync(temporary, JSON.stringify({ ...intent, installState: "attempted" }), { mode: 0o600 });
               renameSync(temporary, intentPath);
             }
+            if (selected.mode === "frontend") verifyDesign(config, itemId, selected.design);
             refTransaction(current, current === intent.head ? intent.commit : undefined);
             git("read-tree", intent.commit);
             refTransaction(intent.commit);
@@ -1927,6 +1957,7 @@ try {
                   mode: 0o600,
                 });
                 renameSync(installingTemp, intentPath);
+                if (selected.mode === "frontend") verifyDesign(config, itemId, selected.design);
                 refTransaction(head, commit);
                 realIndex("read-tree", commit);
                 refTransaction(commit);
@@ -2308,15 +2339,19 @@ try {
       about = `${continuation.reference}\nissue-continuation:${token}`;
     }
     const text =
-      error instanceof Error && error.message === "Missing frontendSkill"
-        ? "已选择有设计稿，请在接收配置中设置 frontendSkill，然后继续。"
-        : error instanceof Error && error.message === "Work item scope expansion requires coordination"
-          ? "新增子项可能已独立派发。请先协调子项负责人，恢复原排除范围后继续；当前不能自动扩大范围。"
-          : error instanceof Error && error.message === "Commit installation is ambiguous"
-            ? "无法确认先前的提交是否曾经安装，请检查任务分支和 reflog 后再继续。"
-            : openCommand
-              ? `暂时无法核对资料或继续会话，请检查连接和权限。打开会话：${openCommand}`
-              : "暂时无法核对工作项或准备会话，请检查连接、权限和本地环境。";
+      error instanceof Error && error.message === "Design changed during commit installation"
+        ? "设计版本已变化，但先前提交的安装状态尚未确认。请检查任务工作目录的分支、reflog、索引和保留的提交记录，确认改动归属并协调恢复后，再重新对齐确认需求和截图；不要直接重置或回退。"
+        : error instanceof Error && /design (reference|verifier|verification|evidence|changed)/i.test(error.message)
+          ? "设计资料或版本无法核对，请检查工作项的设计链接和只读核对命令；设计有变化时重新确认范围并截图。"
+          : error instanceof Error && error.message === "Missing frontendSkill"
+            ? "已选择有设计稿，请在接收配置中设置 frontendSkill，然后继续。"
+            : error instanceof Error && error.message === "Work item scope expansion requires coordination"
+              ? "新增子项可能已独立派发。请先协调子项负责人，恢复原排除范围后继续；当前不能自动扩大范围。"
+              : error instanceof Error && error.message === "Commit installation is ambiguous"
+                ? "无法确认先前的提交是否曾经安装，请检查任务分支和 reflog 后再继续。"
+                : openCommand
+                  ? `暂时无法核对资料或继续会话，请检查连接和权限。打开会话：${openCommand}`
+                  : "暂时无法核对工作项或准备会话，请检查连接、权限和本地环境。";
     process.stdout.write(
       `待你处理：请核对工作项和访问权限\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: continuation ? `issue-receiver:${createHash("sha256").update(continuation.reference).digest("hex")}` : "issue-receiver", title: "请核对工作项和访问权限", text, options: ["已恢复，继续", "稍后再说"], recommend: 0, about }] })}\n\`\`\`\n`,
     );

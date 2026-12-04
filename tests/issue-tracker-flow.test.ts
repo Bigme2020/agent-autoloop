@@ -188,6 +188,18 @@ const source = hubClient(url, sourceKey),
   worker = createWorker({ hub: hubClient(url, workerKey), name: "receiver", wait: 0 });
 async function chooseDesign(card: { id: number; title: string; options: string[] }, frontend = false) {
   assert.deepEqual(card.options, ["有设计稿", "没有设计稿", "继续讨论"]);
+  if (frontend) {
+    const config = JSON.parse(readFileSync(configPath, "utf8"));
+    const id = JSON.parse(readFileSync(itemPath, "utf8")).id;
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        ...config,
+        designReferences: { ...config.designReferences, [id]: `design://${id}` },
+        designVerifier: [process.execPath, "-e", "process.stdout.write('fixture-revision')", "--"],
+      }),
+    );
+  }
   await owner.answer(card.id, { choice: frontend ? 0 : 1 });
   for (let i = 0; i < 200; i++) {
     await worker.tick();
@@ -2338,7 +2350,7 @@ test("hub dispatch, answer and revalidation resume the same alignment session", 
 test("trusted frontend confirmation selects its skill and cannot create a commit", async () => {
   const next = { ...item, id: "FRONT-1", rootId: "FRONT-1" };
   const originalPi = readFileSync(pi, "utf8");
-  const originalLog = readFileSync(piLog);
+  const originalLog = existsSync(piLog) ? readFileSync(piLog) : Buffer.from("");
   writeFileSync(
     pi,
     originalPi.replaceAll(
@@ -2348,7 +2360,15 @@ test("trusted frontend confirmation selects its skill and cannot create a commit
   );
   writeFileSync(itemPath, JSON.stringify(next));
   const config = JSON.parse(readFileSync(configPath, "utf8"));
-  writeFileSync(configPath, JSON.stringify({ ...config, frontendSkill: "/ship-logic-frontend" }));
+  writeFileSync(
+    configPath,
+    JSON.stringify({
+      ...config,
+      frontendSkill: "/ship-logic-frontend",
+      designReferences: { [next.id]: `design://${next.id}` },
+      designVerifier: [process.execPath, "-e", "process.stdout.write('fixture-revision')", "--"],
+    }),
+  );
   writeFileSync(
     alignmentOutput,
     `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-confirm", title: "确认前端需求", text: "范围：头像\n验收项：显示头像\n待验项：无", options: ["确认整份约定", "继续讨论"] }] })}\n\`\`\``,
@@ -2384,6 +2404,8 @@ test("trusted frontend confirmation selects its skill and cannot create a commit
   }
   assert.ok(confirmation);
   assert.deepEqual(confirmation.options, ["确认前端设计开发", "继续讨论"]);
+  assert.match(confirmation.text, /design:\/\/FRONT-1/);
+  assert.match(confirmation.text, /fixture-revision/);
   await owner.answer(confirmation.id, { choice: 0 });
   for (let i = 0; i < 150; i++) {
     await worker.tick();
@@ -2659,20 +2681,23 @@ test("old screenshot cannot approve identical agreement after material changes",
 });
 
 async function screenshotRecovery(
-  installState: "attempted" | "ambiguous" | "writeback" | "legacy-material" | "legacy-partial" | undefined,
+  installState:
+    "attempted" | "ambiguous" | "writeback" | "legacy-material" | "legacy-partial" | "design-partial" | undefined,
 ) {
   const id =
-    installState === "legacy-partial"
-      ? "SHOT-6"
-      : installState === "legacy-material"
-        ? "SHOT-5"
-        : installState === "writeback"
-          ? "SHOT-4"
-          : installState === "ambiguous"
-            ? "SHOT-3"
-            : installState
-              ? "SHOT-1"
-              : "SHOT-2";
+    installState === "design-partial"
+      ? "SHOT-7"
+      : installState === "legacy-partial"
+        ? "SHOT-6"
+        : installState === "legacy-material"
+          ? "SHOT-5"
+          : installState === "writeback"
+            ? "SHOT-4"
+            : installState === "ambiguous"
+              ? "SHOT-3"
+              : installState
+                ? "SHOT-1"
+                : "SHOT-2";
   const title = `确认截图需求 ${id}`;
   const next = { ...item, id, rootId: id };
   const originalPi = readFileSync(pi, "utf8");
@@ -2748,6 +2773,18 @@ async function screenshotRecovery(
     );
     await owner.answer(invalidImage.id, { choice: 0 });
     const screenshot = await waitCard("验收截图");
+    const revisionFile = join(home, `design-revision-${id}`);
+    if (installState === "design-partial" || installState === "writeback") {
+      writeFileSync(revisionFile, "fixture-revision");
+      const currentConfig = JSON.parse(readFileSync(configPath, "utf8"));
+      currentConfig.designVerifier = [
+        process.execPath,
+        "-e",
+        `process.stdout.write(require('node:fs').readFileSync(${JSON.stringify(revisionFile)}))`,
+        "--",
+      ];
+      writeFileSync(configPath, JSON.stringify(currentConfig));
+    }
     const activities = () =>
       readFileSync(progressLog, "utf8")
         .trim()
@@ -2800,7 +2837,7 @@ async function screenshotRecovery(
     const pending = JSON.parse(readFileSync(pendingPath, "utf8"));
     assertAgreementOnly();
     assert.equal(pending.installed, undefined);
-    if (installState === "writeback" || installState === "legacy-partial") {
+    if (installState === "writeback" || installState === "legacy-partial" || installState === "design-partial") {
       const localGit = (...args: string[]) => execFileSync(realGit, args, { cwd: worktree, encoding: "utf8" }).trim();
       const commit = pending.commit;
       writeFileSync(recoveryMarker, "1");
@@ -2811,6 +2848,24 @@ async function screenshotRecovery(
       assert.equal(localGit("write-tree"), localGit("rev-parse", `${before}^{tree}`));
       assert.equal(JSON.parse(readFileSync(pendingPath, "utf8")).installed, undefined);
       assertAgreementOnly();
+      if (installState === "design-partial") {
+        const intentBefore = readFileSync(pendingPath, "utf8");
+        const index = localGit("write-tree");
+        const work = readFileSync(join(worktree, "file"));
+        const launches = readFileSync(launchLog, "utf8");
+        writeFileSync(revisionFile, "fixture-revision-2");
+        await owner.answer(partial.id, { choice: 0 });
+        const blocked = await waitCard("请核对工作项和访问权限");
+        assert.match(blocked.text, /分支.*索引/);
+        assert.match(blocked.text, /重新.*确认.*截图/);
+        assert.equal(localGit("rev-parse", "HEAD"), commit);
+        assert.equal(localGit("write-tree"), index);
+        assert.deepEqual(readFileSync(join(worktree, "file")), work);
+        assert.equal(readFileSync(pendingPath, "utf8"), intentBefore);
+        assert.equal(readFileSync(launchLog, "utf8"), launches);
+        assertAgreementOnly();
+        return;
+      }
       if (installState === "legacy-partial") {
         makeLegacyApproval(id, true);
         const index = localGit("write-tree");
@@ -2838,6 +2893,7 @@ async function screenshotRecovery(
       localGit("add", "file");
       const index = localGit("write-tree");
       const launches = readFileSync(launchLog, "utf8");
+      writeFileSync(revisionFile, "fixture-revision-2");
       await owner.answer(retry.id, { choice: 0 });
       for (let i = 0; i < 250; i++) {
         await worker.tick();
@@ -3004,6 +3060,9 @@ test("snapshot-less frontend recovery returns to alignment before launching deve
   screenshotRecovery("legacy-material"));
 
 test("snapshot-less partial installation waits for material provenance", () => screenshotRecovery("legacy-partial"));
+
+test("design revision drift during partial installation holds Git state and asks for recovery", () =>
+  screenshotRecovery("design-partial"));
 
 test("frontend progress waits for exact screenshot approval and local installation, then replays only writeback", () =>
   screenshotRecovery("writeback"));

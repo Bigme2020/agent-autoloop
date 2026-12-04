@@ -24,7 +24,8 @@ test("manual B resume requires the current matching route and starts the origina
     spawnSync("git", ["init", dir]);
     const item = "ABC-1",
       digest = createHash("sha256").update(item).digest("hex");
-    const agreement = { title: "confirmed", text: "scope", options: ["yes", "no"] };
+    const design = { reference: "design://ABC-1", revision: "one" };
+    const agreement = { title: "confirmed", text: "scope", options: ["yes", "no"], design };
     const hash = createHash("sha256").update(JSON.stringify(agreement)).digest("hex");
     const token = "a".repeat(64),
       session = alignmentSession(`development:${item}:${hash}`);
@@ -86,6 +87,13 @@ test("manual B resume requires the current matching route and starts the origina
         developmentSkill: "/b",
         developmentTools: "read,write",
         developmentSessionDir: "/sessions-b",
+        designReferences: { [item]: design.reference },
+        designVerifier: [
+          process.execPath,
+          "-e",
+          `process.stdout.write(require('node:fs').readFileSync(${JSON.stringify(join(dir, "revision"))}))`,
+          "--",
+        ],
       }),
     );
     const args = [
@@ -164,12 +172,24 @@ test("manual B resume requires the current matching route and starts the origina
     assert.equal(launch.env.ISSUE_TRACKER_SOURCE_KEY_FILE, undefined);
     assert.equal(launch.env.ISSUE_TRACKER_RECEIVER_CONFIG, undefined);
     assert.deepEqual(JSON.parse(launch.agreement), agreement);
-    const binding = { mode: "frontend", skill: "/trusted/frontend" };
+    writeFileSync(join(dir, "revision"), "one");
+    const binding = { mode: "frontend", skill: "/trusted/frontend", design };
     writeFileSync(join(dir, "agreements", `${digest}.${hash}.binding.json`), JSON.stringify(binding));
     assert.equal(spawnSync(process.execPath, args, opts).status, 0);
     const boundLaunch = JSON.parse(readFileSync(log, "utf8"));
     assert.equal(boundLaunch.args[boundLaunch.args.indexOf("--skill") + 1], binding.skill);
     unlinkSync(log);
+    writeFileSync(join(dir, "revision"), "two");
+    assert.notEqual(
+      spawnSync(process.execPath, args, opts).status,
+      0,
+      "same reference with a changed revision must not launch",
+    );
+    assert.throws(() => readFileSync(log));
+    writeFileSync(join(dir, "revision"), "");
+    assert.notEqual(spawnSync(process.execPath, args, opts).status, 0, "unverifiable revision must not launch");
+    assert.throws(() => readFileSync(log));
+    writeFileSync(join(dir, "revision"), "one");
     const unlock = lockWorkspace(dir, `alignment:${item}`);
     assert.notEqual(spawnSync(process.execPath, args, opts).status, 0);
     unlock();

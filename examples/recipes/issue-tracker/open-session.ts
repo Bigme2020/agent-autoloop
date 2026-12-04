@@ -18,6 +18,7 @@ import { lockWorkspace } from "./workspace-lock.ts";
 import { preflight, protectedWorkspace } from "./launcher-preflight.ts";
 import { stopWorkspace } from "./cmux.ts";
 import { materialsChanged } from "./material-comparison.ts";
+import { verifyDesign } from "./design-evidence.ts";
 
 const [configPath, adapter, stateDir, itemId, session, sessions, phase, hash, token, window, workspace] =
   process.argv.slice(2);
@@ -101,6 +102,15 @@ try {
         (route.binding && JSON.stringify(route.binding) !== JSON.stringify(binding))
       )
         throw new Error("Invalid development binding");
+      if (binding.mode === "frontend") {
+        if (JSON.stringify(agreement.design) !== JSON.stringify(binding.design))
+          throw new Error("设计确认记录不完整，请回到需求确认并重新截图。");
+        try {
+          verifyDesign(config, itemId, binding.design);
+        } catch {
+          throw new Error("设计资料或版本无法核对，请检查设计链接和只读核对命令；设计有变化时回到需求确认并重新截图。");
+        }
+      }
       developmentSkill = binding.skill;
     } else if (route.binding || route.frontendSkill) {
       throw new Error("Missing development binding");
