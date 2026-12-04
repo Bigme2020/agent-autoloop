@@ -8,6 +8,7 @@ type State = {
   accepted: string[];
   ancestry: Record<string, string[]>;
   coverage: Record<string, string[]>;
+  reservations?: Record<string, string[]>;
   events: { id: string; detail: string }[];
   attempted?: string[];
   attempts?: Record<string, number>;
@@ -39,6 +40,7 @@ export function reconcile(path: string, id: string, attempt: number, outcome: Ou
     } else {
       delete state.ancestry[detail.id];
       delete state.coverage[detail.id];
+      if (state.reservations) delete state.reservations[detail.id];
     }
     state.events = state.events.filter((entry) => entry.id !== id);
     state.attempted = state.attempted.filter((entry) => entry !== id);

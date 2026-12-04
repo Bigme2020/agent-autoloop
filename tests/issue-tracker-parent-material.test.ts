@@ -1,5 +1,6 @@
 // Failure mode: a child qualified by its parent PRD reaches alignment without that source.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -7,6 +8,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { receive } from "../examples/recipes/issue-tracker/receive.ts";
 import { materialsChanged } from "../examples/recipes/issue-tracker/material-comparison.ts";
+import { workspaceStateDir } from "../examples/recipes/issue-tracker/workspace.ts";
 import type { WorkItem } from "../examples/recipes/issue-tracker/eligibility.ts";
 
 test("a child receives its freshly rechecked parent PRD as data", async () => {
@@ -113,6 +115,18 @@ test("a child receives its freshly rechecked parent PRD as data", async () => {
     document = "Acceptance: all frames are visible.";
     const second = await receive(parentContext, { repo, categoryId: "avatar", memberId: "me" }, tracker, childDeps);
     assert.equal(materialsChanged(first.materials, second.materials), true);
+
+    writeFileSync(
+      join(workspaceStateDir(repo), `${createHash("sha256").update("root").digest("hex")}.agreement-current.json`),
+      "{}",
+    );
+    child.ownerId = "me";
+    const assigned = await receive(parentContext, { repo, categoryId: "avatar", memberId: "me" }, tracker, childDeps);
+    assert.equal(assigned.materials.children[0]?.description, child.description);
+    const snapshot = structuredClone(assigned.materials);
+    child.description = "Acceptance changed after confirmation.";
+    const changed = await receive(parentContext, { repo, categoryId: "avatar", memberId: "me" }, tracker, childDeps);
+    assert.equal(materialsChanged(snapshot, changed.materials), true);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

@@ -16,6 +16,7 @@ type State = {
   accepted: string[];
   ancestry: Record<string, string[]>;
   coverage: Record<string, string[]>;
+  reservations?: Record<string, string[]>;
   events: Event[];
   quarantined?: string[];
   blockedIds?: string[];
@@ -137,6 +138,8 @@ export async function poll(
   };
   state.ancestry = Object.assign(Object.create(null), state.ancestry);
   state.coverage = Object.assign(Object.create(null), state.coverage);
+  const reservations: Record<string, string[]> = Object.assign(Object.create(null), state.reservations);
+  state.reservations = reservations;
   if (!initial) {
     const quarantined = new Set<string>();
     for (const event of state.events) {
@@ -217,6 +220,7 @@ export async function poll(
           if (!detail || typeof detail !== "object" || !("id" in detail) || typeof detail.id !== "string") throw error;
           delete state.ancestry[detail.id];
           delete state.coverage[detail.id];
+          delete reservations[detail.id];
           state.events = state.events.filter((pending) => pending.id !== event.id);
           continue;
         }
@@ -247,6 +251,7 @@ export async function poll(
       if (
         state.baseline.includes(id) ||
         Object.hasOwn(state.ancestry, id) ||
+        Object.values(reservations).some((reserved) => reserved.includes(id)) ||
         Object.values(state.ancestry).some((ancestors) => ancestors.includes(id))
       )
         continue;
@@ -321,6 +326,7 @@ export async function poll(
       const eventId = createHash("sha256").update(`issue-tracker:${id}`).digest("hex");
       state.ancestry[id] = chain.slice(1).map((parent) => parent.id);
       state.coverage[id] = excluded;
+      reservations[id] = unassigned;
       state.events.push({
         id: eventId,
         type: "issue.ready",
