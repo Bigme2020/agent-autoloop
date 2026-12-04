@@ -4715,6 +4715,124 @@ test("an old development answer cannot reopen work after a newer agreement is ac
   for (const path of [alignmentOutput, developmentOutput, cmuxState, piLog, launchLog]) rmSync(path, { force: true });
 });
 
+test("mixed stale and current answers continue only current development after recovery", async () => {
+  const next = { ...item, id: "MIXED-RECOVERY-05", rootId: "MIXED-RECOVERY-05" };
+  const stateDir = join(repo, ".git", "issue-tracker-workspaces");
+  const routesDir = join(stateDir, "agreement-routes");
+  const context = join(home, "mixed-recovery-context.json");
+  const receiver = join(dirname(fileURLToPath(import.meta.url)), "../examples/recipes/issue-tracker/receive-run.ts");
+  const waitCard = async (title: string) => {
+    for (let i = 0; i < 200; i++) {
+      await worker.tick();
+      const card = (await owner.state()).cards.find(
+        (entry: { title: string; state: string }) => entry.title === title && entry.state === "open",
+      );
+      if (card && worker.entries().length === 0) return card;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    throw new Error(`Missing card ${title}`);
+  };
+  const invoke = () =>
+    spawnSync(process.execPath, [receiver], {
+      cwd: repo,
+      env: { ...process.env, AGENT_AUTOLOOP_CONTEXT: context },
+      encoding: "utf8",
+    });
+  try {
+    writeFileSync(itemPath, JSON.stringify(next));
+    for (const version of ["A", "B"]) {
+      const title = `混合约定 ${version}`;
+      writeFileSync(
+        alignmentOutput,
+        `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-confirm", title, text: `范围：${version}\n验收项：${version}\n待验项：无`, options: ["确认整份约定", "继续讨论"] }] })}\n\`\`\``,
+      );
+      writeFileSync(
+        developmentOutput,
+        `需要确认\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ title: `混合开发问题 ${version}`, text: "请选择", options: ["继续", "稍后"] }] })}\n\`\`\``,
+      );
+      await source.event({
+        id: `mixed-recovery-${version}`,
+        type: "issue.ready",
+        subject: next.id,
+        summary: "ready",
+        detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
+      });
+      await approveAgreement(await waitCard(title));
+      await waitCard(`混合开发问题 ${version}`);
+    }
+    const answers = ["A", "B"].map((version, index) => {
+      const title = `混合开发问题 ${version}`;
+      const name = readdirSync(routesDir).find((entry) => {
+        const route = JSON.parse(readFileSync(join(routesDir, entry), "utf8"));
+        return route.itemId === next.id && route.kind === "development" && route.title === title;
+      });
+      assert.ok(name);
+      const route = JSON.parse(readFileSync(join(routesDir, name), "utf8"));
+      return {
+        card: 900001 + index,
+        title,
+        options: route.options,
+        choice: 0,
+        about: `${route.reference}\nissue-route:${name.replace(/\.json$/, "")}`,
+      };
+    });
+    writeFileSync(context, JSON.stringify({ events: [], answers }));
+    writeFileSync(trackerDown, "down");
+    const launches = readFileSync(launchLog, "utf8");
+    const worktree = join(home, `hasaki-worktree-${next.id}-avatar`);
+    const before = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
+    const outage = invoke();
+    assert.match(outage.stdout, /请核对工作项和访问权限/);
+    assert.equal(readFileSync(launchLog, "utf8"), launches);
+    assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), before);
+    const token = /issue-continuation:([a-f0-9]{64})/.exec(outage.stdout)?.[1];
+    assert.ok(token);
+    const saved = JSON.parse(readFileSync(join(stateDir, "continuations", `${token}.json`), "utf8"));
+    assert.deepEqual(saved.answers, [answers[1]]);
+    rmSync(trackerDown);
+    writeFileSync(developmentOutput, "当前开发已完成");
+    writeFileSync(developmentEdit, "mixed recovery edit");
+    const recoveryAbout = /issue-tracker-dispatch:[a-f0-9]{64}\\nissue-continuation:[a-f0-9]{64}/
+      .exec(outage.stdout)?.[0]
+      .replace("\\n", "\n");
+    assert.ok(recoveryAbout);
+    writeFileSync(
+      context,
+      JSON.stringify({
+        events: [],
+        answers: [
+          {
+            card: 900003,
+            title: "请核对工作项和访问权限",
+            options: ["已恢复，继续", "稍后再说"],
+            choice: 0,
+            about: recoveryAbout,
+          },
+        ],
+      }),
+    );
+    const resumed = invoke();
+    assert.equal(resumed.status, 0, resumed.stderr);
+    assert.match(resumed.stdout, /当前开发已完成/, resumed.stderr);
+    assert.notEqual(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), before);
+    assert.equal(readFileSync(join(worktree, "file"), "utf8"), "mixed recovery edit");
+    assert.equal(
+      readFileSync(launchLog, "utf8")
+        .slice(launches.length)
+        .split("\n")
+        .filter((line) => line === "development").length,
+      1,
+    );
+    const received = JSON.parse(readFileSync(developmentContext, "utf8"));
+    assert.ok(received.answers.some((answer: { card: number }) => answer.card === answers[1].card));
+    assert.ok(!received.answers.some((answer: { card: number }) => answer.card === answers[0].card));
+  } finally {
+    for (const path of [trackerDown, alignmentOutput, developmentOutput, developmentEdit])
+      rmSync(path, { force: true });
+    writeFileSync(itemPath, JSON.stringify(item));
+  }
+});
+
 test("identical agreement text after material change has a new identity and rejects old answers", async () => {
   const originalPi = readFileSync(pi, "utf8");
   const next = { ...item, id: "ABC-198", rootId: "ABC-198" };
