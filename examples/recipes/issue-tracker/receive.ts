@@ -134,17 +134,31 @@ export async function receive(
     (entry) =>
       entry.id !== item.id && entry.rootId === item.rootId && parents(entry).some((parent) => parent.id === item.id),
   );
-  for (const child of descendants)
-    if (eligible(child) && (await assessRequirements(child, parents(child), deps)) !== "no")
-      throw new Error("Work item scope changed");
+  const established = existsSync(
+    join(
+      workspaceStateDir(config.repo),
+      `${createHash("sha256").update(item.id).digest("hex")}.agreement-current.json`,
+    ),
+  );
+  const eligibleChildren: string[] = [];
+  for (const child of descendants) {
+    if (!eligible(child)) continue;
+    const qualification = await assessRequirements(child, parents(child), deps);
+    if (qualification === "unknown") throw new Error("Work item requirements unavailable");
+    if (qualification === "yes") eligibleChildren.push(child.id);
+  }
+  if (!established && eligibleChildren.length) throw new Error("Work item scope changed");
   const excluded = descendants
     .filter((entry) => entry.ownerId && entry.ownerId !== config.memberId)
-    .map((entry) => entry.id);
+    .map((entry) => entry.id)
+    .sort();
   const unassigned = descendants
     .filter((entry) => entry.ownerId === null && !parents(entry).some((parent) => excluded.includes(parent.id)))
-    .map((entry) => entry.id);
+    .map((entry) => entry.id)
+    .sort();
+  eligibleChildren.sort();
   const equal = (a: string[], b: string[]) => a.length === b.length && b.every((id) => a.includes(id));
-  if (!equal(data.excluded, excluded) || !equal(data.unassigned, unassigned))
+  if (!established && (!equal(data.excluded, excluded) || !equal(data.unassigned, unassigned)))
     throw new Error("Work item scope changed");
   const rootAfter = (await tracker.detail(initial.rootId)).data;
   const freshRoot = rows.get(initial.rootId);
@@ -177,7 +191,11 @@ export async function receive(
       if (result.error || result.status !== 0) throw new Error("Dependency restore failed");
       writeFileSync(restored, "done\n", { mode: 0o600 });
     }
-    return { path, item, materials: { item, parents: parents(item), excluded, unassigned, documents } };
+    return {
+      path,
+      item,
+      materials: { item, parents: parents(item), excluded, unassigned, eligibleChildren, documents },
+    };
   } finally {
     unlock();
   }

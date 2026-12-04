@@ -4,6 +4,7 @@ type Materials = {
   parents: MaterialItem[];
   excluded: unknown;
   unassigned: unknown;
+  eligibleChildren?: unknown;
   documents: unknown;
 };
 
@@ -14,11 +15,14 @@ export function materialContent(materials: Materials) {
     description: text(item.description),
     titleDocumentUrl: item.titleDocumentUrl,
   });
+  const ids = (value: unknown) =>
+    Array.isArray(value) && value.every((id) => typeof id === "string") ? [...value].sort() : value;
   return {
     item: content(materials.item),
     parents: materials.parents.map(content),
-    excluded: materials.excluded,
-    unassigned: materials.unassigned,
+    excluded: ids(materials.excluded),
+    unassigned: ids(materials.unassigned),
+    eligibleChildren: ids(materials.eligibleChildren ?? []),
     documents: Array.isArray(materials.documents)
       ? materials.documents.map((document: unknown) =>
           document && typeof document === "object" && "text" in document && typeof document.text === "string"

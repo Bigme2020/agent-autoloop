@@ -1,4 +1,4 @@
-// Failure modes: a snapshot-less frontend intent with stale screenshot evidence launches B, issues a new screenshot route, or completes a partially installed commit without approved material provenance; confirmed eligibility loss is mistaken for an access outage or replayed into new work; frontend selection can be forged or lost, or commit activity can bypass screenshot approval and actual installation; Git objects, refs or the real index are not hardened before the installed checkpoint; staged edits after an installed commit's lost writeback response are overwritten or block recovery; mixed and repeated wake-ups duplicate work or suppress unrelated questions; a completed claim loses wrapped pending timers; a pending bundle becomes unreachable after its claiming run expires while a late result remains valid; an old development answer restarts work after a newer agreement was accepted; distinct dispatches for one item lose recovery cards during an outage; a successful checked development result is rerun after a tracker outage; a failed development result is cached across hub retries; a cached receipt loses inputs merged into the same run; a claimed job loses its session or pending answers across separate outage turns and deferral; a fresh dispatch hides an agreement or development answer; batched dispatches are stranded or exceed the receipt timer limit; full receipts delay cancellation or moves of imminent timers; cached commit completions lack proof or use indirect HEAD refs.
+// Failure modes: accepted parent scope changes are blocked before realignment or start duplicate child work; a snapshot-less frontend intent with stale screenshot evidence launches B, issues a new screenshot route, or completes a partially installed commit without approved material provenance; confirmed eligibility loss is mistaken for an access outage or replayed into new work; frontend selection can be forged or lost, or commit activity can bypass screenshot approval and actual installation; Git objects, refs or the real index are not hardened before the installed checkpoint; staged edits after an installed commit's lost writeback response are overwritten or block recovery; mixed and repeated wake-ups duplicate work or suppress unrelated questions; a completed claim loses wrapped pending timers; a pending bundle becomes unreachable after its claiming run expires while a late result remains valid; an old development answer restarts work after a newer agreement was accepted; distinct dispatches for one item lose recovery cards during an outage; a successful checked development result is rerun after a tracker outage; a failed development result is cached across hub retries; a cached receipt loses inputs merged into the same run; a claimed job loses its session or pending answers across separate outage turns and deferral; a fresh dispatch hides an agreement or development answer; batched dispatches are stranded or exceed the receipt timer limit; full receipts delay cancellation or moves of imminent timers; cached commit completions lack proof or use indirect HEAD refs.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
@@ -81,7 +81,7 @@ writeFileSync(
 );
 writeFileSync(
   pi,
-  `#!${process.execPath}\nimport {readFileSync,appendFileSync,existsSync,writeFileSync,rmSync} from 'node:fs'; import extension from ${JSON.stringify(new URL("../examples/recipes/issue-tracker/receive-extension.ts", import.meta.url).href)}; if(!process.argv.includes('rpc')) {if(!process.argv.includes('/ship-logic') && JSON.parse(readFileSync(3,'utf8')).tracker.item.description!=='requirements') process.exit(8); appendFileSync(process.env.FAKE_PI_LOG,JSON.stringify(process.argv)+'\\n'); console.log(process.argv.includes('/ship-logic') ? process.env.FAKE_DEVELOPMENT_OUTPUT ?? '需要确认开发细节\\n\\n\\x60\\x60\\x60agent-autoloop\\n{"ask":[{"title":"开发问题","text":"请选择","options":["继续","稍后"]}]}\\n\\x60\\x60\\x60' : process.env.FAKE_PI_OUTPUT ?? '范围已整理\\n\\n\\x60\\x60\\x60agent-autoloop\\n{"ask":[{"title":"请确认","text":"核对范围","options":["继续","稍后"]}]}\\n\\x60\\x60\\x60'); } else {if(existsSync(${JSON.stringify(trackerDown)})) process.exit(7); const item=JSON.parse(readFileSync(process.env.FAKE_ITEM,'utf8')); let start; extension({events:{emit(_n,r){if(r.tool==='issue_tracker_publish_activity') { appendFileSync(${JSON.stringify(progressLog)},JSON.stringify(r.args)+'\\n'); const ledger=${JSON.stringify(join(home, "progress-ledger.json"))}; const entries=existsSync(ledger)?JSON.parse(readFileSync(ledger,'utf8')):{}; entries[r.args.metadata.idempotencyKey] ??= r.args; writeFileSync(ledger,JSON.stringify(entries)); const lost=${JSON.stringify(join(home, "lose-progress"))}; if(existsSync(lost) && r.args.data.activity.content.startsWith('本地提交：')) { rmSync(lost); r.result=Promise.resolve({ok:false,error:new Error('response lost')}); return; }} const offset=r.args.metadata?.page?.offset; const body=r.tool==='issue_tracker_search'?{metadata:{page:{offset,total:1,nextOffset:null}},data:{items:[item],treeItems:[item]}}:{data:item}; r.result=Promise.resolve({ok:true,result:{details:{mcpResult:{structuredContent:body}}}})}},on(_n,fn){start=fn}}); await start({}, {shutdown(){}});}`,
+  `#!${process.execPath}\nimport {readFileSync,appendFileSync,existsSync,writeFileSync,rmSync} from 'node:fs'; import extension from ${JSON.stringify(new URL("../examples/recipes/issue-tracker/receive-extension.ts", import.meta.url).href)}; if(!process.argv.includes('rpc')) {if(!process.argv.includes('/ship-logic') && JSON.parse(readFileSync(3,'utf8')).tracker.item.description!=='requirements') process.exit(8); appendFileSync(process.env.FAKE_PI_LOG,JSON.stringify(process.argv)+'\\n'); console.log(process.argv.includes('/ship-logic') ? process.env.FAKE_DEVELOPMENT_OUTPUT ?? '需要确认开发细节\\n\\n\\x60\\x60\\x60agent-autoloop\\n{"ask":[{"title":"开发问题","text":"请选择","options":["继续","稍后"]}]}\\n\\x60\\x60\\x60' : process.env.FAKE_PI_OUTPUT ?? '范围已整理\\n\\n\\x60\\x60\\x60agent-autoloop\\n{"ask":[{"title":"请确认","text":"核对范围","options":["继续","稍后"]}]}\\n\\x60\\x60\\x60'); } else {if(existsSync(${JSON.stringify(trackerDown)})) process.exit(7); const item=JSON.parse(readFileSync(process.env.FAKE_ITEM,'utf8')); let start; extension({events:{emit(_n,r){if(r.tool==='issue_tracker_publish_activity') { appendFileSync(${JSON.stringify(progressLog)},JSON.stringify(r.args)+'\\n'); const ledger=${JSON.stringify(join(home, "progress-ledger.json"))}; const entries=existsSync(ledger)?JSON.parse(readFileSync(ledger,'utf8')):{}; entries[r.args.metadata.idempotencyKey] ??= r.args; writeFileSync(ledger,JSON.stringify(entries)); const lost=${JSON.stringify(join(home, "lose-progress"))}; if(existsSync(lost) && r.args.data.activity.content.startsWith('本地提交：')) { rmSync(lost); r.result=Promise.resolve({ok:false,error:new Error('response lost')}); return; }} const rows=item.children ? [item,...item.children] : [item]; const offset=r.args.metadata?.page?.offset; const body=r.tool==='issue_tracker_search'?{metadata:{page:{offset,total:1,nextOffset:null}},data:{items:[item],treeItems:rows}}:{data:rows.find(row=>row.id===r.args.data.target.id)}; r.result=Promise.resolve({ok:true,result:{details:{mcpResult:{structuredContent:body}}}})}},on(_n,fn){start=fn}}); await start({}, {shutdown(){}});}`,
   { mode: 0o700 },
 );
 writeFileSync(
@@ -337,11 +337,30 @@ test("closed workspace rebuilds B with its original session and invalidates the 
   }
 });
 
-for (const variant of ["normal", "snapshotless", "unbound"])
+for (const variant of ["normal", "snapshotless", "unbound", "child-owner", "child-eligible"])
   test(`changed ${variant} material returns to the original alignment session before resuming development`, async () => {
     const legacy = variant === "snapshotless";
-    const id = variant === "unbound" ? "ABC-297" : legacy ? "ABC-197" : "ABC-97";
-    const next = { ...item, id, rootId: id };
+    const childVariant = variant.startsWith("child-");
+    const id = childVariant
+      ? variant === "child-owner"
+        ? "ABC-397"
+        : "ABC-497"
+      : variant === "unbound"
+        ? "ABC-297"
+        : legacy
+          ? "ABC-197"
+          : "ABC-97";
+    const child = {
+      ...item,
+      id: `${id}-child`,
+      rootId: id,
+      parentId: id,
+      type: "TASK",
+      ownerId: null,
+      title: "Child",
+      description: "child requirements",
+    };
+    const next = { ...item, id, rootId: id, ...(childVariant ? { children: [child] } : {}) };
     const title = "确认变更前的需求";
     const originalPi = readFileSync(pi, "utf8");
     writeFileSync(
@@ -371,7 +390,7 @@ for (const variant of ["normal", "snapshotless", "unbound"])
         type: "issue.ready",
         subject: next.id,
         summary: "ready",
-        detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
+        detail: JSON.stringify({ id: next.id, excluded: [], unassigned: childVariant ? [child.id] : [] }),
       });
       for (let i = 0; i < 150; i++) {
         await worker.tick();
@@ -403,7 +422,14 @@ for (const variant of ["normal", "snapshotless", "unbound"])
       const worktree = join(home, `hasaki-worktree-${id}-avatar`);
       if (legacy) makeLegacyApproval(id);
       writeFileSync(join(worktree, "file"), "unfinished edit");
-      writeFileSync(itemPath, JSON.stringify({ ...next, description: "requirements: show a purchase button" }));
+      writeFileSync(
+        itemPath,
+        JSON.stringify(
+          childVariant
+            ? { ...next, children: [{ ...child, ownerId: variant === "child-owner" ? "colleague" : "me" }] }
+            : { ...next, description: "requirements: show a purchase button" },
+        ),
+      );
       writeFileSync(
         alignmentOutput,
         `重新对齐\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ title: "确认受影响范围", text: "购买按钮需要确认", options: ["继续", "稍后"] }] })}\n\`\`\``,
@@ -430,8 +456,19 @@ for (const variant of ["normal", "snapshotless", "unbound"])
       const materials = JSON.parse(
         readFileSync(join(repo, ".git", "issue-tracker-workspaces", `${digest}.materials.json`), "utf8"),
       );
-      if (!legacy) assert.equal(materials.previousTracker.item.description, "requirements");
-      assert.equal(materials.tracker.item.description, "requirements: show a purchase button");
+      if (childVariant) {
+        assert.deepEqual(materials.previousTracker.unassigned, [child.id]);
+        assert.deepEqual(materials.tracker.unassigned, []);
+        assert.deepEqual(materials.tracker.excluded, variant === "child-owner" ? [child.id] : []);
+        assert.deepEqual(materials.tracker.eligibleChildren, variant === "child-eligible" ? [child.id] : []);
+        assert.equal(
+          execFileSync("git", ["status", "--porcelain"], { cwd: worktree, encoding: "utf8" }).trim(),
+          "M file",
+        );
+      } else {
+        if (!legacy) assert.equal(materials.previousTracker.item.description, "requirements");
+        assert.equal(materials.tracker.item.description, "requirements: show a purchase button");
+      }
       const affected = (await owner.state()).cards.find((c: { title: string }) => c.title === "确认受影响范围");
       writeFileSync(
         alignmentOutput,
@@ -528,67 +565,74 @@ for (const variant of ["normal", "snapshotless", "unbound"])
     }
   });
 
-test("material changed during checks cannot be installed", async () => {
-  const next = { ...item, id: "ABC-98", rootId: "ABC-98" };
-  writeFileSync(itemPath, JSON.stringify(next));
-  writeFileSync(
-    alignmentOutput,
-    `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-confirm", title: "确认检查期间变化", text: "范围：头像\n验收项：显示头像\n待验项：无", options: ["确认整份约定", "继续讨论"] }] })}\n\`\`\``,
-  );
-  writeFileSync(developmentOutput, "已完成开发");
-  writeFileSync(developmentEdit, "verified edit");
-  writeFileSync(
-    checkAction,
-    JSON.stringify({
-      path: itemPath,
-      value: JSON.stringify({ ...next, description: "requirements changed during check" }),
-    }),
-  );
-  try {
-    await source.event({
-      id: "check-material-98",
-      type: "issue.ready",
-      subject: next.id,
-      summary: "ready",
-      detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
-    });
-    for (let i = 0; i < 150; i++) {
-      await worker.tick();
-      if (
-        (await owner.state()).cards.some((c: { title: string }) => c.title === "确认检查期间变化") &&
-        worker.entries().length === 0
-      )
-        break;
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    }
-    const card = (await owner.state()).cards.find((c: { title: string }) => c.title === "确认检查期间变化");
-    assert.ok(card);
-    const worktree = join(home, "hasaki-worktree-ABC-98-avatar");
-    const before = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
-    await approveAgreement(card);
-    for (let i = 0; i < 150; i++) {
-      await worker.tick();
-      if (existsSync(checkLog) && worker.entries().length === 0) break;
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    }
-    assert.ok(existsSync(checkLog));
-    assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), before);
-    assert.equal(readFileSync(join(worktree, "file"), "utf8"), "verified edit");
-  } finally {
-    writeFileSync(itemPath, JSON.stringify(item));
-    for (const path of [
+for (const scopeChange of [false, true])
+  test(`material changed during checks cannot be installed${scopeChange ? " when child ownership changes" : ""}`, async () => {
+    const id = scopeChange ? "ABC-398" : "ABC-98";
+    const child = { ...item, id: `${id}-child`, rootId: id, parentId: id, type: "TASK", ownerId: null, title: "Child" };
+    const next = { ...item, id, rootId: id, ...(scopeChange ? { children: [child] } : {}) };
+    writeFileSync(itemPath, JSON.stringify(next));
+    writeFileSync(
       alignmentOutput,
-      developmentOutput,
-      developmentEdit,
+      `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-confirm", title: "确认检查期间变化", text: "范围：头像\n验收项：显示头像\n待验项：无", options: ["确认整份约定", "继续讨论"] }] })}\n\`\`\``,
+    );
+    writeFileSync(developmentOutput, "已完成开发");
+    writeFileSync(developmentEdit, "verified edit");
+    writeFileSync(
       checkAction,
-      checkLog,
-      cmuxState,
-      piLog,
-      launchLog,
-    ])
-      rmSync(path, { force: true });
-  }
-});
+      JSON.stringify({
+        path: itemPath,
+        value: JSON.stringify(
+          scopeChange
+            ? { ...next, children: [{ ...child, ownerId: "colleague" }] }
+            : { ...next, description: "requirements changed during check" },
+        ),
+      }),
+    );
+    try {
+      await source.event({
+        id: `check-material-${id}`,
+        type: "issue.ready",
+        subject: next.id,
+        summary: "ready",
+        detail: JSON.stringify({ id: next.id, excluded: [], unassigned: scopeChange ? [child.id] : [] }),
+      });
+      for (let i = 0; i < 150; i++) {
+        await worker.tick();
+        if (
+          (await owner.state()).cards.some((c: { title: string }) => c.title === "确认检查期间变化") &&
+          worker.entries().length === 0
+        )
+          break;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      const card = (await owner.state()).cards.find((c: { title: string }) => c.title === "确认检查期间变化");
+      assert.ok(card);
+      const worktree = join(home, `hasaki-worktree-${id}-avatar`);
+      const before = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
+      await approveAgreement(card);
+      for (let i = 0; i < 150; i++) {
+        await worker.tick();
+        if (existsSync(checkLog) && worker.entries().length === 0) break;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      assert.ok(existsSync(checkLog));
+      assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), before);
+      assert.equal(readFileSync(join(worktree, "file"), "utf8"), "verified edit");
+    } finally {
+      writeFileSync(itemPath, JSON.stringify(item));
+      for (const path of [
+        alignmentOutput,
+        developmentOutput,
+        developmentEdit,
+        checkAction,
+        checkLog,
+        cmuxState,
+        piLog,
+        launchLog,
+      ])
+        rmSync(path, { force: true });
+    }
+  });
 
 for (const legacy of [false, true])
   test(`pre-install recovery rechecks ${legacy ? "snapshot-less legacy" : "changed"} material before moving the branch`, async () => {

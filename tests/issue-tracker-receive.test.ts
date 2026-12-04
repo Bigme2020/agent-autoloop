@@ -61,6 +61,57 @@ test("confirmed loss on a relevant ancestor stops the child; unreadable detail s
   );
 });
 
+test("intake rejects stale parent scope before creating a workspace", async () => {
+  const home = mkdtempSync(join(tmpdir(), "issue-stale-scope-"));
+  try {
+    const repo = join(home, "repo");
+    execFileSync("git", ["init", repo]);
+    const root = {
+      id: "root",
+      rootId: "root",
+      parentId: null,
+      title: "Root",
+      type: "ITEM" as const,
+      categoryId: "avatar",
+      ownerId: "me",
+      collaborators: [],
+      description: "requirements",
+      status: "TODO" as const,
+      deletedAt: null,
+      treeVersion: 1,
+    };
+    let child = { ...root, id: "child", parentId: "root", type: "TASK" as const, ownerId: "other" };
+    const tracker = {
+      async detail(id: string) {
+        return { data: id === "root" ? root : child };
+      },
+      async search() {
+        return {
+          metadata: { page: { offset: 0, total: 1, nextOffset: null } },
+          data: { items: [root], treeItems: [root, child] },
+        };
+      },
+    };
+    const context = {
+      events: [
+        {
+          source: "issue-tracker",
+          type: "issue.ready",
+          detail: JSON.stringify({ id: "root", excluded: [], unassigned: ["child"] }),
+        },
+      ],
+      answers: [],
+    };
+    const config = { repo, categoryId: "avatar", memberId: "me" };
+    await assert.rejects(receive(context, config, tracker), /scope changed/);
+    child = { ...child, ownerId: "me" };
+    await assert.rejects(receive(context, config, tracker), /scope changed/);
+    assert.equal(existsSync(join(home, "repo-worktree-root-root")), false);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test("only a claimed and freshly eligible item creates a persistent worktree", async () => {
   const home = mkdtempSync(join(tmpdir(), "issue-receive-"));
   const originalPath = process.env.PATH;

@@ -161,6 +161,39 @@ test("a vanished descendant with a generic detail error quarantines its attempte
   }
 });
 
+test("an accepted parent keeps newly eligible covered child work deduplicated", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-poll-"));
+  try {
+    let root = item("root");
+    let child = item("child", { type: "TASK", rootId: "root", parentId: "root", ownerId: null });
+    const tracker: Tracker = {
+      async search() {
+        return {
+          metadata: { page: { offset: 0, total: 1, nextOffset: null } },
+          data: { items: [root], treeItems: [root, child] },
+        };
+      },
+      async detail(id) {
+        return { data: id === "root" ? root : child };
+      },
+    };
+    const path = join(dir, "state.json");
+    await poll(tracker, pilot, path);
+    root = { ...root, ownerId: "me" };
+    const pending = await poll(tracker, pilot, path);
+    assert.equal(pending.events.length, 1);
+    const state = JSON.parse(readFileSync(path, "utf8"));
+    state.accepted.push("root");
+    state.events = [];
+    writeFileSync(path, JSON.stringify(state));
+    child = { ...child, ownerId: "me" };
+    assert.deepEqual((await poll(tracker, pilot, path)).events, []);
+    assert.deepEqual((await poll(tracker, pilot, path)).events, []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("pending parent work is blocked if its descendant scope changes", async () => {
   const dir = mkdtempSync(join(tmpdir(), "issue-poll-"));
   try {
