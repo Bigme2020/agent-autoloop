@@ -4097,6 +4097,14 @@ test("checked development survives a tracker outage before commit without rerunn
       execFileSync(realGit, ["log", "-1", "--format=%s"], { cwd: worktree, encoding: "utf8" }),
       /Complete ABC-81/,
     );
+    hub.tick(now + 302_000);
+    const pending = hub.claimNext("receiver", "checked-recovery-pending-cleanup", now + 302_000);
+    assert.ok(pending);
+    recoveryClaim = pending;
+    assert.equal(pending.context.events[0]?.subject, next.id);
+    assert.ok(pending.context.timers.some((timer) => timer.key.startsWith("issue-pending:")));
+    hub.finish(pending.run, pending.token, { outcome: "nothing" }, now + 302_000);
+    recoveryClaim = undefined;
   } finally {
     if (recoveryClaim) hub.finish(recoveryClaim.run, recoveryClaim.token, { outcome: "cancelled" });
     for (const path of [checkAction, trackerDown, alignmentOutput, developmentOutput, developmentEdit])
