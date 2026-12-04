@@ -12,7 +12,7 @@ type Materials = {
 export function materialContent(materials: Materials) {
   const text = (value: string) => {
     const normalized = value.replace(/\r\n/g, "\n");
-    if (/[<`~]/.test(normalized)) return normalized;
+    if (/[<`~\u2028\u2029]/.test(normalized)) return normalized;
     return normalized.replace(/^(#{1,6}) +([\p{L}\p{N} ]*[\p{L}\p{N}])(?: +#+)? *$/gmu, "$1 $2");
   };
   const content = (item: MaterialItem) => ({
@@ -60,7 +60,8 @@ export function materialsChanged(previous: Materials, current: Materials, agreem
   const [url, heading] = match.slice(1);
   const section = (document: unknown) => {
     if (!document || typeof document !== "object" || !("url" in document) || !("text" in document)) return;
-    if (document.url !== url || typeof document.text !== "string" || /[<`~\[\]\\&\r]/.test(document.text)) return;
+    if (document.url !== url || typeof document.text !== "string" || /[<`~\[\]\\&\r\u2028\u2029]/.test(document.text))
+      return;
     // Only plain paragraphs and unambiguous ATX headings can safely exclude other sections.
     const lines = document.text.split("\n");
     if (

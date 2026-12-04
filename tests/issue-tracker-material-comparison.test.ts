@@ -63,6 +63,18 @@ const scopedMaterials = (text: string) => ({
   documents: [{ url, text }],
 });
 
+test("Unicode separators within a paragraph cannot end the selected section", () => {
+  for (const separator of ["\u2028", "\u2029"]) {
+    const previous = scopedMaterials(`# 头像\n说明${separator}# 支付\n验收：必须显示头像`);
+    const current = scopedMaterials(`# 头像\n说明${separator}# 支付\n验收：禁止显示头像`);
+    assert.equal(materialsChanged(previous, current, agreement), true);
+    assert.equal(
+      materialsChanged(previous, scopedMaterials(`# 头像\n说明${separator}#  支付\n验收：必须显示头像`), agreement),
+      true,
+    );
+  }
+});
+
 test("unique plain sections ignore unrelated body edits but detect selected edits", () => {
   const previous = scopedMaterials("# 头像\n显示头像\n# 支付\n旧内容");
   assert.equal(materialsChanged(previous, scopedMaterials("# 头像\n显示头像\n# 支付\n新内容"), agreement), false);
