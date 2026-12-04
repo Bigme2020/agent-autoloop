@@ -1,10 +1,26 @@
-// Failure modes: a design changes at the same reference or cannot be verified, but old approval remains usable.
+// Failure modes: design drift bypasses approval, or a task worktree controls the verifier command.
 import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { designEvidence, verifyDesign } from "../examples/recipes/issue-tracker/design-evidence.ts";
+
+test("verifier uses an absolute executable and a fixed working directory", () => {
+  const base = { designReferences: { "ABC-1": "design://one" } };
+  assert.throws(
+    () => designEvidence({ ...base, designVerifier: ["node", "-e", "process.stdout.write('ok')"] }, "ABC-1"),
+    /verifier/i,
+  );
+  const evidence = designEvidence(
+    {
+      ...base,
+      designVerifier: [process.execPath, "-e", "process.stdout.write(process.cwd() + '|' + process.env.PATH)"],
+    },
+    "ABC-1",
+  );
+  assert.equal(evidence.revision, "/|/usr/bin:/bin");
+});
 
 test("same reference revision drift and unverifiable evidence fail closed", () => {
   const dir = mkdtempSync(join(tmpdir(), "design-evidence-"));

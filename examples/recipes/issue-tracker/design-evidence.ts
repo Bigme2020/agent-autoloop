@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { isAbsolute } from "node:path";
 
 type Evidence = { reference: string; revision: string };
 
@@ -21,13 +22,16 @@ export function designEvidence(
   if (
     !Array.isArray(command) ||
     !command.length ||
-    command.some((arg) => typeof arg !== "string" || !arg || arg.includes("\0"))
+    command.some((arg) => typeof arg !== "string" || !arg || arg.includes("\0")) ||
+    !isAbsolute(command[0])
   )
     throw new Error("Missing design verifier configuration");
   const result = spawnSync(command[0], [...command.slice(1), reference], {
     encoding: "utf8",
     timeout: 30_000,
     maxBuffer: 4096,
+    cwd: "/",
+    env: { ...process.env, PATH: "/usr/bin:/bin" },
   });
   const revision = result.stdout;
   if (
