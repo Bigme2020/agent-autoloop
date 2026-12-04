@@ -2,7 +2,17 @@
 import { strict as assert } from "node:assert";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
@@ -10,7 +20,7 @@ import { test } from "node:test";
 const script = resolve("examples/recipes/issue-tracker/reconcile-commit.ts");
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 
-test("reconciliation retries revoked approval and never changes Git during verification", () => {
+test("reconciliation retries revoked approval and preserves repository contents during verification", () => {
   const repo = mkdtempSync(join(tmpdir(), "reconcile-"));
   const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
   try {
@@ -120,6 +130,43 @@ test("reconciliation retries revoked approval and never changes Git during verif
       screenshot,
     );
     assert.ok(!existsSync(approval));
+
+    const splitKey = "e".repeat(64);
+    writeFileSync(join(state, "commit-intents", `${splitKey}.json`), intent);
+    writeFileSync(approval, screenshot);
+    git("update-index", "--split-index");
+    const sharedPath = git("rev-parse", "--shared-index-path");
+    assert.ok(sharedPath, "fixture must use a split index");
+    const splitState = () => ({
+      ...gitState(),
+      work: readFileSync(join(repo, "file")),
+      untracked: readFileSync(join(repo, "intent-to-add")),
+      untrackedNested: readFileSync(join(repo, "newdir", "new")),
+      shared: readdirSync(join(repo, ".git"))
+        .filter((name) => name.startsWith("sharedindex."))
+        .sort()
+        .map((name) => [name, readFileSync(join(repo, ".git", name))]),
+    });
+    writeFileSync(join(repo, "file"), "staged change");
+    git("add", "file");
+    writeFileSync(join(repo, "file"), "unstaged change");
+    assert.ok(git("rev-parse", "--shared-index-path"), "mismatching fixture must retain a split index");
+    const mismatchedShared = join(repo, git("rev-parse", "--shared-index-path"));
+    utimesSync(mismatchedShared, 1, 1);
+    const mismatched = splitState();
+    const splitInvoke = () => spawnSync(process.execPath, [script, splitKey], { cwd: repo, encoding: "utf8" });
+    assert.notEqual(splitInvoke().status, 0, "a mismatching split index must be rejected");
+    assert.deepEqual(splitState(), mismatched);
+    git("read-tree", head);
+    git("update-index", "--split-index");
+    const matchedSharedPath = git("rev-parse", "--shared-index-path");
+    assert.ok(matchedSharedPath, "matching fixture must retain a split index");
+    const shared = join(repo, matchedSharedPath);
+    const matched = splitState();
+    utimesSync(shared, 1, 1);
+    const resultSplit = splitInvoke();
+    assert.equal(resultSplit.status, 0, resultSplit.stderr);
+    assert.deepEqual(splitState(), matched);
   } finally {
     rmSync(repo, { recursive: true, force: true });
   }
