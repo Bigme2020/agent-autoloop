@@ -34,6 +34,7 @@ const pi = join(home, "fake-pi.mjs"),
   configPath = join(home, "receiver.json"),
   launcher = join(home, "fake-launcher.mjs"),
   launchLog = join(home, "launch.log"),
+  itemLaunchLog = join(home, "item-launch.log"),
   alignmentOutput = join(home, "alignment-output.txt"),
   developmentOutput = join(home, "development-output.txt"),
   check = join(home, "fake-check.mjs"),
@@ -86,7 +87,7 @@ writeFileSync(
 );
 writeFileSync(
   launcher,
-  `#!${process.execPath}\nimport {spawnSync} from 'node:child_process'; import {existsSync,readFileSync,writeFileSync,appendFileSync} from 'node:fs'; if(process.env.ISSUE_TRACKER_RECEIVER_CONFIG || process.env.ISSUE_TRACKER_SOURCE_KEY_FILE) process.exit(9); const phase=process.argv[2]; if(phase==='preflight') {console.log(JSON.stringify({uid:process.getuid()+1,writable:[]})); process.exit(0);} appendFileSync(${JSON.stringify(launchLog)},phase+'\\n'); if(phase==='development') {writeFileSync(${JSON.stringify(join(home, "agreement.json"))},readFileSync(3)); writeFileSync(${JSON.stringify(developmentContext)},readFileSync(4)); if(existsSync(${JSON.stringify(developmentEdit)})) writeFileSync('file',readFileSync(${JSON.stringify(developmentEdit)})); if(existsSync(${JSON.stringify(developmentRefAction)})) {const a=JSON.parse(readFileSync(${JSON.stringify(developmentRefAction)},'utf8')); const r=spawnSync('git',['update-ref',a.ref,a.next,a.old]); if(r.status!==0) process.exit(10);}} const output=${JSON.stringify(alignmentOutput)}; const r=spawnSync(process.argv[3],process.argv.slice(4),{stdio:phase==='development'?['inherit','inherit','inherit',3,4]:phase==='alignment'?['inherit','inherit','inherit',3]:['inherit','inherit','inherit',3],env:{...process.env,FAKE_PI_LOG:${JSON.stringify(piLog)},...(existsSync(output)?{FAKE_PI_OUTPUT:readFileSync(output,'utf8')}:{}),...(existsSync(${JSON.stringify(developmentOutput)})?{FAKE_DEVELOPMENT_OUTPUT:readFileSync(${JSON.stringify(developmentOutput)},'utf8')}:{})}}); process.exit(r.status ?? 1);`,
+  `#!${process.execPath}\nimport {spawnSync} from 'node:child_process'; import {existsSync,readFileSync,writeFileSync,appendFileSync} from 'node:fs'; if(process.env.ISSUE_TRACKER_RECEIVER_CONFIG || process.env.ISSUE_TRACKER_SOURCE_KEY_FILE) process.exit(9); const phase=process.argv[2]; if(phase==='preflight') {console.log(JSON.stringify({uid:process.getuid()+1,writable:[]})); process.exit(0);} appendFileSync(${JSON.stringify(launchLog)},phase+'\\n'); appendFileSync(${JSON.stringify(itemLaunchLog)},JSON.stringify({phase,cwd:process.cwd()})+'\\n'); if(phase==='development') {writeFileSync(${JSON.stringify(join(home, "agreement.json"))},readFileSync(3)); writeFileSync(${JSON.stringify(developmentContext)},readFileSync(4)); if(existsSync(${JSON.stringify(developmentEdit)})) writeFileSync('file',readFileSync(${JSON.stringify(developmentEdit)})); if(existsSync(${JSON.stringify(developmentRefAction)})) {const a=JSON.parse(readFileSync(${JSON.stringify(developmentRefAction)},'utf8')); const r=spawnSync('git',['update-ref',a.ref,a.next,a.old]); if(r.status!==0) process.exit(10);}} const output=${JSON.stringify(alignmentOutput)}; const r=spawnSync(process.argv[3],process.argv.slice(4),{stdio:phase==='development'?['inherit','inherit','inherit',3,4]:phase==='alignment'?['inherit','inherit','inherit',3]:['inherit','inherit','inherit',3],env:{...process.env,FAKE_PI_LOG:${JSON.stringify(piLog)},...(existsSync(output)?{FAKE_PI_OUTPUT:readFileSync(output,'utf8')}:{}),...(existsSync(${JSON.stringify(developmentOutput)})?{FAKE_DEVELOPMENT_OUTPUT:readFileSync(${JSON.stringify(developmentOutput)},'utf8')}:{})}}); process.exit(r.status ?? 1);`,
   { mode: 0o700 },
 );
 writeFileSync(
@@ -4929,87 +4930,80 @@ test("tracker recovery resumes development with the original answer and session"
 });
 
 test("an old development answer cannot reopen work after a newer agreement is accepted", async () => {
-  const next = { ...item, id: "ABC-199", rootId: "ABC-199" };
-  writeFileSync(itemPath, JSON.stringify(next));
-  const proposal = (title: string, text: string) =>
-    `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({
-      ask: [{ key: "issue-confirm", title, text, options: ["确认整份约定", "继续讨论"] }],
-    })}\n\`\`\``;
-  const send = async (id: string) => {
-    await source.event({
-      id,
-      type: "issue.ready",
-      subject: next.id,
-      summary: "ready",
-      detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
-    });
-  };
-  const waitCard = async (title: string) => {
-    for (let i = 0; i < 150; i++) {
-      await worker.tick();
-      const card = (await owner.state()).cards.find(
-        (c: { title: string; text: string }) =>
-          c.title === title && (title !== "请核对工作项和访问权限" || c.text.includes(next.id)),
-      );
-      if (card && worker.entries().length === 0) return card;
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    }
-    throw new Error(`Missing card ${title}`);
-  };
-  const question = (title: string) =>
-    `需要确认\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ title, text: "请选择", options: ["继续", "稍后"] }] })}\n\`\`\``;
-  writeFileSync(alignmentOutput, proposal("旧约定", "范围：旧\n验收项：旧\n待验项：无"));
-  writeFileSync(developmentOutput, question("旧开发问题"));
-  await send("stale-first");
-  await approveAgreement(await waitCard("旧约定"));
-  const oldQuestion = await waitCard("旧开发问题");
-  writeFileSync(alignmentOutput, proposal("新约定", "范围：新\n验收项：新\n待验项：无"));
-  await send("stale-second");
-  await approveAgreement(await waitCard("新约定"));
-  await waitCard("旧开发问题");
-  for (let i = 0; i < 150; i++) {
-    await worker.tick();
-    if (
-      readFileSync(launchLog, "utf8")
-        .trim()
-        .split("\n")
-        .filter((line) => line === "development").length === 2 &&
-      worker.entries().length === 0
-    )
-      break;
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-  const before = readFileSync(launchLog, "utf8")
-    .trim()
-    .split("\n")
-    .filter((line) => line === "development").length;
-  const stateDir = join(repo, ".git", "issue-tracker-workspaces");
-  const digest = createHash("sha256").update(next.id).digest("hex");
-  const binding = join(stateDir, `${digest}.development-current.json`);
-  assert.equal(before, 2);
-  const currentBinding = readFileSync(binding, "utf8");
-  await owner.answer(oldQuestion.id, { choice: 0 });
-  for (let i = 0; i < 150; i++) {
-    await worker.tick();
-    if (
-      worker.entries().length === 0 &&
-      (await owner.state()).runs.some((run: { events: { summary: string }[] }) =>
-        run.events.some((event) => event.summary === "旧开发问题"),
-      )
-    )
-      break;
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-  assert.equal(
-    readFileSync(launchLog, "utf8")
+  const next = { ...item, id: "STALE-ANSWER-199", rootId: "STALE-ANSWER-199" };
+  const developments = () =>
+    readFileSync(itemLaunchLog, "utf8")
       .trim()
       .split("\n")
-      .filter((line) => line === "development").length,
-    before,
-  );
-  assert.equal(readFileSync(binding, "utf8"), currentBinding);
-  writeFileSync(itemPath, JSON.stringify(item));
-  for (const path of [alignmentOutput, developmentOutput, cmuxState, piLog, launchLog]) rmSync(path, { force: true });
+      .map((line) => JSON.parse(line))
+      .filter((entry) => entry.phase === "development" && entry.cwd.endsWith(`/hasaki-worktree-${next.id}-avatar`));
+  try {
+    writeFileSync(itemPath, JSON.stringify(next));
+    const proposal = (title: string, text: string) =>
+      `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({
+        ask: [{ key: "issue-confirm", title, text, options: ["确认整份约定", "继续讨论"] }],
+      })}\n\`\`\``;
+    const send = async (id: string) => {
+      await source.event({
+        id,
+        type: "issue.ready",
+        subject: next.id,
+        summary: "ready",
+        detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
+      });
+    };
+    const waitCard = async (title: string) => {
+      for (let i = 0; i < 150; i++) {
+        await worker.tick();
+        const card = (await owner.state()).cards.find(
+          (c: { title: string; text: string }) =>
+            c.title === title && (title !== "请核对工作项和访问权限" || c.text.includes(next.id)),
+        );
+        if (card && worker.entries().length === 0) return card;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      throw new Error(`Missing card ${title}`);
+    };
+    const question = (title: string) =>
+      `需要确认\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ title, text: "请选择", options: ["继续", "稍后"] }] })}\n\`\`\``;
+    writeFileSync(alignmentOutput, proposal("旧约定", "范围：旧\n验收项：旧\n待验项：无"));
+    writeFileSync(developmentOutput, question("旧开发问题"));
+    await send("stale-first");
+    await approveAgreement(await waitCard("旧约定"));
+    const oldQuestion = await waitCard("旧开发问题");
+    writeFileSync(alignmentOutput, proposal("新约定", "范围：新\n验收项：新\n待验项：无"));
+    await send("stale-second");
+    await approveAgreement(await waitCard("新约定"));
+    await waitCard("旧开发问题");
+    for (let i = 0; i < 150; i++) {
+      await worker.tick();
+      if (developments().length === 2 && worker.entries().length === 0) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    const before = developments().length;
+    const stateDir = join(repo, ".git", "issue-tracker-workspaces");
+    const digest = createHash("sha256").update(next.id).digest("hex");
+    const binding = join(stateDir, `${digest}.development-current.json`);
+    assert.equal(before, 2);
+    const currentBinding = readFileSync(binding, "utf8");
+    await owner.answer(oldQuestion.id, { choice: 0 });
+    for (let i = 0; i < 150; i++) {
+      await worker.tick();
+      if (
+        worker.entries().length === 0 &&
+        (await owner.state()).runs.some((run: { events: { summary: string }[] }) =>
+          run.events.some((event) => event.summary === "旧开发问题"),
+        )
+      )
+        break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.equal(developments().length, before);
+    assert.equal(readFileSync(binding, "utf8"), currentBinding);
+  } finally {
+    writeFileSync(itemPath, JSON.stringify(item));
+    for (const path of [alignmentOutput, developmentOutput, cmuxState, piLog, launchLog]) rmSync(path, { force: true });
+  }
 });
 
 test("mixed stale and current answers continue only current development after recovery", async () => {
@@ -5132,115 +5126,109 @@ test("mixed stale and current answers continue only current development after re
 
 test("identical agreement text after material change has a new identity and rejects old answers", async () => {
   const originalPi = readFileSync(pi, "utf8");
-  const next = { ...item, id: "ABC-198", rootId: "ABC-198" };
-  writeFileSync(itemPath, JSON.stringify(next));
-  const proposal = (title: string, text: string) =>
-    `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({
-      ask: [{ key: "issue-confirm", title, text, options: ["确认整份约定", "继续讨论"] }],
-    })}\n\`\`\``;
-  const send = async (id: string) => {
-    await source.event({
-      id,
-      type: "issue.ready",
-      subject: next.id,
-      summary: "ready",
-      detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
-    });
-  };
-  const waitCard = async (title: string) => {
-    for (let i = 0; i < 150; i++) {
-      await worker.tick();
-      const card = (await owner.state()).cards.find(
-        (c: { title: string; text: string; state: string }) =>
-          c.state === "open" && c.title === title && (title !== "请核对工作项和访问权限" || c.text.includes(next.id)),
-      );
-      if (card && worker.entries().length === 0) return card;
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    }
-    throw new Error(`Missing card ${title}`);
-  };
-  const question = (title: string) =>
-    `需要确认\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ title, text: "请选择", options: ["继续", "稍后"] }] })}\n\`\`\``;
-  writeFileSync(alignmentOutput, proposal("旧约定", "范围：旧\n验收项：旧\n待验项：无"));
-  writeFileSync(developmentOutput, question("旧开发问题"));
-  await send("same-first");
-  await approveAgreement(await waitCard("旧约定"));
-  const oldQuestion = await waitCard("旧开发问题");
-  const stateDir = join(repo, ".git", "issue-tracker-workspaces");
-  const digest = createHash("sha256").update(next.id).digest("hex");
-  const currentPath = join(stateDir, `${digest}.agreement-current.json`);
-  const oldIdentity = readFileSync(currentPath, "utf8");
-  writeFileSync(itemPath, JSON.stringify({ ...next, description: "requirements: changed substantially" }));
-  writeFileSync(
-    pi,
-    readFileSync(pi, "utf8").replace(
-      ".tracker.item.description!=='requirements'",
-      ".tracker.item.description.startsWith('requirements')===false",
-    ),
-  );
-  writeFileSync(alignmentOutput, proposal("旧约定", "范围：旧\n验收项：旧\n待验项：无"));
-  await send("same-second");
-  await approveAgreement(await waitCard("旧约定"));
-  await waitCard("旧开发问题");
-  for (let i = 0; i < 150; i++) {
-    await worker.tick();
-    if (
-      readFileSync(launchLog, "utf8")
-        .trim()
-        .split("\n")
-        .filter((line) => line === "development").length === 2 &&
-      worker.entries().length === 0
-    )
-      break;
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-  const before = readFileSync(launchLog, "utf8")
-    .trim()
-    .split("\n")
-    .filter((line) => line === "development").length;
-  assert.equal(before, 2);
-  const newIdentity = readFileSync(currentPath, "utf8");
-  assert.notEqual(newIdentity, oldIdentity);
-  const calls = readFileSync(piLog, "utf8")
-    .trim()
-    .split("\n")
-    .map((line) => JSON.parse(line));
-  const developments = calls.filter((args: string[]) => args.includes("/ship-logic"));
-  assert.equal(
-    developments[0][developments[0].indexOf("--session-id") + 1],
-    developments[1][developments[1].indexOf("--session-id") + 1],
-  );
-  const worktree = join(home, "hasaki-worktree-ABC-198-avatar");
-  const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
-  const binding = join(stateDir, `${digest}.development-current.json`);
-  const currentBinding = readFileSync(binding, "utf8");
-  const launches = readFileSync(launchLog, "utf8");
-  await owner.answer(oldQuestion.id, { choice: 0 });
-  for (let i = 0; i < 150; i++) {
-    await worker.tick();
-    if (
-      worker.entries().length === 0 &&
-      (await owner.state()).runs.some((run: { events: { summary: string }[] }) =>
-        run.events.some((event) => event.summary === "旧开发问题"),
-      )
-    )
-      break;
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-  assert.equal(
-    readFileSync(launchLog, "utf8")
+  const next = { ...item, id: "STALE-IDENTITY-198", rootId: "STALE-IDENTITY-198" };
+  const developmentsForItem = () =>
+    readFileSync(itemLaunchLog, "utf8")
       .trim()
       .split("\n")
-      .filter((line) => line === "development").length,
-    before,
-  );
-  assert.equal(readFileSync(currentPath, "utf8"), newIdentity);
-  assert.equal(readFileSync(binding, "utf8"), currentBinding);
-  assert.equal(readFileSync(launchLog, "utf8"), launches);
-  assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), head);
-  writeFileSync(pi, originalPi);
-  writeFileSync(itemPath, JSON.stringify(item));
-  for (const path of [alignmentOutput, developmentOutput, cmuxState, piLog, launchLog]) rmSync(path, { force: true });
+      .map((line) => JSON.parse(line))
+      .filter((entry) => entry.phase === "development" && entry.cwd.endsWith(`/hasaki-worktree-${next.id}-avatar`));
+  try {
+    writeFileSync(itemPath, JSON.stringify(next));
+    const proposal = (title: string, text: string) =>
+      `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({
+        ask: [{ key: "issue-confirm", title, text, options: ["确认整份约定", "继续讨论"] }],
+      })}\n\`\`\``;
+    const send = async (id: string) => {
+      await source.event({
+        id,
+        type: "issue.ready",
+        subject: next.id,
+        summary: "ready",
+        detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
+      });
+    };
+    const waitCard = async (title: string) => {
+      for (let i = 0; i < 150; i++) {
+        await worker.tick();
+        const card = (await owner.state()).cards.find(
+          (c: { title: string; text: string; state: string }) =>
+            c.state === "open" && c.title === title && (title !== "请核对工作项和访问权限" || c.text.includes(next.id)),
+        );
+        if (card && worker.entries().length === 0) return card;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      throw new Error(`Missing card ${title}`);
+    };
+    const question = (title: string) =>
+      `需要确认\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ title, text: "请选择", options: ["继续", "稍后"] }] })}\n\`\`\``;
+    writeFileSync(alignmentOutput, proposal("旧约定", "范围：旧\n验收项：旧\n待验项：无"));
+    writeFileSync(developmentOutput, question("旧开发问题"));
+    await send("same-first");
+    await approveAgreement(await waitCard("旧约定"));
+    const oldQuestion = await waitCard("旧开发问题");
+    const stateDir = join(repo, ".git", "issue-tracker-workspaces");
+    const digest = createHash("sha256").update(next.id).digest("hex");
+    const currentPath = join(stateDir, `${digest}.agreement-current.json`);
+    const oldIdentity = readFileSync(currentPath, "utf8");
+    writeFileSync(itemPath, JSON.stringify({ ...next, description: "requirements: changed substantially" }));
+    writeFileSync(
+      pi,
+      readFileSync(pi, "utf8").replace(
+        ".tracker.item.description!=='requirements'",
+        ".tracker.item.description.startsWith('requirements')===false",
+      ),
+    );
+    writeFileSync(alignmentOutput, proposal("旧约定", "范围：旧\n验收项：旧\n待验项：无"));
+    await send("same-second");
+    await approveAgreement(await waitCard("旧约定"));
+    await waitCard("旧开发问题");
+    for (let i = 0; i < 150; i++) {
+      await worker.tick();
+      if (developmentsForItem().length === 2 && worker.entries().length === 0) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    const before = developmentsForItem().length;
+    assert.equal(before, 2);
+    const newIdentity = readFileSync(currentPath, "utf8");
+    assert.notEqual(newIdentity, oldIdentity);
+    const calls = readFileSync(piLog, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    const developments = calls.filter((args: string[]) => args.includes(`${next.id} · 开发`));
+    assert.equal(developments.length, 2);
+    assert.equal(
+      developments[0][developments[0].indexOf("--session-id") + 1],
+      developments[1][developments[1].indexOf("--session-id") + 1],
+    );
+    const worktree = join(home, `hasaki-worktree-${next.id}-avatar`);
+    const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
+    const binding = join(stateDir, `${digest}.development-current.json`);
+    const currentBinding = readFileSync(binding, "utf8");
+    const launches = developmentsForItem().length;
+    await owner.answer(oldQuestion.id, { choice: 0 });
+    for (let i = 0; i < 150; i++) {
+      await worker.tick();
+      if (
+        worker.entries().length === 0 &&
+        (await owner.state()).runs.some((run: { events: { summary: string }[] }) =>
+          run.events.some((event) => event.summary === "旧开发问题"),
+        )
+      )
+        break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.equal(developmentsForItem().length, before);
+    assert.equal(readFileSync(currentPath, "utf8"), newIdentity);
+    assert.equal(readFileSync(binding, "utf8"), currentBinding);
+    assert.equal(developmentsForItem().length, launches);
+    assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), head);
+  } finally {
+    writeFileSync(pi, originalPi);
+    writeFileSync(itemPath, JSON.stringify(item));
+    for (const path of [alignmentOutput, developmentOutput, cmuxState, piLog, launchLog]) rmSync(path, { force: true });
+  }
 });
 
 for (const unbound of [false, true])
