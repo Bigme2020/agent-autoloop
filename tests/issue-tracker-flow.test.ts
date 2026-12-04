@@ -176,7 +176,10 @@ const url = `http://127.0.0.1:${address.port}`;
 const fixtureFetch = globalThis.fetch;
 globalThis.fetch = async (input, init) => {
   try {
-    return await fixtureFetch(input, init);
+    // Synchronous receiver fixtures can outlast the embedded server's idle keep-alive timeout.
+    const headers = new Headers(init?.headers);
+    if (String(input).startsWith(`${url}/`)) headers.set("connection", "close");
+    return await fixtureFetch(input, { ...init, headers });
   } catch (error) {
     const eventId = typeof init?.body === "string" ? /"id":"([^"\\]*)"/.exec(init.body)?.[1] : undefined;
     console.error("Fixture request failed", init?.method ?? "GET", String(input).replace(url, ""), eventId ?? "");
