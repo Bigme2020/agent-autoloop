@@ -1,4 +1,4 @@
-// Failure mode: a child qualified by its parent PRD reaches alignment without that source.
+// Failure modes: a child qualified by its parent PRD reaches alignment without that source; a reserved self-owned child loses its materials when it no longer qualifies for independent dispatch.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
@@ -127,6 +127,26 @@ test("a child receives its freshly rechecked parent PRD as data", async () => {
     child.description = "Acceptance changed after confirmation.";
     const changed = await receive(parentContext, { repo, categoryId: "avatar", memberId: "me" }, tracker, childDeps);
     assert.equal(materialsChanged(snapshot, changed.materials), true);
+
+    child.description = "";
+    child.titleDocumentUrl = null;
+    const notCovered = {
+      ...childDeps,
+      async classify() {
+        return { result: "not-covered", childId: "child", sourceId: "root" };
+      },
+    };
+    const reserved = await receive(parentContext, { repo, categoryId: "avatar", memberId: "me" }, tracker, notCovered);
+    assert.deepEqual(reserved.materials.eligibleChildren, []);
+    assert.equal(reserved.materials.children[0]?.id, "child");
+    child.description = "New requirement";
+    const reservedChanged = await receive(
+      parentContext,
+      { repo, categoryId: "avatar", memberId: "me" },
+      tracker,
+      notCovered,
+    );
+    assert.equal(materialsChanged(reserved.materials, reservedChanged.materials), true);
 
     child.ownerId = null;
     child.status = "COMPLETED";

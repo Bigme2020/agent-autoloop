@@ -168,7 +168,14 @@ export async function receive(
     })
     .sort();
   const children = descendants
-    .filter((entry) => unassigned.includes(entry.id) || eligibleChildren.includes(entry.id))
+    .filter(
+      (entry) =>
+        unassigned.includes(entry.id) ||
+        eligibleChildren.includes(entry.id) ||
+        (originalUnassigned.includes(entry.id) &&
+          eligible(entry) &&
+          !parents(entry).some((parent) => excluded.includes(parent.id))),
+    )
     .sort((a, b) => a.id.localeCompare(b.id));
   for (const child of children) {
     const url = child.titleDocumentUrl?.trim();
