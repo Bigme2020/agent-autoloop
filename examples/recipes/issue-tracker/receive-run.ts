@@ -813,33 +813,36 @@ try {
     const digest = createHash("sha256").update(itemId).digest("hex");
     const currentAgreementPath = join(stateDir, `${digest}.agreement-current.json`);
     const currentAgreement = existsSync(currentAgreementPath) ? readFileSync(currentAgreementPath, "utf8") : undefined;
-    const boundRoutes = recovered.context.answers.flatMap(
-      (answer: { about?: unknown; title?: unknown; options?: unknown; choice?: unknown }) => {
-        if (typeof answer.about !== "string") return [];
-        const match = /^(issue-tracker-dispatch:[a-f0-9]{64})\nissue-route:([a-f0-9]{64})$/.exec(answer.about);
-        if (!match || !recovered.references.includes(match[1])) return [];
-        const route = routeFor(answer, itemId, true);
-        return route ? [route] : [];
-      },
-    );
     const replay = restoredIntentKey || existsSync(join(stateDir, "commit-intents", `${turnKey}.json`));
-    if (
-      !replay &&
-      boundRoutes.some(
-        (route: { kind: string; hash: string; baseAgreement?: string | null }) =>
-          ((route.kind === "development" || route.kind === "screenshot") &&
-            currentAgreement &&
-            currentAgreement !== route.hash) ||
-          (route.kind === "design" &&
-            route.baseAgreement !== undefined &&
-            (currentAgreement ?? null) !== route.baseAgreement) ||
-          (route.kind === "agreement" &&
-            route.baseAgreement !== undefined &&
-            (currentAgreement ?? null) !== route.baseAgreement &&
-            currentAgreement !== route.hash),
-      )
-    )
-      throw new Error("Development agreement is no longer current");
+    if (!replay) {
+      const answers = recovered.context.answers.filter(
+        (answer: { about?: unknown; title?: unknown; options?: unknown; choice?: unknown }) => {
+          if (typeof answer.about !== "string") return true;
+          const match = /^(issue-tracker-dispatch:[a-f0-9]{64})\nissue-route:([a-f0-9]{64})$/.exec(answer.about);
+          if (!match || !recovered.references.includes(match[1])) return true;
+          const route = routeFor(answer, itemId, true);
+          if (!route) return true;
+          return !(
+            ((route.kind === "development" || route.kind === "screenshot") &&
+              currentAgreement &&
+              currentAgreement !== route.hash) ||
+            (route.kind === "design" &&
+              route.baseAgreement !== undefined &&
+              (currentAgreement ?? null) !== route.baseAgreement) ||
+            (route.kind === "agreement" &&
+              route.baseAgreement !== undefined &&
+              (currentAgreement ?? null) !== route.baseAgreement &&
+              currentAgreement !== route.hash)
+          );
+        },
+      );
+      if (answers.length !== recovered.context.answers.length) {
+        if (!answers.length && !original.events.length && !(original.timers?.length || pendingTimers.size))
+          throw new Error("Development agreement is no longer current");
+        recovered.context.answers = answers;
+        continuation.answers = answers;
+      }
+    }
     const sessionState = join(stateDir, `${createHash("sha256").update(itemId).digest("hex")}.alignment.json`);
     const sessions = join(stateDir, "sessions");
     const session = alignmentSession(itemId);

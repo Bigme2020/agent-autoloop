@@ -1,4 +1,4 @@
-// Failure modes: an obsolete bound answer reaches tracker verification, changes A or B, or creates an outage recovery card.
+// Failure modes: an obsolete answer reaches tracker or cmux, or suppresses a current answer's outage recovery.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -10,10 +10,11 @@ import { fileURLToPath } from "node:url";
 import { alignmentSession } from "../examples/recipes/issue-tracker/cmux.ts";
 
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
-for (const [name, choice, outage, fresh] of [
-  ["continue discussion with a closed pane", 1, false, false],
-  ["approval during tracker outage", 0, true, false],
-  ["current approval during tracker outage", 0, true, true],
+for (const [name, choice, outage, fresh, mixed] of [
+  ["continue discussion with a closed pane", 1, false, false, false],
+  ["approval during tracker outage", 0, true, false, false],
+  ["current approval during tracker outage", 0, true, true, false],
+  ["mixed obsolete and current answers during tracker outage", 1, true, false, true],
 ] as const) {
   test(`${name} ${fresh ? "keeps outage recovery" : "has no side effects when obsolete"}`, () => {
     const home = mkdtempSync(join(tmpdir(), "stale-card-"));
@@ -69,12 +70,33 @@ for (const [name, choice, outage, fresh] of [
       );
       writeFileSync(materials, "original materials");
       writeFileSync(binding, "{}");
+      const currentToken = "d".repeat(64);
+      if (mixed)
+        writeFileSync(
+          join(routes, `${currentToken}.json`),
+          JSON.stringify({
+            kind: "agreement",
+            reference,
+            itemId: id,
+            hash: current,
+            session: alignmentSession(`development:${id}:${current}`),
+            title,
+            options,
+            baseAgreement: null,
+            binding: { mode: "logic", skill: "/ship" },
+          }),
+        );
       const context = join(home, "context.json");
       writeFileSync(
         context,
         JSON.stringify({
           events: [],
-          answers: [{ card: 1, about: `${reference}\nissue-route:${token}`, title, options, choice }],
+          answers: [
+            { card: 1, about: `${reference}\nissue-route:${token}`, title, options, choice },
+            ...(mixed
+              ? [{ card: 2, about: `${reference}\nissue-route:${currentToken}`, title, options, choice: 0 }]
+              : []),
+          ],
         }),
       );
       const config = join(home, "config.json");
@@ -125,9 +147,55 @@ for (const [name, choice, outage, fresh] of [
       );
       assert.equal(readFileSync(materials, "utf8"), "original materials");
       assert.equal(readFileSync(binding, "utf8"), "{}");
-      if (fresh) {
+      if (fresh || mixed) {
         assert.equal(existsSync(calls), true);
         assert.match(run.stdout, /请核对工作项和访问权限/);
+        if (mixed) {
+          const continuationToken = /issue-continuation:([a-f0-9]{64})/.exec(run.stdout)?.[1];
+          assert.ok(continuationToken);
+          const saved = JSON.parse(readFileSync(join(state, "continuations", `${continuationToken}.json`), "utf8"));
+          assert.deepEqual(
+            saved.answers.map((answer: { card: number }) => answer.card),
+            [2],
+          );
+          assert.equal(saved.answers[0].about, `${reference}\nissue-route:${currentToken}`);
+          const resumed = join(home, "resumed.json");
+          writeFileSync(fake, `#!/bin/sh\ncp "$AGENT_AUTOLOOP_CONTEXT" '${resumed}'\nexit 1\n`, { mode: 0o700 });
+          writeFileSync(
+            context,
+            JSON.stringify({
+              events: [],
+              answers: [
+                {
+                  card: 3,
+                  about: `${reference}\nissue-continuation:${continuationToken}`,
+                  title: "请核对工作项和访问权限",
+                  options: ["已恢复，继续", "稍后再说"],
+                  choice: 0,
+                },
+              ],
+            }),
+          );
+          spawnSync(
+            process.execPath,
+            [fileURLToPath(new URL("../examples/recipes/issue-tracker/receive-run.ts", import.meta.url))],
+            {
+              cwd: repo,
+              encoding: "utf8",
+              env: {
+                ...process.env,
+                SHELL: "/bin/sh",
+                PATH: `${home}:${process.env.PATH}`,
+                AGENT_AUTOLOOP_CONTEXT: context,
+                ISSUE_TRACKER_RECEIVER_CONFIG: config,
+                ISSUE_TRACKER_ADAPTER_EXTENSION: "/fake",
+                ISSUE_TRACKER_PI: fake,
+                ISSUE_TRACKER_CMUX: desktop,
+              },
+            },
+          );
+          assert.deepEqual(JSON.parse(readFileSync(resumed, "utf8")).answers[0], saved.answers[0]);
+        }
       } else {
         assert.equal(existsSync(calls), false, "obsolete answer must not call tracker or cmux");
         assert.doesNotMatch(run.stdout, /请核对工作项和访问权限/);
