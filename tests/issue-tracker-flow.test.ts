@@ -670,17 +670,33 @@ for (const changedSection of ["outside", "acceptance"] as const)
     }
   });
 
-for (const scopeChange of ["parent", "owner", "child"] as const)
+for (const scopeChange of ["parent", "owner", "child", "reopened"] as const)
   test(`material changed during checks cannot be installed: ${scopeChange}`, async () => {
-    const id = scopeChange === "owner" ? "ABC-398" : scopeChange === "child" ? "ABC-498" : "ABC-98";
-    const child = { ...item, id: `${id}-child`, rootId: id, parentId: id, type: "TASK", ownerId: null, title: "Child" };
+    const id =
+      scopeChange === "owner"
+        ? "ABC-398"
+        : scopeChange === "child"
+          ? "ABC-498"
+          : scopeChange === "reopened"
+            ? "ABC-598"
+            : "ABC-98";
+    const child = {
+      ...item,
+      id: `${id}-child`,
+      rootId: id,
+      parentId: id,
+      type: "TASK",
+      ownerId: scopeChange === "reopened" ? "colleague" : null,
+      title: "Child",
+      ...(scopeChange === "reopened" ? { status: "COMPLETED" } : {}),
+    };
     const next = { ...item, id, rootId: id, ...(scopeChange !== "parent" ? { children: [child] } : {}) };
     writeFileSync(itemPath, JSON.stringify(next));
     writeFileSync(
       alignmentOutput,
       `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-confirm", title: "确认检查期间变化", text: "范围：头像\n验收项：显示头像\n待验项：无", options: ["确认整份约定", "继续讨论"] }] })}\n\`\`\``,
     );
-    writeFileSync(developmentOutput, "已完成开发");
+    if (scopeChange !== "reopened") writeFileSync(developmentOutput, "已完成开发");
     writeFileSync(developmentEdit, "verified edit");
     writeFileSync(
       checkAction,
@@ -691,7 +707,9 @@ for (const scopeChange of ["parent", "owner", "child"] as const)
             ? { ...next, children: [{ ...child, ownerId: "colleague" }] }
             : scopeChange === "child"
               ? { ...next, children: [{ ...child, description: "changed acceptance criterion" }] }
-              : { ...next, description: "requirements changed during check" },
+              : scopeChange === "reopened"
+                ? { ...next, children: [{ ...child, ownerId: null, status: "TODO" }] }
+                : { ...next, description: "requirements changed during check" },
         ),
       }),
     );
@@ -701,7 +719,11 @@ for (const scopeChange of ["parent", "owner", "child"] as const)
         type: "issue.ready",
         subject: next.id,
         summary: "ready",
-        detail: JSON.stringify({ id: next.id, excluded: [], unassigned: scopeChange !== "parent" ? [child.id] : [] }),
+        detail: JSON.stringify({
+          id: next.id,
+          excluded: scopeChange === "reopened" ? [child.id] : [],
+          unassigned: scopeChange !== "parent" && scopeChange !== "reopened" ? [child.id] : [],
+        }),
       });
       for (let i = 0; i < 150; i++) {
         await worker.tick();
@@ -717,6 +739,36 @@ for (const scopeChange of ["parent", "owner", "child"] as const)
       const worktree = join(home, `hasaki-worktree-${id}-avatar`);
       const before = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
       await approveAgreement(card);
+      if (scopeChange === "reopened") {
+        let development;
+        for (let i = 0; i < 150; i++) {
+          await worker.tick();
+          development = (await owner.state()).cards.find(
+            (c: { title: string; state: string }) => c.title === "开发问题" && c.state === "open",
+          );
+          if (development && worker.entries().length === 0) break;
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        assert.ok(development);
+        writeFileSync(itemPath, JSON.stringify({ ...next, children: [{ ...child, ownerId: null }] }));
+        writeFileSync(
+          alignmentOutput,
+          `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-confirm", title: "确认恢复后的范围", text: "范围：头像\n验收项：显示头像\n待验项：无", options: ["确认整份约定", "继续讨论"] }] })}\n\`\`\``,
+        );
+        await owner.answer(development.id, { choice: 0 });
+        let updated;
+        for (let i = 0; i < 150; i++) {
+          await worker.tick();
+          updated = (await owner.state()).cards.find(
+            (c: { title: string; state: string }) => c.title === "确认恢复后的范围" && c.state === "open",
+          );
+          if (updated && worker.entries().length === 0) break;
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        assert.ok(updated);
+        writeFileSync(developmentOutput, "已完成开发");
+        await approveAgreement(updated);
+      }
       for (let i = 0; i < 150; i++) {
         await worker.tick();
         if (existsSync(checkLog) && worker.entries().length === 0) break;
@@ -725,6 +777,42 @@ for (const scopeChange of ["parent", "owner", "child"] as const)
       assert.ok(existsSync(checkLog));
       assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), before);
       assert.equal(readFileSync(join(worktree, "file"), "utf8"), "verified edit");
+      if (scopeChange === "reopened") {
+        const hold = (await owner.state()).cards.find(
+          (c: { title: string; state: string }) => c.title === "请核对工作项和访问权限" && c.state === "open",
+        );
+        assert.ok(hold);
+        assert.match(hold.text, /新增子项/);
+        const intents = join(repo, ".git", "issue-tracker-workspaces", "commit-intents");
+        const intentFile = readdirSync(intents)
+          .map((name) => join(intents, name))
+          .find((path) => JSON.parse(readFileSync(path, "utf8")).itemId === id);
+        assert.ok(intentFile);
+        const pending = readFileSync(intentFile, "utf8");
+        rmSync(checkAction);
+        await owner.answer(hold.id, { choice: 0 });
+        for (let i = 0; i < 150; i++) {
+          await worker.tick();
+          if (
+            (await owner.state()).cards.some(
+              (c: { id: number; title: string; state: string }) =>
+                c.id !== hold.id && c.title === "请核对工作项和访问权限" && c.state === "open",
+            ) &&
+            worker.entries().length === 0
+          )
+            break;
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        const again = (await owner.state()).cards.find(
+          (c: { id: number; title: string; state: string }) =>
+            c.id !== hold.id && c.title === "请核对工作项和访问权限" && c.state === "open",
+        );
+        assert.ok(again);
+        assert.match(again.text, /新增子项/);
+        assert.equal(readFileSync(intentFile, "utf8"), pending);
+        assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), before);
+        assert.equal(readFileSync(join(worktree, "file"), "utf8"), "verified edit");
+      }
     } finally {
       writeFileSync(itemPath, JSON.stringify(item));
       for (const path of [
@@ -5244,6 +5332,13 @@ for (const legacy of [false, true])
       const retry = await waitCard("请核对工作项和访问权限");
       assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), commit);
       rmSync(trackerDown);
+      writeFileSync(
+        itemPath,
+        JSON.stringify({
+          ...next,
+          children: [{ ...item, id: `${id}-new-child`, rootId: id, parentId: id, type: "TASK", ownerId: null }],
+        }),
+      );
       writeFileSync(join(worktree, "file"), "later ordinary edit");
       execFileSync("git", ["add", "file"], { cwd: worktree });
       const indexBefore = execFileSync("git", ["write-tree"], { cwd: worktree, encoding: "utf8" }).trim();

@@ -966,7 +966,7 @@ try {
       result.item.id !== itemId
     )
       throw new Error("Receiver verification failed");
-    if (Array.isArray(result.scopeExpansion) && result.scopeExpansion.length)
+    if (!replay && Array.isArray(result.scopeExpansion) && result.scopeExpansion.length)
       throw new Error("Work item scope expansion requires coordination");
     const routed = recovered.context.answers.flatMap(
       (answer: { about?: unknown; title?: unknown; options?: unknown; choice?: unknown }) => {
@@ -1546,8 +1546,11 @@ try {
             throw new Error("Eligibility recheck failed");
           const fresh = checkEligibility();
           if (fresh?.item?.id !== itemId || fresh.path !== result.path) throw new Error("Eligibility recheck failed");
-          if (current === intent.head) rejectChangedMaterials(fresh);
-          else if (intent.installed !== intent.commit && !approvedMaterials(fresh))
+          if (current === intent.head) {
+            if (Array.isArray(fresh.scopeExpansion) && fresh.scopeExpansion.length)
+              throw new Error("Work item scope expansion requires coordination");
+            rejectChangedMaterials(fresh);
+          } else if (intent.installed !== intent.commit && !approvedMaterials(fresh))
             throw new Error("Requirement materials changed");
           const checkIndex = join(dir, "recovery-index");
           const workspace = (...args: string[]) => {
@@ -1905,6 +1908,8 @@ try {
                 const fresh = checkEligibility();
                 if (fresh?.item?.id !== itemId || fresh.path !== result.path)
                   throw new Error("Eligibility recheck failed");
+                if (Array.isArray(fresh.scopeExpansion) && fresh.scopeExpansion.length)
+                  throw new Error("Work item scope expansion requires coordination");
                 rejectChangedMaterials(fresh);
                 git("add", "-A");
                 if (git("write-tree") !== tree) throw new Error("Checked content changed");
