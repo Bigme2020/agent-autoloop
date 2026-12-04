@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { readMessage, resultFrom } from "../../../worker/contract.ts";
 import { workspaceStateDir } from "./workspace.ts";
@@ -42,7 +42,13 @@ try {
     (Array.isArray(message.receipt?.ask) && message.receipt.ask.length > 0)
   )
     throw new Error("Invalid commit receipt");
-  const env = { PATH: process.env.PATH, HOME: "/", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
+  const env = {
+    PATH: process.env.PATH,
+    HOME: "/",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_OPTIONAL_LOCKS: "0",
+  };
   const command = (...args: string[]) =>
     spawnSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", ...args], {
       cwd: intent.path,
@@ -65,8 +71,10 @@ try {
     git("rev-parse", "--verify", intent.ref) !== intent.head
   )
     throw new Error("Restore the direct expected-old ref first");
-  if (git("write-tree") !== git("rev-parse", `${intent.head}^{tree}`))
-    throw new Error("Restore the expected index first");
+  const indexMatches = () =>
+    !git("ls-files", "--unmerged") &&
+    command("diff-index", "--cached", "--quiet", "--ita-visible-in-index", intent.head, "--").status === 0;
+  if (!indexMatches()) throw new Error("Restore the expected index first");
   const receiptHash = createHash("sha256").update(intent.receipt).digest("hex");
   if (
     git("show", "-s", "--format=%P%n%T%n%B", intent.commit) !==
@@ -78,20 +86,25 @@ try {
   if (readFileSync(join(stateDir, `${digest}.agreement-current.json`), "utf8") !== intent.agreement)
     throw new Error("Agreement changed");
   const screenshot = join(stateDir, `${digest}.screenshot-current.json`);
-  if (readFileSync(screenshot, "utf8") !== JSON.stringify(intent.screenshot))
-    throw new Error("Screenshot approval changed");
   const archive = join(stateDir, "commit-intents-invalidated");
   mkdirSync(archive, { recursive: true, mode: 0o700 });
   const archived = join(archive, `${key}.json`);
+  const revoked = join(archive, `${key}.screenshot.json`);
   if (existsSync(archived)) throw new Error("Intent evidence already exists");
+  if (existsSync(revoked)) {
+    if (existsSync(screenshot) || readFileSync(revoked, "utf8") !== JSON.stringify(intent.screenshot))
+      throw new Error("Screenshot approval changed");
+  } else if (readFileSync(screenshot, "utf8") !== JSON.stringify(intent.screenshot)) {
+    throw new Error("Screenshot approval changed");
+  }
   if (
     command("symbolic-ref", "-q", intent.ref).status !== 1 ||
     git("symbolic-ref", "--no-recurse", "HEAD") !== intent.ref ||
     git("rev-parse", "--verify", intent.ref) !== intent.head ||
-    git("write-tree") !== git("rev-parse", `${intent.head}^{tree}`)
+    !indexMatches()
   )
     throw new Error("Git state changed");
-  rmSync(screenshot);
+  if (!existsSync(revoked)) renameSync(screenshot, revoked);
   renameSync(path, archived);
   process.stdout.write("已保留原提交记录，请回答恢复卡片并重新确认需求和截图。\n");
 } finally {
