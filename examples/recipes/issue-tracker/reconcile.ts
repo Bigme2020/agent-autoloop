@@ -51,7 +51,14 @@ export function importReservations(path: string, facts: unknown): void {
         const row = change.row;
         if (row.source !== "issue-tracker" || typeof row.key !== "string" || !keys.has(row.key)) continue;
         const id = keys.get(row.key)!;
-        if (typeof row.routed !== "string" || typeof row.detail !== "string") throw new Error("Invalid event evidence");
+        if (
+          !Number.isSafeInteger(row.id) ||
+          row.id < 1 ||
+          change.key !== String(row.id) ||
+          typeof row.routed !== "string" ||
+          typeof row.detail !== "string"
+        )
+          throw new Error("Invalid event evidence");
         let routed: unknown;
         let detail: unknown;
         try {

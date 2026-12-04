@@ -7,6 +7,8 @@ import { test } from "node:test";
 import { reconcile } from "../examples/recipes/issue-tracker/reconcile.ts";
 import * as reconciliation from "../examples/recipes/issue-tracker/reconcile.ts";
 import { createHash } from "node:crypto";
+import { createServer } from "node:http";
+import { publishPending } from "../examples/recipes/issue-tracker/publish.ts";
 import { poll } from "../examples/recipes/issue-tracker/poll.ts";
 import type { WorkItem } from "../examples/recipes/issue-tracker/eligibility.ts";
 
@@ -194,15 +196,21 @@ test("legacy accepted scope holds dispatch until routed owner evidence restores 
       version: 1,
       seq: 1,
       at: 0,
-      type: "event",
+      type: "ingest",
       changes: [
         {
           table: "events",
           key: "1",
           row: {
+            id: 1,
             source: "issue-tracker",
             key,
             type: "issue.ready",
+            subject: "parent",
+            summary: "工作项首次符合接单条件",
+            link: "",
+            hops: 0,
+            received_at: "1970-01-01T00:00:00.000Z",
             routed: '["pilot"]',
             detail: JSON.stringify({ id: "parent", unassigned: ["child"] }),
           },
@@ -234,15 +242,21 @@ test("legacy import requires complete routed matching facts, preserves reservati
       version: 1,
       seq: 1,
       at: 0,
-      type: "event",
+      type: "ingest",
       changes: [
         {
           table: "events",
           key: "1",
           row: {
+            id: 1,
             source: "issue-tracker",
             key: createHash("sha256").update(`issue-tracker:${id}`).digest("hex"),
             type: "issue.ready",
+            subject: id,
+            summary: "工作项首次符合接单条件",
+            link: "",
+            hops: 0,
+            received_at: "1970-01-01T00:00:00.000Z",
             routed: '["pilot"]',
             detail: JSON.stringify({ id, unassigned: children }),
           },
@@ -252,6 +266,7 @@ test("legacy import requires complete routed matching facts, preserves reservati
     const valid = fact("parent", ["child"]);
     const empty = fact("empty", []);
     const badRows = [
+      { ...valid.changes[0].row, id: 2 },
       { ...valid.changes[0].row, source: "other" },
       { ...valid.changes[0].row, key: "wrong" },
       { ...valid.changes[0].row, type: "other" },
@@ -268,6 +283,15 @@ test("legacy import requires complete routed matching facts, preserves reservati
       );
       assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), initial);
     }
+    assert.throws(() =>
+      reconciliation.importReservations(path, [
+        { ...valid, changes: [{ table: "events", row: valid.changes[0].row }] },
+        empty,
+      ]),
+    );
+    assert.throws(() =>
+      reconciliation.importReservations(path, [{ ...valid, changes: [{ ...valid.changes[0], key: "2" }] }, empty]),
+    );
     assert.throws(() => reconciliation.importReservations(path, [valid]));
     assert.throws(() => reconciliation.importReservations(path, [valid, empty, fact("parent", ["other"])]));
     assert.throws(() => reconciliation.importReservations(path, [valid, empty, fact("preserved", [])]));
@@ -283,6 +307,121 @@ test("legacy import requires complete routed matching facts, preserves reservati
     });
     reconciliation.importReservations(path, [valid, empty]);
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("restored reservations gate queued children and retain ambiguous sends while unrelated work publishes", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-restored-"));
+  const seen: string[] = [];
+  const server = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(Buffer.from(chunk));
+    seen.push(JSON.parse(Buffer.concat(chunks).toString()).subject);
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ event: 1, duplicate: false, routed: ["pilot"] }));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const path = join(dir, "state.json");
+    const root: WorkItem = {
+      id: "parent",
+      rootId: "parent",
+      parentId: null,
+      title: "parent",
+      type: "ITEM",
+      categoryId: "avatar",
+      ownerId: "other",
+      collaborators: [],
+      description: "requirements",
+      titleDocumentUrl: null,
+      status: "TODO",
+      deletedAt: null,
+    };
+    const group: WorkItem = { ...root, id: "group", parentId: "parent", type: "TASK" };
+    const children: WorkItem[] = ["unsent", "ambiguous", "unrelated"].map((id) => ({
+      ...root,
+      id,
+      parentId: "group",
+      type: "TASK",
+      ownerId: "me",
+    }));
+    const items = [root, group, ...children];
+    const tracker = {
+      async search() {
+        return {
+          metadata: { page: { offset: 0, total: 1, nextOffset: null } },
+          data: { items: [root], treeItems: items },
+        };
+      },
+      async detail(id: string) {
+        return { data: items.find((item) => item.id === id)! };
+      },
+    };
+    writeFileSync(
+      path,
+      JSON.stringify({
+        baseline: [],
+        pending: [],
+        accepted: ["parent"],
+        ancestry: { parent: [] },
+        coverage: { parent: ["group"] },
+        reservations: { parent: [] },
+        events: [],
+        attempted: [],
+      }),
+    );
+    const queued = await poll(tracker, { categoryId: "avatar", memberId: "me" }, path);
+    assert.deepEqual(queued.events.map((event) => event.subject).sort(), ["ambiguous", "unrelated", "unsent"]);
+    const state = JSON.parse(readFileSync(path, "utf8"));
+    const ambiguous = queued.events.find((event) => event.subject === "ambiguous")!;
+    state.attempted = [ambiguous.id];
+    state.attempts = { [ambiguous.id]: 1 };
+    delete state.reservations.parent;
+    writeFileSync(path, JSON.stringify(state));
+    const key = createHash("sha256").update("issue-tracker:parent").digest("hex");
+    reconciliation.importReservations(path, [
+      {
+        version: 1,
+        seq: 1,
+        at: 0,
+        type: "ingest",
+        changes: [
+          {
+            table: "events",
+            key: "1",
+            row: {
+              id: 1,
+              source: "issue-tracker",
+              key,
+              type: "issue.ready",
+              subject: "parent",
+              summary: "工作项首次符合接单条件",
+              link: "",
+              hops: 0,
+              received_at: "1970-01-01T00:00:00.000Z",
+              routed: '["pilot"]',
+              detail: JSON.stringify({ id: "parent", unassigned: ["unsent", "ambiguous"] }),
+            },
+          },
+        ],
+      },
+    ]);
+    const checked = await poll(tracker, { categoryId: "avatar", memberId: "me" }, path);
+    assert.equal(checked.blocked, true);
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    await publishPending(`http://127.0.0.1:${address.port}`, "fake", path);
+    assert.deepEqual(seen, ["unrelated"]);
+    const after = JSON.parse(readFileSync(path, "utf8"));
+    assert.deepEqual(after.events, [ambiguous]);
+    assert.deepEqual(after.attempted, [ambiguous.id]);
+    assert.deepEqual(after.quarantined, [ambiguous.id]);
+    assert.deepEqual(after.reservations.parent, ["unsent", "ambiguous"]);
+    assert.equal(Object.hasOwn(after.ancestry, "unsent"), false);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
     rmSync(dir, { recursive: true, force: true });
   }
 });

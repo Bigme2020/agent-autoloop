@@ -172,7 +172,12 @@ export async function poll(
         const detail: unknown = JSON.parse(event.detail);
         if (!detail || typeof detail !== "object" || !("id" in detail) || typeof detail.id !== "string")
           throw new Error("Invalid pending work");
-        const candidate = rows.get(detail.id);
+        const pendingId = detail.id;
+        if (
+          Object.entries(reservations).some(([owner, reserved]) => owner !== pendingId && reserved.includes(pendingId))
+        )
+          throw new Error("Pending work changed");
+        const candidate = rows.get(pendingId);
         if (!candidate) throw new Error("Pending work changed");
         for (const current of [candidate, ...parentsOf(candidate)]) {
           checkedId = current.id;
