@@ -1,4 +1,4 @@
-// Failure modes: a design revision changes at the final pre-write check and leaves an intent that blocks realignment; a reopened unassigned terminal child allows partially installed commit recovery to alter the index or publish before scope is resolved; accepted parent scope changes are blocked before realignment or start duplicate child work; a snapshot-less frontend intent with stale screenshot evidence launches B, issues a new screenshot route, or completes a partially installed commit without approved material provenance; confirmed eligibility loss is mistaken for an access outage or replayed into new work; frontend selection can be forged or lost, or commit activity can bypass screenshot approval and actual installation; Git objects, refs or the real index are not hardened before the installed checkpoint; staged edits after an installed commit's lost writeback response are overwritten or block recovery; mixed and repeated wake-ups duplicate work or suppress unrelated questions; a completed claim loses wrapped pending timers; a pending bundle becomes unreachable after its claiming run expires while a late result remains valid; an old development answer restarts work after a newer agreement was accepted; distinct dispatches for one item lose recovery cards during an outage; a successful checked development result is rerun after a tracker outage; a failed development result is cached across hub retries; a cached receipt loses inputs merged into the same run; a claimed job loses its session or pending answers across separate outage turns and deferral; a fresh dispatch hides an agreement or development answer; batched dispatches are stranded or exceed the receipt timer limit; full receipts delay cancellation or moves of imminent timers; cached commit completions lack proof or use indirect HEAD refs.
+// Failure modes: operator reconciliation leaves a partial install permanently blocked or loses evidence; a design revision changes at the final pre-write check and leaves an intent that blocks realignment; a reopened unassigned terminal child allows partially installed commit recovery to alter the index or publish before scope is resolved; accepted parent scope changes are blocked before realignment or start duplicate child work; a snapshot-less frontend intent with stale screenshot evidence launches B, issues a new screenshot route, or completes a partially installed commit without approved material provenance; confirmed eligibility loss is mistaken for an access outage or replayed into new work; frontend selection can be forged or lost, or commit activity can bypass screenshot approval and actual installation; Git objects, refs or the real index are not hardened before the installed checkpoint; staged edits after an installed commit's lost writeback response are overwritten or block recovery; mixed and repeated wake-ups duplicate work or suppress unrelated questions; a completed claim loses wrapped pending timers; a pending bundle becomes unreachable after its claiming run expires while a late result remains valid; an old development answer restarts work after a newer agreement was accepted; distinct dispatches for one item lose recovery cards during an outage; a successful checked development result is rerun after a tracker outage; a failed development result is cached across hub retries; a cached receipt loses inputs merged into the same run; a claimed job loses its session or pending answers across separate outage turns and deferral; a fresh dispatch hides an agreement or development answer; batched dispatches are stranded or exceed the receipt timer limit; full receipts delay cancellation or moves of imminent timers; cached commit completions lack proof or use indirect HEAD refs.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
@@ -2960,6 +2960,53 @@ async function screenshotRecovery(
         assert.deepEqual(readFileSync(join(worktree, "file")), work);
         assert.equal(readFileSync(pendingPath, "utf8"), intentBefore);
         assert.equal(readFileSync(launchLog, "utf8"), launches);
+        assertAgreementOnly();
+        const reconcile = join(
+          dirname(fileURLToPath(import.meta.url)),
+          "../examples/recipes/issue-tracker/reconcile-commit.ts",
+        );
+        const key = pendingPath
+          .split("/")
+          .at(-1)!
+          .replace(/\.json$/, "");
+        const invoke = () => spawnSync(process.execPath, [reconcile, key], { cwd: repo, encoding: "utf8" });
+        assert.notEqual(invoke().status, 0, "advanced branch cannot be reconciled");
+        localGit("update-ref", pending.ref, pending.head, pending.commit);
+        localGit("read-tree", pending.commit);
+        assert.notEqual(invoke().status, 0, "unexpected index cannot be reconciled");
+        localGit("read-tree", pending.head);
+        writeFileSync(pendingPath, JSON.stringify({ ...JSON.parse(intentBefore), installed: pending.commit }));
+        assert.notEqual(invoke().status, 0, "installed intent cannot be reconciled");
+        writeFileSync(pendingPath, intentBefore);
+        const result = invoke();
+        assert.equal(result.status, 0, result.stderr);
+        assert.equal(
+          readFileSync(join(intentDir, "..", "commit-intents-invalidated", `${key}.json`), "utf8"),
+          intentBefore,
+        );
+        assert.equal(localGit("rev-parse", "HEAD"), before);
+        assert.equal(localGit("write-tree"), index);
+        assert.deepEqual(readFileSync(join(worktree, "file")), work);
+        writeFileSync(
+          developmentOutput,
+          `请验收截图\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-screenshot", title: "验收截图", text: "请查看截图", options: ["通过", "修改"], about: "screenshot.png" }] })}\n\`\`\``,
+        );
+        const alignment = readFileSync(piLog, "utf8")
+          .trim()
+          .split("\n")
+          .map((line: string) => JSON.parse(line))
+          .find((args: string[]) => args.includes(`${id} · 需求对齐`));
+        await owner.answer(blocked.id, { choice: 0 });
+        const renewed = await waitCard(title);
+        const resumed = readFileSync(piLog, "utf8")
+          .trim()
+          .split("\n")
+          .map((line: string) => JSON.parse(line))
+          .at(-1);
+        assert.equal(resumed[resumed.indexOf("--session-id") + 1], alignment[alignment.indexOf("--session-id") + 1]);
+        await approveAgreement(renewed, true, undefined, "fixture-revision-2");
+        const fresh = await waitCard("验收截图");
+        assert.notEqual(fresh.id, replacement.id);
         assertAgreementOnly();
         return;
       }
