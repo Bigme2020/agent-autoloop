@@ -678,7 +678,7 @@ for (const scopeChange of ["parent", "owner", "child", "reopened"] as const)
         : scopeChange === "child"
           ? "ABC-498"
           : scopeChange === "reopened"
-            ? "ABC-598"
+            ? "REOPENED-598"
             : "ABC-98";
     const child = {
       ...item,
@@ -789,6 +789,11 @@ for (const scopeChange of ["parent", "owner", "child", "reopened"] as const)
           .find((path) => JSON.parse(readFileSync(path, "utf8")).itemId === id);
         assert.ok(intentFile);
         const pending = readFileSync(intentFile, "utf8");
+        const candidate = JSON.parse(pending);
+        assert.notEqual(
+          execFileSync("git", ["rev-parse", `${candidate.commit}^{tree}`], { cwd: worktree, encoding: "utf8" }).trim(),
+          execFileSync("git", ["rev-parse", `${before}^{tree}`], { cwd: worktree, encoding: "utf8" }).trim(),
+        );
         rmSync(checkAction);
         await owner.answer(hold.id, { choice: 0 });
         for (let i = 0; i < 150; i++) {
