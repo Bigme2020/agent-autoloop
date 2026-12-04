@@ -156,7 +156,13 @@ export async function receive(
     .filter((entry) => entry.ownerId === null && !parents(entry).some((parent) => excluded.includes(parent.id)))
     .map((entry) => entry.id)
     .sort();
-  const children = descendants.filter((entry) => unassigned.includes(entry.id)).sort((a, b) => a.id.localeCompare(b.id));
+  const originalUnassigned: string[] = data.unassigned;
+  const scopeExpansion = [...new Set([...unassigned, ...eligibleChildren])]
+    .filter((id) => !originalUnassigned.includes(id))
+    .sort();
+  const children = descendants
+    .filter((entry) => unassigned.includes(entry.id))
+    .sort((a, b) => a.id.localeCompare(b.id));
   for (const child of children) {
     const url = child.titleDocumentUrl?.trim();
     if (url && !documents.some((document) => document.url === url)) documents.push({ url, text: await deps.read(url) });
@@ -199,6 +205,7 @@ export async function receive(
     return {
       path,
       item,
+      scopeExpansion,
       materials: { item, parents: parents(item), excluded, unassigned, eligibleChildren, children, documents },
     };
   } finally {

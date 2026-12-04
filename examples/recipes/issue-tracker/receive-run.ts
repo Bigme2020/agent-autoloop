@@ -966,6 +966,8 @@ try {
       result.item.id !== itemId
     )
       throw new Error("Receiver verification failed");
+    if (Array.isArray(result.scopeExpansion) && result.scopeExpansion.length)
+      throw new Error("Work item scope expansion requires coordination");
     const routed = recovered.context.answers.flatMap(
       (answer: { about?: unknown; title?: unknown; options?: unknown; choice?: unknown }) => {
         if (typeof answer.about !== "string") return [];
@@ -2291,11 +2293,13 @@ try {
     const text =
       error instanceof Error && error.message === "Missing frontendSkill"
         ? "已选择有设计稿，请在接收配置中设置 frontendSkill，然后继续。"
-        : error instanceof Error && error.message === "Commit installation is ambiguous"
-          ? "无法确认先前的提交是否曾经安装，请检查任务分支和 reflog 后再继续。"
-          : openCommand
-            ? `暂时无法核对资料或继续会话，请检查连接和权限。打开会话：${openCommand}`
-            : "暂时无法核对工作项或准备会话，请检查连接、权限和本地环境。";
+        : error instanceof Error && error.message === "Work item scope expansion requires coordination"
+          ? "新增子项可能已独立派发。请先协调子项负责人，恢复原排除范围后继续；当前不能自动扩大范围。"
+          : error instanceof Error && error.message === "Commit installation is ambiguous"
+            ? "无法确认先前的提交是否曾经安装，请检查任务分支和 reflog 后再继续。"
+            : openCommand
+              ? `暂时无法核对资料或继续会话，请检查连接和权限。打开会话：${openCommand}`
+              : "暂时无法核对工作项或准备会话，请检查连接、权限和本地环境。";
     process.stdout.write(
       `待你处理：请核对工作项和访问权限\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: continuation ? `issue-receiver:${createHash("sha256").update(continuation.reference).digest("hex")}` : "issue-receiver", title: "请核对工作项和访问权限", text, options: ["已恢复，继续", "稍后再说"], recommend: 0, about }] })}\n\`\`\`\n`,
     );

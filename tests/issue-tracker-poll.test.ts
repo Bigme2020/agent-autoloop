@@ -194,6 +194,47 @@ test("an accepted parent keeps newly eligible covered child work deduplicated", 
   }
 });
 
+test("an excluded child can be dispatched independently only once after its parent is accepted", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-poll-"));
+  try {
+    let root = item("root");
+    let child = item("child", { type: "TASK", rootId: "root", parentId: "root", ownerId: "other" });
+    const tracker: Tracker = {
+      async search() {
+        return {
+          metadata: { page: { offset: 0, total: 1, nextOffset: null } },
+          data: { items: [root], treeItems: [root, child] },
+        };
+      },
+      async detail(id) {
+        return { data: id === "root" ? root : child };
+      },
+    };
+    const path = join(dir, "state.json");
+    await poll(tracker, pilot, path);
+    root = { ...root, ownerId: "me" };
+    assert.equal((await poll(tracker, pilot, path)).events[0].subject, "root");
+    const state = JSON.parse(readFileSync(path, "utf8"));
+    state.accepted.push("root");
+    state.events = [];
+    writeFileSync(path, JSON.stringify(state));
+    child = { ...child, ownerId: "me" };
+    const dispatch = await poll(tracker, pilot, path);
+    assert.deepEqual(
+      dispatch.events.map((event) => event.subject),
+      ["child"],
+    );
+    const accepted = JSON.parse(readFileSync(path, "utf8"));
+    accepted.accepted.push("child");
+    accepted.events = [];
+    writeFileSync(path, JSON.stringify(accepted));
+    assert.deepEqual((await poll(tracker, pilot, path)).events, []);
+    assert.deepEqual(JSON.parse(readFileSync(path, "utf8")).coverage.root, ["child"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("pending parent work is blocked if its descendant scope changes", async () => {
   const dir = mkdtempSync(join(tmpdir(), "issue-poll-"));
   try {

@@ -1,4 +1,4 @@
-type MaterialItem = { title: string; description: string; titleDocumentUrl?: string };
+type MaterialItem = { title: string; description: string; titleDocumentUrl?: string | null };
 type Materials = {
   item: MaterialItem;
   parents: MaterialItem[];

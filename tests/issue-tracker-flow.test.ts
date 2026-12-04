@@ -337,14 +337,16 @@ test("closed workspace rebuilds B with its original session and invalidates the 
   }
 });
 
-for (const variant of ["normal", "snapshotless", "unbound", "child-owner", "child-eligible"])
+for (const variant of ["normal", "snapshotless", "unbound", "child-owner", "child-eligible", "child-expansion"])
   test(`changed ${variant} material returns to the original alignment session before resuming development`, async () => {
     const legacy = variant === "snapshotless";
     const childVariant = variant.startsWith("child-");
     const id = childVariant
       ? variant === "child-owner"
         ? "ABC-397"
-        : "ABC-497"
+        : variant === "child-expansion"
+          ? "ABC-597"
+          : "ABC-497"
       : variant === "unbound"
         ? "ABC-297"
         : legacy
@@ -356,7 +358,7 @@ for (const variant of ["normal", "snapshotless", "unbound", "child-owner", "chil
       rootId: id,
       parentId: id,
       type: "TASK",
-      ownerId: null,
+      ownerId: variant === "child-expansion" ? "colleague" : null,
       title: "Child",
       description: "child requirements",
     };
@@ -390,7 +392,11 @@ for (const variant of ["normal", "snapshotless", "unbound", "child-owner", "chil
         type: "issue.ready",
         subject: next.id,
         summary: "ready",
-        detail: JSON.stringify({ id: next.id, excluded: [], unassigned: childVariant ? [child.id] : [] }),
+        detail: JSON.stringify({
+          id: next.id,
+          excluded: variant === "child-expansion" ? [child.id] : [],
+          unassigned: childVariant && variant !== "child-expansion" ? [child.id] : [],
+        }),
       });
       for (let i = 0; i < 150; i++) {
         await worker.tick();
@@ -426,7 +432,15 @@ for (const variant of ["normal", "snapshotless", "unbound", "child-owner", "chil
         itemPath,
         JSON.stringify(
           childVariant
-            ? { ...next, children: [{ ...child, ownerId: variant === "child-owner" ? "colleague" : "me" }] }
+            ? {
+                ...next,
+                children: [
+                  {
+                    ...child,
+                    ownerId: variant === "child-owner" ? "colleague" : variant === "child-expansion" ? null : "me",
+                  },
+                ],
+              }
             : { ...next, description: "requirements: show a purchase button" },
         ),
       );
@@ -435,6 +449,21 @@ for (const variant of ["normal", "snapshotless", "unbound", "child-owner", "chil
         `重新对齐\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ title: "确认受影响范围", text: "购买按钮需要确认", options: ["继续", "稍后"] }] })}\n\`\`\``,
       );
       await owner.answer(development.id, { choice: 0 });
+      if (variant === "child-expansion") {
+        for (let i = 0; i < 150; i++) {
+          await worker.tick();
+          if (
+            (await owner.state()).cards.some((c: { text: string }) => c.text.includes("独立派发")) &&
+            worker.entries().length === 0
+          )
+            break;
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        assert.ok((await owner.state()).cards.some((c: { text: string }) => c.text.includes("独立派发")));
+        assert.equal(readFileSync(join(worktree, "file"), "utf8"), "unfinished edit");
+        assert.deepEqual(readFileSync(launchLog, "utf8").trim().split("\n"), ["alignment", "development"]);
+        return;
+      }
       for (let i = 0; i < 150; i++) {
         await worker.tick();
         if (

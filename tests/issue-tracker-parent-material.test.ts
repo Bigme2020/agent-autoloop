@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { receive } from "../examples/recipes/issue-tracker/receive.ts";
+import { materialsChanged } from "../examples/recipes/issue-tracker/material-comparison.ts";
 import type { WorkItem } from "../examples/recipes/issue-tracker/eligibility.ts";
 
 test("a child receives its freshly rechecked parent PRD as data", async () => {
@@ -84,6 +85,34 @@ test("a child receives its freshly rechecked parent PRD as data", async () => {
     const result = await receive(context, { repo, categoryId: "avatar", memberId: "me" }, tracker, deps);
     assert.equal(result.materials.parents[0].description, parent.description);
     assert.equal(result.materials.parents[0].titleDocumentUrl, parent.titleDocumentUrl);
+
+    parent.ownerId = "me";
+    child.ownerId = null;
+    child.description = "Selected frame remains visible.";
+    child.titleDocumentUrl = "https://example.invalid/child-prd";
+    let document = "Acceptance: selected frame is visible.";
+    const parentContext = {
+      events: [
+        {
+          source: "issue-tracker",
+          type: "issue.ready",
+          detail: JSON.stringify({ id: "root", excluded: [], unassigned: ["child"] }),
+        },
+      ],
+      answers: [],
+    };
+    const childDeps = {
+      ...deps,
+      async read(url: string) {
+        return url === child.titleDocumentUrl ? document : "";
+      },
+    };
+    const first = await receive(parentContext, { repo, categoryId: "avatar", memberId: "me" }, tracker, childDeps);
+    assert.equal(first.materials.children[0].description, child.description);
+    assert.equal(first.materials.documents.find((entry) => entry.url === child.titleDocumentUrl)?.text, document);
+    document = "Acceptance: all frames are visible.";
+    const second = await receive(parentContext, { repo, categoryId: "avatar", memberId: "me" }, tracker, childDeps);
+    assert.equal(materialsChanged(first.materials, second.materials), true);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
