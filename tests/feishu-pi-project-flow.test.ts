@@ -63,9 +63,12 @@ const sid=explicit?JSON.parse(fs.readFileSync(arg('--session'),'utf8').split('\\
 const session=explicit?arg('--session'):dir+'/test_'+sid+'.jsonl';
 const resumed=fs.existsSync(session);
 if(resumed && JSON.parse(fs.readFileSync(session,'utf8').split('\\n',1)[0]).id!==sid)throw Error('wrong session');
-fs.writeFileSync(session,JSON.stringify({type:'session',id:sid})+'\\n');
+fs.writeFileSync(session,JSON.stringify({type:'session',id:sid,cwd:resumed?JSON.parse(fs.readFileSync(session,'utf8').split('\\n',1)[0]).cwd:process.cwd()})+'\\n');
+const runtimeCwd=JSON.parse(fs.readFileSync(session,'utf8').split('\\n',1)[0]).cwd;
+const material=/\\nProject request context: ([^\\n]+)/.exec(process.argv.at(-1))?.[1];
+if(editing && runtimeCwd!==process.cwd()) throw Error('Pi restored the old cwd');
 const prior=fs.existsSync('evidence.json')?JSON.parse(fs.readFileSync('evidence.json','utf8')):null;
-fs.writeFileSync('evidence.json',JSON.stringify({cwd:process.cwd(),workspace:process.env.CMUX_WORKSPACE_ID,args:process.argv.slice(2),escaped,resumed,count:(prior?.count||0)+1,firstSession:prior?.firstSession||sid}));
+fs.writeFileSync('evidence.json',JSON.stringify({cwd:process.cwd(),workspace:process.env.CMUX_WORKSPACE_ID,args:process.argv.slice(2),escaped,resumed,count:(prior?.count||0)+1,firstSession:prior?.firstSession||sid,material:material?JSON.parse(fs.readFileSync(material,'utf8')):null}));
 console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'处理完成'}]}}));
 console.log(JSON.stringify({type:'agent_end'}));`,
   { mode: 0o700 },
@@ -158,6 +161,7 @@ test(
     assert.equal(evidence.cwd, cwd);
     assert.equal(evidence.workspace, initial.workspace);
     assert.equal(evidence.resumed, true);
+    assert.ok(evidence.material?.some((item: { id: string }) => item.id === "om_project_code"));
     assert.equal(evidence.firstSession, initial.firstSession);
     assert.equal(evidence.escaped, false);
     assert.equal(existsSync(join(home, "outside")), false);

@@ -8,6 +8,7 @@ import {
   readFileSync,
   readdirSync,
   realpathSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -146,6 +147,11 @@ async function target(config: Launch, command: string, signal: AbortSignal) {
   return { workspace: result.workspace_id, surface: undefined };
 }
 
+function writeAtomic(path: string, text: string) {
+  writeFileSync(`${path}.tmp`, text, { mode: 0o600 });
+  renameSync(`${path}.tmp`, path);
+}
+
 function originalSession(dir: string, session: string) {
   const folder = join(dir, "sessions");
   if (!existsSync(folder)) return;
@@ -155,8 +161,11 @@ function originalSession(dir: string, session: string) {
   if (files.length !== 1) return;
   const path = join(folder, files[0].name);
   try {
-    const header: unknown = JSON.parse(readFileSync(path, "utf8").split("\n", 1)[0]);
-    if (object(header) && header.type === "session" && header.id === session) return path;
+    const data = readFileSync(path, "utf8");
+    const newline = data.indexOf("\n");
+    const header: unknown = JSON.parse(data.split("\n", 1)[0]);
+    if (object(header) && header.type === "session" && header.id === session)
+      return { path, header, entries: newline < 0 ? "" : data.slice(newline + 1) };
   } catch (error) {
     if (!(error instanceof SyntaxError) && !(object(error) && error.code === "ENOENT")) throw error;
   }
@@ -194,8 +203,8 @@ async function launch(config: Omit<Launch, "artifacts" | "marker" | "resumeFile"
   process.on("SIGINT", stop);
   try {
     lock(dir, "execution")();
-    const resumeFile = config.requireSession ? originalSession(dir, config.session) : undefined;
-    if (config.requireSession && !resumeFile) {
+    const original = originalSession(dir, config.session);
+    if (config.requireSession && !original) {
       const summary = "待你处理：找不到原来的 Pi 会话";
       console.log(
         JSON.stringify({
@@ -205,21 +214,45 @@ async function launch(config: Omit<Launch, "artifacts" | "marker" | "resumeFile"
       );
       return;
     }
-    let runConfig: Launch = { ...config, dir, artifacts, marker, resumeFile };
+    let runConfig: Launch = { ...config, dir, artifacts, marker, resumeFile: original?.path };
     if (config.policy) {
       const policy = readPolicy(config.policy);
       if (config.access === "edit" && (policy.launcher !== "macos-sandbox-exec" || process.platform !== "darwin"))
         throw new Error("项目编辑需要配置 macOS 写入隔离");
       const context: unknown = JSON.parse(readFileSync(config.context, "utf8"));
-      if (!object(context) || !Array.isArray(context.answers) || !context.answers.every(object))
+      if (
+        !object(context) ||
+        !Array.isArray(context.answers) ||
+        !context.answers.every(object) ||
+        !Array.isArray(context.events) ||
+        !context.events.every(object)
+      )
         throw new Error("无法核对项目确认回答");
       const project = prepareProject({ config: policy, taskDir: dir, answers: context.answers });
       if (project.kind === "ask") {
+        const file = join(dir, `${project.question.about}.json`);
+        const events = context.events.filter((event) => event.type === "mention.received");
+        if (events.length) {
+          const previous: unknown = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : [];
+          if (!Array.isArray(previous) || !previous.every(object)) throw new Error("无法读取项目请求资料");
+          const received = new Map([...previous, ...events].map((event) => [event.id, event]));
+          writeAtomic(file, JSON.stringify([...received.values()]));
+        }
         const text = `待你处理：请选择项目\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [project.question] })}\n\`\`\``;
         console.log(JSON.stringify({ type: "receipt", text }));
         return;
       }
       runConfig = { ...runConfig, cwd: project.cwd, sandbox: config.access === "edit" };
+      if (context.answers.some((answer) => answer.about === project.about)) {
+        const file = join(dir, `${project.about}.json`);
+        if (existsSync(file))
+          runConfig.prompt += `\nProject request context: ${file}\n这里是发出项目确认卡片时保留的事件资料。遇到飞书消息，用事件 id 查对应快照。`;
+      }
+    }
+    const cwd = runConfig.cwd ?? dir;
+    if (original && original.header.cwd !== cwd) {
+      // Pi opens an explicit session using its header cwd, even when the caller starts in another directory.
+      writeAtomic(original.path, `${JSON.stringify({ ...original.header, cwd })}\n${original.entries}`);
     }
     chmodSync(mailbox, 0o700);
     const connected = once(server, "connection", { signal: controller.signal });

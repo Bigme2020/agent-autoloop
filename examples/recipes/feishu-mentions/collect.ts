@@ -119,6 +119,33 @@ function message(value: unknown) {
   };
 }
 
+function lookupParent(messageId: string) {
+  const raw = lark([
+    "api",
+    "GET",
+    "/open-apis/im/v1/messages/mget",
+    "--params",
+    JSON.stringify({ message_ids: [messageId] }),
+    "--as",
+    "user",
+    "--format",
+    "json",
+  ]);
+  const items = object(raw.data) ? raw.data.items : undefined;
+  if (
+    raw.code !== 0 ||
+    !Array.isArray(items) ||
+    items.length !== 1 ||
+    !object(items[0]) ||
+    items[0].message_id !== messageId
+  )
+    throw new CollectionError("飞书没有返回可核对的原始消息，不能确认回复关系");
+  const { parent_id: parent } = items[0];
+  if (parent == null || parent === "") return "";
+  if (!identifier(parent, "om_")) throw new CollectionError("飞书返回的父消息编号无效");
+  return parent;
+}
+
 const blockedTitle = "请恢复飞书提及读取";
 const context: unknown = process.env.AGENT_AUTOLOOP_CONTEXT
   ? readObject(process.env.AGENT_AUTOLOOP_CONTEXT)
@@ -152,6 +179,7 @@ if (
     const until = Date.now();
     let count = 0;
     let unrouted = false;
+    let unverified = false;
     for (const chat of config.chats) {
       let page = "";
       const pages = new Set<string>();
@@ -207,37 +235,31 @@ if (
       } while (page);
       const parents = new Map<string, string>();
       for (const entry of found) {
-        const raw = lark([
-          "api",
-          "GET",
-          "/open-apis/im/v1/messages/mget",
-          "--params",
-          JSON.stringify({ message_ids: [entry.message_id] }),
-          "--as",
-          "user",
-          "--format",
-          "json",
-        ]);
-        if (
-          raw.code !== 0 ||
-          !object(raw.data) ||
-          !Array.isArray(raw.data.items) ||
-          raw.data.items.length !== 1 ||
-          !object(raw.data.items[0]) ||
-          raw.data.items[0].message_id !== entry.message_id
-        )
-          throw new CollectionError("飞书没有返回可核对的原始消息，不能确认回复关系");
-        const parent = raw.data.items[0].parent_id;
-        if (parent !== undefined && parent !== null && parent !== "" && !identifier(parent, "om_"))
-          throw new CollectionError("飞书返回的父消息编号无效");
-        parents.set(entry.message_id, typeof parent === "string" ? parent : "");
+        if (existsSync(join(folder, `${entry.message_id}.json`))) continue;
+        try {
+          parents.set(entry.message_id, lookupParent(entry.message_id));
+        } catch (error) {
+          if (error instanceof AuthorizationError) throw error;
+          unverified = true;
+        }
       }
       const pending = new Set(found.map((entry) => entry.message_id));
+      const unavailable = new Set<string>();
       while (found.length) {
         const ready = found.findIndex((entry) => !pending.has(parents.get(entry.message_id) ?? ""));
-        const [entry] = found.splice(ready < 0 ? 0 : ready, 1);
+        if (ready < 0) {
+          unverified = true;
+          break;
+        }
+        const [entry] = found.splice(ready, 1);
         pending.delete(entry.message_id);
         const parent = parents.get(entry.message_id);
+        const snapshot = join(folder, `${entry.message_id}.json`);
+        const hadSnapshot = existsSync(snapshot);
+        if (!hadSnapshot && (parent === undefined || unavailable.has(parent))) {
+          unavailable.add(entry.message_id);
+          continue;
+        }
         let subject = entry.message_id;
         if (typeof parent === "string" && identifier(parent, "om_")) {
           const association = join(folder, `${parent}.accepted.json`);
@@ -247,8 +269,6 @@ if (
               subject = accepted.subject;
           }
         }
-        const snapshot = join(folder, `${entry.message_id}.json`);
-        const hadSnapshot = existsSync(snapshot);
         // Preserve the first observation so queued work never silently reads a later edit as its original input.
         if (!hadSnapshot) {
           writeFileSync(`${snapshot}.tmp`, JSON.stringify({ owner: config.owner, ...entry, subject, scope }, null, 2), {
@@ -300,6 +320,7 @@ if (
       }
     }
     if (unrouted) throw new CollectionError("有提及已记录但没有匹配规则，请人工处理未派发事件");
+    if (unverified) throw new CollectionError("有飞书消息暂时无法核对回复关系，下轮会重新读取");
     console.log(count ? `已收录 ${count} 条新的飞书提及` : "没事可做：没有新的飞书提及");
   } catch (error) {
     if (!(error instanceof AuthorizationError)) {

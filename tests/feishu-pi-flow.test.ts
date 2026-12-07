@@ -67,11 +67,10 @@ const event=JSON.parse(context).events[0];
 const log=${JSON.stringify(piCall)};
 const get=(flag)=>process.argv[process.argv.indexOf(flag)+1];
 const resume=process.argv.includes('--session')?get('--session'):undefined;
-const session=get('--session-id');
-if(resume) JSON.parse(fs.readFileSync(resume,'utf8').split('\\n',1)[0]);
-else fs.writeFileSync(require('node:path').join(get('--session-dir'), 'test_'+session+'.jsonl'),JSON.stringify({type:'session',id:session})+'\\n');
+const session=resume?JSON.parse(fs.readFileSync(resume,'utf8').split('\\n',1)[0]).id:get('--session-id');
+if(!resume) fs.writeFileSync(require('node:path').join(get('--session-dir'), 'test_'+session+'.jsonl'),JSON.stringify({type:'session',id:session,cwd:process.cwd()})+'\\n');
 const previous=fs.existsSync(log)?fs.readFileSync(log,'utf8'):'';
-fs.appendFileSync(log,JSON.stringify({pid:process.pid,args:process.argv.slice(2),cwd:process.cwd(),workspace:process.env.CMUX_WORKSPACE_ID,context})+'\\n');
+fs.appendFileSync(log,JSON.stringify({pid:process.pid,args:process.argv.slice(2),cwd:process.cwd(),workspace:process.env.CMUX_WORKSPACE_ID,context,session})+'\\n');
 if(event.id==='om_cancel'||(event.id==='om_interrupted'&&!previous.includes('om_interrupted'))) {
   process.on('SIGTERM',()=>{});
   setInterval(()=>{},1000);
@@ -108,6 +107,7 @@ writeFileSync(
 const runtime = await import("../host/runtime.ts");
 const { serve } = await import("../host/http.ts");
 const { createWorker } = await import("../worker/worker.ts");
+const { default: feishuPi } = await import("../plugins/feishu-pi/agent.ts");
 const { alignmentEntry } = await import("../examples/recipes/issue-tracker/cmux.ts");
 const sourceKey = runtime.addKey("source", "feishu-mentions");
 const workerKey = runtime.addKey("worker", "local");
@@ -147,6 +147,17 @@ async function until(run: typeof worker, check: () => boolean) {
   }
   assert.fail("飞书轮次未在规定时间内到达预期状态");
 }
+
+test("an unreadable receipt does not hide the process record from worker recovery", () => {
+  const dir = join(home, "recovery-records");
+  mkdirSync(dir);
+  const tracked = { pid: 12345, marker: `autoloop-pi:${"a".repeat(32)}` };
+  writeFileSync(join(dir, "terminal-1.process.json"), JSON.stringify(tracked));
+  writeFileSync(join(dir, "terminal-1.receipt.json"), "invalid JSON");
+  const recovered = feishuPi.recover(dir, 1);
+  assert.deepEqual(recovered.process, tracked);
+  assert.equal(recovered.result, undefined);
+});
 
 test("a mention runs Pi in its automatic workspace and returns its receipt", async () => {
   await source.event({
@@ -211,19 +222,13 @@ test("duplicate deliveries do not run again and a retry uses the original worksp
   const grouped = groupCalls.filter((argv) => argv.includes("new-workspace"));
   assert.equal(grouped.length, 3);
   assert.ok(grouped.every((argv) => argv[argv.indexOf("--group") + 1] === "automatic"));
-  assert.notEqual(
-    first.args[first.args.indexOf("--session-id") + 1],
-    invocations()[0].args[invocations()[0].args.indexOf("--session-id") + 1],
-  );
+  assert.notEqual(first.session, invocations()[0].session);
   clockOffset += 6 * 60_000;
   runtime.tick();
   await until(worker, () => find().length === 2 && worker.entries().length === 0);
   const [, retried] = find();
   assert.equal(retried.workspace, first.workspace);
-  assert.equal(
-    retried.args[retried.args.indexOf("--session-id") + 1],
-    first.args[first.args.indexOf("--session-id") + 1],
-  );
+  assert.equal(retried.session, first.session);
   assert.notEqual(retried.pid, first.pid);
   assert.equal((await owner.state()).runs.filter((run: { summary?: string }) => run.summary === "处理完成").length, 2);
 });
@@ -243,10 +248,7 @@ test("if the cmux runner dies, the live Pi is stopped before the attempt can set
     await until(worker, () => find().length === 2 && worker.entries().length === 0);
     const [, second] = find();
     assert.equal(second.workspace, first.workspace);
-    assert.deepEqual(
-      second.args.slice(0, second.args.indexOf("--no-extensions")),
-      first.args.slice(0, first.args.indexOf("--no-extensions")),
-    );
+    assert.equal(second.session, first.session);
   } finally {
     try {
       process.kill(first.pid, "SIGKILL");

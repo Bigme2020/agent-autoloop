@@ -51,7 +51,7 @@ export function prepareProject(input: {
   config: ProjectConfig;
   taskDir: string;
   answers: Answer[];
-}): { kind: "ready"; cwd: string } | { kind: "ask"; question: Question } {
+}): { kind: "ready"; cwd: string; about: string } | { kind: "ask"; question: Question } {
   const root = realpathSync(input.config.root);
   const names = input.config.projects;
   if (!names.length || names.length > 4 || new Set(names).size !== names.length)
@@ -113,9 +113,9 @@ export function prepareProject(input: {
         realpathSync(resolve(repo, git(repo, "rev-parse", "--git-common-dir")))
     )
       throw new Error("无法核对现有 worktree 的归属");
-    return { kind: "ready", cwd };
+    return { kind: "ready", cwd, about };
   }
   git(repo, "worktree", "add", "--detach", cwd, "HEAD");
   writeFileSync(binding, JSON.stringify(repo), { mode: 0o600, flag: "wx" });
-  return { kind: "ready", cwd };
+  return { kind: "ready", cwd, about };
 }

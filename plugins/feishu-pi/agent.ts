@@ -28,7 +28,8 @@ export default {
   command(turn) {
     const { hash, subject, session, requireSession } = taskIdentity(turn);
     const policy = turn.command?.[2];
-    if (turn.access !== "read" && !policy) throw new Error("普通飞书任务须配置只读权限");
+    if (turn.access === "full" || (turn.access === "edit" && !policy))
+      throw new Error("飞书任务只支持只读权限或有项目配置的编辑权限");
     const config = {
       subject,
       hash,
@@ -52,7 +53,7 @@ export default {
         const value: unknown = JSON.parse(readFileSync(join(folder, `terminal-${turn}.${kind}.json`), "utf8"));
         return object(value) ? value : undefined;
       } catch (error) {
-        if (object(error) && error.code === "ENOENT") return undefined;
+        if (error instanceof SyntaxError || (object(error) && error.code === "ENOENT")) return undefined;
         throw error;
       }
     }

@@ -16,7 +16,7 @@ test("verified direct replies retain their parent subject after restart, while u
   writeFileSync(key, "synthetic-key");
   writeFileSync(
     join(dir, "lark-cli"),
-    `#!${process.execPath}\nconst fs=require('node:fs');\nconst args=process.argv.slice(2);fs.appendFileSync(${JSON.stringify(calls)},JSON.stringify(args)+'\\n');\nconst f=JSON.parse(fs.readFileSync(${JSON.stringify(fixture)},'utf8'));\nif(args[0]==='auth') console.log(JSON.stringify({identity:'user',userOpenId:'ou_owner'}));\nelse if(args[0]==='api') {const p=JSON.parse(args[args.indexOf('--params')+1]);console.log(JSON.stringify({code:0,msg:'success',data:{items:[{message_id:p.message_ids[0],parent_id:f.parents[p.message_ids[0]]||''}]}}));}\nelse console.log(JSON.stringify({identity:'user',data:{messages:f.messages,has_more:false}}));\n`,
+    `#!${process.execPath}\nconst fs=require('node:fs');\nconst args=process.argv.slice(2);fs.appendFileSync(${JSON.stringify(calls)},JSON.stringify(args)+'\\n');\nconst f=JSON.parse(fs.readFileSync(${JSON.stringify(fixture)},'utf8'));\nif(args[0]==='auth') console.log(JSON.stringify({identity:'user',userOpenId:'ou_owner'}));\nelse if(args[0]==='api') {const p=JSON.parse(args[args.indexOf('--params')+1]);const id=p.message_ids[0];console.log(JSON.stringify({code:0,msg:'success',data:{items:f.unavailable?.includes(id)?[]:[{message_id:id,parent_id:f.parents[id]||''}]}}));}\nelse console.log(JSON.stringify({identity:'user',data:{messages:f.messages,has_more:false}}));\n`,
     { mode: 0o700 },
   );
   const events: { id: string; subject: string }[] = [];
@@ -59,8 +59,8 @@ test("verified direct replies retain their parent subject after restart, while u
       mentions: [{ id: "ou_owner" }],
       ...extra,
     });
-    const run = async (messages: unknown[], parents: Record<string, string>) => {
-      writeFileSync(fixture, JSON.stringify({ messages, parents }));
+    const run = async (messages: unknown[], parents: Record<string, string>, unavailable: string[] = []) => {
+      writeFileSync(fixture, JSON.stringify({ messages, parents, unavailable }));
       const child = spawn(process.execPath, [collector, config], {
         env: { ...process.env, PATH: `${dir}${delimiter}${process.env.PATH}` },
       });
@@ -68,7 +68,7 @@ test("verified direct replies retain their parent subject after restart, while u
       child.stdout.on("data", (chunk) => (output += chunk));
       child.stderr.on("data", (chunk) => (output += chunk));
       const code = await new Promise((resolve) => child.on("close", resolve));
-      assert.equal(code, 0, output);
+      assert.equal(code, unavailable.length ? 1 : 0, output);
     };
     await run([msg("om_root")], {});
     await run(
@@ -91,6 +91,7 @@ test("verified direct replies retain their parent subject after restart, while u
       ],
       { om_reply: "om_root", om_reply2: "om_root", om_other: "om_unknown", om_later_reply: "om_later_root" },
     );
+    await run([msg("om_unavailable"), msg("om_still_collects")], {}, ["om_unavailable"]);
     assert.deepEqual(
       events.map(({ id, subject }) => ({ id, subject })),
       [
@@ -100,6 +101,7 @@ test("verified direct replies retain their parent subject after restart, while u
         { id: "om_other", subject: "om_other" },
         { id: "om_later_root", subject: "om_later_root" },
         { id: "om_later_reply", subject: "om_later_root" },
+        { id: "om_still_collects", subject: "om_still_collects" },
       ],
     );
     assert.deepEqual(
