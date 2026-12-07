@@ -1,8 +1,8 @@
 // Failure mode: a received mention creates an empty terminal or returns a receipt without running Pi in that workspace.
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { after, afterEach, test } from "node:test";
 import { setup } from "./helpers.ts";
 import { hubClient } from "../protocol/client.ts";
@@ -63,21 +63,22 @@ writeFileSync(
   `#!${process.execPath}
 const fs=require('node:fs');
 const context=fs.readFileSync(process.env.AGENT_AUTOLOOP_CONTEXT,'utf8');
-const event=JSON.parse(context).events[0];
+const events=JSON.parse(context).events;
+const event=events.find(event=>event.id.startsWith('om_episode_'))||events[0];
 const log=${JSON.stringify(piCall)};
 const get=(flag)=>process.argv[process.argv.indexOf(flag)+1];
 const resume=process.argv.includes('--session')?get('--session'):undefined;
 const session=resume?JSON.parse(fs.readFileSync(resume,'utf8').split('\\n',1)[0]).id:get('--session-id');
 if(!resume) fs.writeFileSync(require('node:path').join(get('--session-dir'), 'test_'+session+'.jsonl'),JSON.stringify({type:'session',id:session,cwd:process.cwd()})+'\\n');
 const previous=fs.existsSync(log)?fs.readFileSync(log,'utf8'):'';
-fs.appendFileSync(log,JSON.stringify({pid:process.pid,args:process.argv.slice(2),cwd:process.cwd(),workspace:process.env.CMUX_WORKSPACE_ID,context,session})+'\\n');
+fs.appendFileSync(log,JSON.stringify({pid:process.pid,args:process.argv.slice(2),cwd:process.cwd(),workspace:process.env.CMUX_WORKSPACE_ID,context,session,snapshot:event.id.startsWith('om_episode_')?JSON.parse(fs.readFileSync(require('node:path').join(${JSON.stringify(join(home, "episode", "messages"))},event.id+'.json'),'utf8')):null})+'\\n');
 if(event.id==='om_cancel'||(event.id==='om_interrupted'&&!previous.includes('om_interrupted'))) {
   process.on('SIGTERM',()=>{});
   setInterval(()=>{},1000);
 } else {
   if (event.id==='om_resume_base') while (!fs.existsSync(${JSON.stringify(join(home, "finish-parent"))})) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,25);
   if (event.id==='om_recover') while (!fs.existsSync(${JSON.stringify(join(home, "finish-recover"))})) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,25);
-  const text=event.id==='om_recover'?'回执已找回':event.id==='om_retry'&&!previous.includes('om_retry')?'没跑成：临时故障':'处理完成';
+  const text=event.id==='om_episode_root'?'收到提及\\n\\n\\x60\\x60\\x60agent-autoloop\\n'+JSON.stringify({notice:[{title:'提及通知',text:'已收到'}],ask:[{title:'请确认',text:'继续处理？',options:['继续','停止']}]})+'\\n\\x60\\x60\\x60':event.id==='om_recover'?'回执已找回':event.id==='om_retry'&&!previous.includes('om_retry')?'没跑成：临时故障':'处理完成';
   console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content:[{type:'text',text}]}}));
   console.log(JSON.stringify({type:'agent_end'}));
 }
@@ -91,6 +92,7 @@ writeFileSync(
   process.env.AGENT_AUTOLOOP_RULES,
   JSON.stringify({
     sources: { "feishu-mentions": { name: "飞书提及" } },
+    channels: { feishu: { name: "飞书", answerers: ["ou_owner"] } },
     agents: { pi: { name: "Pi", worker: "local", use: "feishu-pi", access: "read" } },
     rules: [
       {
@@ -112,6 +114,7 @@ const { alignmentEntry } = await import("../examples/recipes/issue-tracker/cmux.
 const sourceKey = runtime.addKey("source", "feishu-mentions");
 const workerKey = runtime.addKey("worker", "local");
 const ownerKey = runtime.addKey("owner", "owner");
+const channelKey = runtime.addKey("channel", "feishu");
 const realNow = Date.now;
 let clockOffset = 0;
 Date.now = () => realNow() + clockOffset;
@@ -158,6 +161,123 @@ test("an unreadable receipt does not hide the process record from worker recover
   assert.deepEqual(recovered.process, tracked);
   assert.equal(recovered.result, undefined);
 });
+
+async function episodeTest() {
+  const dir = join(home, "episode");
+  mkdirSync(dir);
+  const fixture = join(dir, "fixture.json");
+  const sent = join(dir, "sent.jsonl");
+  const key = join(dir, "key");
+  writeFileSync(key, sourceKey);
+  writeFileSync(
+    join(dir, "mentions.json"),
+    JSON.stringify({
+      owner: "ou_owner",
+      chats: ["oc_test"],
+      senders: [],
+      startAt: "2020-01-01T00:00:00Z",
+      hubUrl: url,
+      keyFile: key,
+    }),
+  );
+  const lark = join(dir, "lark-cli");
+  writeFileSync(
+    lark,
+    `#!${process.execPath}
+const fs=require('node:fs');
+const args=process.argv.slice(2);
+if(args[0]==='auth') console.log(JSON.stringify({identity:'user',userOpenId:'ou_owner'}));
+else if(args[0]==='api') { const p=JSON.parse(args[args.indexOf('--params')+1]); const id=p.message_ids[0]; console.log(JSON.stringify({code:0,data:{items:[{message_id:id,parent_id:id==='om_episode_reply'?'om_episode_root':''}]}})); }
+else if(args.includes('+messages-search')) console.log(JSON.stringify({identity:'user',data:{messages:JSON.parse(fs.readFileSync(${JSON.stringify(fixture)},'utf8')),has_more:false}}));
+else if(args[0]==='event') { let sent=false; setInterval(()=>{if(sent||!fs.existsSync(${JSON.stringify(sent)}))return; const rows=fs.readFileSync(${JSON.stringify(sent)},'utf8').trim().split('\\n').map(JSON.parse); const ask=rows.find(x=>x.card.header.title.content==='请确认'); if(!ask)return; sent=true; setTimeout(()=>console.log(JSON.stringify({action_value:JSON.stringify(ask.card.body.elements.find(x=>x.behaviors).behaviors[0].value),operator_id:'ou_owner',message_id:'om_card_'+ask.id})),300);},25); }
+else { let body=''; process.stdin.on('data',x=>body+=x); process.stdin.on('end',()=>{if(args.includes('+messages-send')) {const id=Number(args[args.indexOf('--idempotency-key')+1].split('-').at(-1)); fs.appendFileSync(${JSON.stringify(sent)},JSON.stringify({id,card:JSON.parse(body)})+'\\n'); console.log(JSON.stringify({data:{message_id:'om_card_'+id}}));} else console.log('{}');}); }
+`,
+    { mode: 0o700 },
+  );
+  const msg = (id: string, content: string) => ({
+    message_id: id,
+    chat_id: "oc_test",
+    sender: { id: "ou_sender", sender_type: "user" },
+    content,
+    msg_type: "text",
+    create_time: "2024-01-01T00:00:00Z",
+    mentions: [{ id: "ou_owner" }],
+  });
+  const collect = async (messages: unknown[]) => {
+    writeFileSync(fixture, JSON.stringify(messages));
+    const child = spawn(
+      process.execPath,
+      [join(import.meta.dirname, "../examples/recipes/feishu-mentions/collect.ts"), join(dir, "mentions.json")],
+      { env: { ...process.env, AGENT_AUTOLOOP_CONTEXT: "", PATH: `${dir}${delimiter}${process.env.PATH}` } },
+    );
+    let output = "";
+    child.stdout.on("data", (chunk) => (output += chunk));
+    child.stderr.on("data", (chunk) => (output += chunk));
+    assert.equal(await new Promise((resolve) => child.on("close", resolve)), 0, output);
+  };
+  const channel = hubClient(url, channelKey);
+  const feishu = (await import("../plugins/feishu/channel.ts")).default;
+  const stop = new AbortController();
+  const delivery = feishu({
+    hub: { ...channel, nextCard: () => channel.nextCard(1) },
+    options: { user: "ou_owner", lark },
+    log: () => {},
+    signal: stop.signal,
+  });
+  const episode = () =>
+    invocations().filter((call) =>
+      JSON.parse(call.context).events.some((event: { id: string }) => event.id.startsWith("om_episode_")),
+    );
+  try {
+    await collect([msg("om_episode_root", "原始内容")]);
+    await until(worker, () => episode().length === 1 && worker.entries().length === 0);
+    for (let i = 0; i < 200; i++) {
+      const state = await owner.state();
+      if (
+        [...state.cards, ...state.recentCards].some(
+          (card: { title: string; state: string }) => card.title === "请确认" && card.state === "decided",
+        )
+      )
+        break;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    const state = await owner.state();
+    assert.ok(
+      [...state.cards, ...state.recentCards].some(
+        (card: { title: string; state: string }) => card.title === "请确认" && card.state === "decided",
+      ),
+      JSON.stringify(state.cards),
+    );
+    const cards = readFileSync(sent, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    assert.ok(cards.some((row) => row.card.header.title.content === "提及通知"));
+    assert.ok(cards.some((row) => row.card.header.title.content === "请确认"));
+    await collect([msg("om_episode_root", "原始内容"), msg("om_episode_reply", "回复内容")]);
+    await until(
+      worker,
+      () =>
+        episode().some((call) =>
+          JSON.parse(call.context).events.some((event: { id: string }) => event.id === "om_episode_reply"),
+        ) && worker.entries().length === 0,
+    );
+    const root = episode().find((call) =>
+      JSON.parse(call.context).events.some((event: { id: string }) => event.id === "om_episode_root"),
+    );
+    const reply = episode().find((call) =>
+      JSON.parse(call.context).events.some((event: { id: string }) => event.id === "om_episode_reply"),
+    );
+    assert.equal(root.snapshot.content, "原始内容");
+    assert.equal(reply.snapshot.content, "回复内容");
+    assert.equal(reply.snapshot.message_id, "om_episode_reply");
+    assert.equal(reply.snapshot.subject, "om_episode_root");
+    assert.equal(reply.workspace, root.workspace);
+  } finally {
+    stop.abort();
+    await delivery;
+  }
+}
 
 test("a mention runs Pi in its automatic workspace and returns its receipt", async () => {
   await source.event({
@@ -339,3 +459,5 @@ test("a restarted worker cancels the Pi process in the cmux terminal before sett
   const state = await owner.state();
   assert.ok(state.runs.some((row: { summary?: string }) => row.summary === "已停止"));
 });
+
+test("collector, worker and Feishu channel carry a mention and verified reply end to end", episodeTest);
