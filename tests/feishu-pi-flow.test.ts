@@ -39,7 +39,7 @@ else if(args.includes('workspace-group')) out={group:{id:'automatic'}};
 else if(args.includes('new-workspace')) {
   out={workspace_id:'workspace-1'};
   const command=args[args.indexOf('--command')+1];
-  const child=cp.spawn('/bin/sh',['-c',command],{cwd:args[args.indexOf('--cwd')+1],detached:true,stdio:'ignore',env:{...process.env,CMUX_WORKSPACE_ID:'workspace-1',CMUX_SURFACE_ID:'surface-1'}}); fs.appendFileSync(${JSON.stringify(childPid)},String(child.pid)+'\\n'); child.unref();
+  const child=cp.spawn('/bin/sh',['-c',command],{cwd:args[args.indexOf('--cwd')+1],detached:true,stdio:'ignore',env:{...process.env,CMUX_WORKSPACE_ID:'workspace-1',CMUX_SURFACE_ID:'surface-1'}}); if(child.pid) fs.appendFileSync(${JSON.stringify(childPid)},String(child.pid)+'\\n'); child.unref();
 } else if(args.includes('list-panes')) out={panes:[{id:'pane-1'}]};
 else if(args.includes('list-pane-surfaces')) out={surfaces:[{id:'surface-1'}]};
 console.log(JSON.stringify(out));
