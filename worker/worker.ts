@@ -24,7 +24,7 @@ import { HubError, type Hub } from "../protocol/client.ts";
 import { HOME } from "../host/home.ts";
 import type { Job } from "../protocol/job.ts";
 import { addUsage, type Notice, type Result } from "../protocol/validate.ts";
-import { adapterFor, type Adapter, type Reading, type Turn, type Usage } from "./agents.ts";
+import { adapterFor, type Adapter, type Reading, type TrackedProcess, type Turn, type Usage } from "./agents.ts";
 import { promptFor, readMessage, repairPrompt, resultFrom } from "./contract.ts";
 
 const RUNS = path.join(HOME, "worker", "runs");
@@ -93,6 +93,7 @@ function agentEnvironment(entry: Entry) {
     ...env,
     AGENT_AUTOLOOP_HOME: HOME,
     AGENT_AUTOLOOP_RUN: String(entry.run),
+    AGENT_AUTOLOOP_TURN: String(entry.turn),
     AGENT_AUTOLOOP_CONTEXT: path.join(entry.dir, "context.json"),
   };
 }
@@ -117,7 +118,9 @@ function alive(entry: Entry) {
 function signal(entry: Entry, name: NodeJS.Signals) {
   try {
     if (entry.pid) process.kill(-entry.pid, name);
-  } catch {}
+  } catch (error) {
+    if (!(error instanceof Error) || !("code" in error) || error.code !== "ESRCH") throw error;
+  }
 }
 
 function groupAlive(entry: Entry) {
@@ -129,6 +132,38 @@ function groupAlive(entry: Entry) {
       const [group, state] = line.trim().split(/\s+/);
       return Number(group) === entry.pid && !state.startsWith("Z");
     });
+}
+
+function trackedAlive(tracked: TrackedProcess) {
+  const members = execFileSync("ps", ["-axww", "-o", "pid=", "-o", "pgid=", "-o", "stat=", "-o", "command="], {
+    encoding: "utf8",
+  })
+    .split("\n")
+    .map((line) => /^\s*(\d+)\s+(\d+)\s+(\S+)\s*(.*)$/.exec(line))
+    .filter((row) => row && Number(row[2]) === tracked.pid);
+  const leader = members.find((row) => row && Number(row[1]) === tracked.pid);
+  if (leader && !leader[3].startsWith("Z") && !leader[4].includes(tracked.marker)) return false;
+  return members.some((row) => row && !row[3].startsWith("Z"));
+}
+
+function producerAlive(producer: TrackedProcess | undefined) {
+  if (!producer) return false;
+  try {
+    const printed = execFileSync("ps", ["-ww", "-p", String(producer.pid), "-o", "stat=", "-o", "command="], {
+      encoding: "utf8",
+    }).trim();
+    return !printed.startsWith("Z") && printed.includes(producer.marker);
+  } catch {
+    return false;
+  }
+}
+
+function stopTracked(tracked: TrackedProcess, name: NodeJS.Signals) {
+  try {
+    process.kill(-tracked.pid, name);
+  } catch (error) {
+    if (!(error instanceof Error) || !("code" in error) || error.code !== "ESRCH") throw error;
+  }
 }
 
 function snapshot(file: string) {
@@ -261,7 +296,8 @@ export function createWorker({
 
   function read(entry: Entry, adapter: Adapter, code: number | null): Reading {
     const { out, err } = files(entry);
-    return adapter.read(snapshot(out), code, code === null ? "" : snapshot(err));
+    const recovered = adapter.recover?.(entry.dir, entry.turn).result;
+    return recovered ?? adapter.read(snapshot(out), code, code === null ? "" : snapshot(err));
   }
 
   function discardReceipt(entry: Entry, adapter: Adapter, problem: string) {
@@ -353,15 +389,32 @@ export function createWorker({
     }
     const { exit } = files(entry);
     if (entry.stopping !== undefined) {
-      if (groupAlive(entry)) {
-        if (now() - entry.stopping > STOP_GRACE) signal(entry, "SIGKILL");
+      const primary = groupAlive(entry);
+      const record = adapter.recover?.(entry.dir, entry.turn);
+      const tracked = record?.process;
+      const external = tracked && trackedAlive(tracked);
+      const force = now() - entry.stopping > STOP_GRACE;
+      if (external) stopTracked(tracked, force ? "SIGKILL" : "SIGTERM");
+      if (primary || external || producerAlive(record?.producer)) {
+        if (force) signal(entry, "SIGKILL");
         return;
       }
       return conclude(entry, adapter, existsSync(exit) ? Number(readFileSync(exit, "utf8").trim()) : null);
     }
-    if (existsSync(exit)) return conclude(entry, adapter, Number(readFileSync(exit, "utf8").trim()));
-    // The shell can publish its exit between the first file check and ps returning.
-    if (!alive(entry)) {
+    const hasExit = existsSync(exit);
+    if (hasExit || !alive(entry)) {
+      if (!hasExit && adapter.recover && groupAlive(entry)) {
+        // The wrapper can disappear while its relay can still authorize a new process.
+        signal(entry, "SIGKILL");
+        return;
+      }
+      const record = adapter.recover?.(entry.dir, entry.turn);
+      if (producerAlive(record?.producer)) return;
+      const tracked = record?.process;
+      if (tracked && trackedAlive(tracked)) {
+        stopTracked(tracked, "SIGKILL");
+        return;
+      }
       return conclude(entry, adapter, existsSync(exit) ? Number(readFileSync(exit, "utf8").trim()) : null);
     }
     const seen = read(entry, adapter, null);

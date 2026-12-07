@@ -1,6 +1,6 @@
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -25,16 +25,32 @@ function signalGroup(pid: number, signal: NodeJS.Signals) {
   }
 }
 
-async function run(config: Launch, emit: (event: Record<string, string>) => void, cancelled: AbortSignal) {
+function save(path: string, value: Record<string, string | number>) {
+  writeFileSync(`${path}.tmp`, JSON.stringify(value), { mode: 0o600 });
+  renameSync(`${path}.tmp`, path);
+}
+
+async function run(
+  config: Launch,
+  emit: (event: Record<string, string>) => void,
+  cancelled: AbortSignal,
+  disconnected: AbortSignal,
+  address: string,
+  proceed: () => Promise<boolean>,
+) {
   const release = lock(config.dir, "execution");
   const sessions = join(config.dir, "sessions");
   try {
     mkdirSync(sessions, { recursive: true, mode: 0o700 });
-    if (cancelled.aborted) return;
-    // Pi's child processes belong to this turn, even when cmux owns the terminal process.
+    const stopping = AbortSignal.any([cancelled, disconnected]);
+    if (stopping.aborted) return;
     const pi = spawn(
-      config.pi,
+      "/bin/sh",
       [
+        "-c",
+        'IFS= read -r gate && [ "$gate" = go ] || exit 1; "$@"; exit "$?"',
+        config.marker,
+        config.pi,
         "--mode",
         "json",
         "--session-dir",
@@ -58,11 +74,13 @@ async function run(config: Launch, emit: (event: Record<string, string>) => void
         cwd: config.dir,
         detached: true,
         env: { ...process.env, AGENT_AUTOLOOP_CONTEXT: config.context },
-        stdio: ["ignore", "pipe", "pipe"],
+        stdio: ["pipe", "pipe", "pipe"],
       },
     );
     const pid = pi.pid;
     const exited = once(pi, "close");
+    void exited.catch(() => {});
+    pi.stdin.on("error", () => pi.stdin.destroy());
     if (!pid) {
       await exited;
       throw new Error("无法在 cmux 终端启动 Pi");
@@ -70,13 +88,15 @@ async function run(config: Launch, emit: (event: Record<string, string>) => void
     let stopped = false;
     let force: ReturnType<typeof setTimeout> | undefined;
     const stop = () => {
-      if (stopped) return;
+      if (stopped || !groupAlive(pid)) return;
       stopped = true;
       signalGroup(pid, "SIGTERM");
-      force = setTimeout(() => signalGroup(pid, "SIGKILL"), 3_000);
+      force = setTimeout(() => {
+        if (groupAlive(pid)) signalGroup(pid, "SIGKILL");
+      }, 3_000);
     };
-    cancelled.addEventListener("abort", stop, { once: true });
-    if (cancelled.aborted) stop();
+    stopping.addEventListener("abort", stop, { once: true });
+    if (stopping.aborted) stop();
     let said = "";
     let complete = false;
     let lastError = "";
@@ -86,6 +106,10 @@ async function run(config: Launch, emit: (event: Record<string, string>) => void
     });
     const messages = createInterface({ input: pi.stdout, terminal: false, crlfDelay: Infinity });
     try {
+      // The worker can verify the group even if the terminal and its relay both die.
+      save(`${config.artifacts}.process.json`, { pid, marker: config.marker, producerPid: process.pid, address });
+      if (!(await proceed()) || stopping.aborted) return;
+      pi.stdin.end("go\n");
       emit({ type: "session", session: config.session });
       console.log(`Pi 正在处理飞书任务 ${config.subject}。会话 ${config.session}`);
       for await (const line of messages) {
@@ -121,10 +145,14 @@ async function run(config: Launch, emit: (event: Record<string, string>) => void
         }
       } finally {
         if (force) clearTimeout(force);
-        cancelled.removeEventListener("abort", stop);
+        stopping.removeEventListener("abort", stop);
       }
     }
-    if (!cancelled.aborted) emit({ type: "receipt", text: said });
+    if (!cancelled.aborted) {
+      const result = { session: config.session, text: said };
+      save(`${config.artifacts}.receipt.json`, result);
+      emit({ type: "receipt", ...result });
+    }
   } finally {
     release();
   }
@@ -133,26 +161,38 @@ async function run(config: Launch, emit: (event: Record<string, string>) => void
 async function terminal(address: string) {
   const socket = createConnection({ path: address, allowHalfOpen: true });
   const cancelled = new AbortController();
-  const stop = () => cancelled.abort();
-  for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"] as const) process.on(signal, stop);
-  socket.on("end", stop).on("close", stop).on("error", stop);
+  const disconnected = new AbortController();
+  const status = AbortSignal.any([cancelled.signal, disconnected.signal]);
+  const cancel = () => cancelled.abort();
+  const disconnect = () => disconnected.abort();
+  for (const signal of ["SIGTERM", "SIGINT"] as const) process.on(signal, cancel);
+  process.on("SIGHUP", disconnect);
+  socket.on("end", disconnect).on("close", disconnect).on("error", disconnect);
   const emit = (event: Record<string, string>) => {
     if (!socket.destroyed && !socket.writableEnded) socket.write(JSON.stringify(event) + "\n");
   };
   try {
     await once(socket, "connect");
     const lines = createInterface({ input: socket, terminal: false, crlfDelay: Infinity });
-    const request = once(lines, "line", { signal: cancelled.signal });
+    lines.on("line", (line) => {
+      if (line === "cancel") cancel();
+    });
+    const request = once(lines, "line", { signal: status });
     emit({
       type: "terminal",
       workspace: process.env.CMUX_WORKSPACE_ID ?? "",
       surface: process.env.CMUX_SURFACE_ID ?? "",
     });
     const [descriptor] = await request;
-    await run(JSON.parse(descriptor), emit, cancelled.signal);
+    await run(JSON.parse(descriptor), emit, cancelled.signal, disconnected.signal, address, async () => {
+      const approved = once(lines, "line", { signal: status });
+      emit({ type: "ready" });
+      const [control] = await approved;
+      return control === "go";
+    });
     lines.close();
   } catch (error) {
-    if (!cancelled.signal.aborted) {
+    if (!status.aborted) {
       const message = error instanceof Error ? error.message : "终端里的 Pi 无法启动";
       emit({ type: "error", message });
       console.error(message);

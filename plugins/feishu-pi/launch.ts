@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import {
   chmodSync,
   existsSync,
@@ -11,7 +12,7 @@ import {
 } from "node:fs";
 import { once } from "node:events";
 import { createServer, type Socket } from "node:net";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
@@ -31,6 +32,8 @@ export type Launch = {
   pi: string;
   model?: string;
   effort?: string;
+  artifacts: string;
+  marker: string;
 };
 
 export function lock(dir: string, kind: "dispatch" | "execution") {
@@ -134,7 +137,11 @@ async function target(config: Launch, command: string, signal: AbortSignal) {
   return { workspace: result.workspace_id, surface: undefined };
 }
 
-async function launch(config: Launch) {
+async function launch(config: Omit<Launch, "artifacts" | "marker">) {
+  const turn = process.env.AGENT_AUTOLOOP_TURN;
+  if (!turn || !/^[1-9]\d*$/.test(turn)) throw new Error("缺少飞书轮次编号");
+  const artifacts = join(dirname(config.context), `terminal-${turn}`);
+  const marker = `autoloop-pi:${randomBytes(16).toString("hex")}`;
   mkdirSync(config.dir, { recursive: true, mode: 0o700 });
   const dir = realpathSync(config.dir);
   const release = lock(dir, "dispatch");
@@ -155,7 +162,7 @@ async function launch(config: Launch) {
   let stopping = false;
   const stop = () => {
     stopping = true;
-    if (sent) socket?.end();
+    if (sent) socket?.end("cancel\n");
     else controller.abort();
   };
   process.on("SIGTERM", stop);
@@ -175,7 +182,7 @@ async function launch(config: Launch) {
     ]
       .map(quote)
       .join(" ");
-    const workspace = await target({ ...config, dir }, command, controller.signal);
+    const workspace = await target({ ...config, dir, artifacts, marker }, command, controller.signal);
     handshake = setTimeout(() => {
       controller.abort();
       socket?.destroy();
@@ -197,9 +204,11 @@ async function launch(config: Launch) {
         )
           throw new Error("cmux 终端与当前飞书任务不匹配");
         writeFileSync(join(dir, "surface"), data.surface, { mode: 0o600 });
-        socket.write(JSON.stringify({ ...config, dir }) + "\n");
+        socket.write(JSON.stringify({ ...config, dir, artifacts, marker }) + "\n");
         sent = true;
+      } else if (data.type === "ready" && !stopping) {
         clearTimeout(handshake);
+        socket.write("go\n");
       } else if (data.type === "session" && data.session === config.session) {
         console.log(JSON.stringify(data));
       } else if (data.type === "receipt" && typeof data.text === "string") {
