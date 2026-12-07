@@ -6,6 +6,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   rmSync,
   writeFileSync,
@@ -25,6 +26,8 @@ export type Launch = {
   subject: string;
   hash: string;
   session: string;
+  requireSession: boolean;
+  resumeFile?: string;
   dir: string;
   context: string;
   prompt: string;
@@ -137,7 +140,23 @@ async function target(config: Launch, command: string, signal: AbortSignal) {
   return { workspace: result.workspace_id, surface: undefined };
 }
 
-async function launch(config: Omit<Launch, "artifacts" | "marker">) {
+function originalSession(dir: string, session: string) {
+  const folder = join(dir, "sessions");
+  if (!existsSync(folder)) return;
+  const files = readdirSync(folder, { withFileTypes: true }).filter(
+    (entry) => entry.isFile() && entry.name.endsWith(`_${session}.jsonl`),
+  );
+  if (files.length !== 1) return;
+  const path = join(folder, files[0].name);
+  try {
+    const header: unknown = JSON.parse(readFileSync(path, "utf8").split("\n", 1)[0]);
+    if (object(header) && header.type === "session" && header.id === session) return path;
+  } catch (error) {
+    if (!(error instanceof SyntaxError) && !(object(error) && error.code === "ENOENT")) throw error;
+  }
+}
+
+async function launch(config: Omit<Launch, "artifacts" | "marker" | "resumeFile">) {
   const turn = process.env.AGENT_AUTOLOOP_TURN;
   if (!turn || !/^[1-9]\d*$/.test(turn)) throw new Error("缺少飞书轮次编号");
   const artifacts = join(dirname(config.context), `terminal-${turn}`);
@@ -162,13 +181,24 @@ async function launch(config: Omit<Launch, "artifacts" | "marker">) {
   let stopping = false;
   const stop = () => {
     stopping = true;
-    if (sent) socket?.end();
+    if (sent) socket?.end("cancel\n");
     else controller.abort();
   };
   process.on("SIGTERM", stop);
   process.on("SIGINT", stop);
   try {
     lock(dir, "execution")();
+    const resumeFile = config.requireSession ? originalSession(dir, config.session) : undefined;
+    if (config.requireSession && !resumeFile) {
+      const summary = "待你处理：找不到原来的 Pi 会话";
+      console.log(
+        JSON.stringify({
+          type: "receipt",
+          text: `${summary}\n请恢复任务目录内的原会话文件，再直接回复原飞书消息。当前回复资料已保留。`,
+        }),
+      );
+      return;
+    }
     chmodSync(mailbox, 0o700);
     const connected = once(server, "connection", { signal: controller.signal });
     void connected.catch(() => {});
@@ -204,7 +234,7 @@ async function launch(config: Omit<Launch, "artifacts" | "marker">) {
         )
           throw new Error("cmux 终端与当前飞书任务不匹配");
         writeFileSync(join(dir, "surface"), data.surface, { mode: 0o600 });
-        socket.write(JSON.stringify({ ...config, dir, artifacts, marker }) + "\n");
+        socket.write(JSON.stringify({ ...config, dir, artifacts, marker, resumeFile }) + "\n");
         sent = true;
       } else if (data.type === "ready" && !stopping) {
         clearTimeout(handshake);

@@ -146,6 +146,18 @@ function trackedAlive(tracked: TrackedProcess) {
   return members.some((row) => row && !row[3].startsWith("Z"));
 }
 
+function producerAlive(producer: TrackedProcess | undefined) {
+  if (!producer) return false;
+  try {
+    const printed = execFileSync("ps", ["-ww", "-p", String(producer.pid), "-o", "stat=", "-o", "command="], {
+      encoding: "utf8",
+    }).trim();
+    return !printed.startsWith("Z") && printed.includes(producer.marker);
+  } catch {
+    return false;
+  }
+}
+
 function stopTracked(tracked: TrackedProcess, name: NodeJS.Signals) {
   try {
     process.kill(-tracked.pid, name);
@@ -378,20 +390,27 @@ export function createWorker({
     const { exit } = files(entry);
     if (entry.stopping !== undefined) {
       const primary = groupAlive(entry);
-      const tracked = adapter.recover?.(entry.dir, entry.turn).process;
+      const record = adapter.recover?.(entry.dir, entry.turn);
+      const tracked = record?.process;
       const external = tracked && trackedAlive(tracked);
       const force = now() - entry.stopping > STOP_GRACE;
       if (external) stopTracked(tracked, force ? "SIGKILL" : "SIGTERM");
-      if (primary || external) {
+      if (primary || external || producerAlive(record?.producer)) {
         if (force) signal(entry, "SIGKILL");
         return;
       }
       return conclude(entry, adapter, existsSync(exit) ? Number(readFileSync(exit, "utf8").trim()) : null);
     }
     const hasExit = existsSync(exit);
-    // Check the external marker only after this wrapper can no longer start anything.
     if (hasExit || !alive(entry)) {
-      const tracked = adapter.recover?.(entry.dir, entry.turn).process;
+      if (!hasExit && adapter.recover && groupAlive(entry)) {
+        // The wrapper can disappear while its relay can still authorize a new process.
+        signal(entry, "SIGKILL");
+        return;
+      }
+      const record = adapter.recover?.(entry.dir, entry.turn);
+      if (producerAlive(record?.producer)) return;
+      const tracked = record?.process;
       if (tracked && trackedAlive(tracked)) {
         stopTracked(tracked, "SIGKILL");
         return;

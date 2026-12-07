@@ -1,7 +1,7 @@
 // Failure mode: a received mention creates an empty terminal or returns a receipt without running Pi in that workspace.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, afterEach, test } from "node:test";
 import { setup } from "./helpers.ts";
@@ -35,7 +35,9 @@ const args=process.argv.slice(2); fs.appendFileSync(${JSON.stringify(calls)}, JS
 const recorded=fs.readFileSync(${JSON.stringify(calls)},'utf8').trim().split('\\n').map(JSON.parse).filter(args=>args.includes('new-workspace'));
 function value(args, flag) { return args[args.indexOf(flag)+1]; }
 function terminal(command, cwd, workspace, surface) {
-  const child=cp.spawn('/bin/sh',['-c','exec '+command],{cwd,detached:true,stdio:'ignore',env:{...process.env,CMUX_WORKSPACE_ID:workspace,CMUX_SURFACE_ID:surface}});
+  const fd=fs.openSync(${JSON.stringify(join(home, "terminal.log"))},'a');
+  const child=cp.spawn('/bin/sh',['-c','exec '+command],{cwd,detached:true,stdio:['ignore',fd,fd],env:{...process.env,CMUX_WORKSPACE_ID:workspace,CMUX_SURFACE_ID:surface}});
+  fs.closeSync(fd);
   if(child.pid) fs.appendFileSync(${JSON.stringify(childPid)},String(child.pid)+'\\n');
   child.unref();
 }
@@ -63,12 +65,18 @@ const fs=require('node:fs');
 const context=fs.readFileSync(process.env.AGENT_AUTOLOOP_CONTEXT,'utf8');
 const event=JSON.parse(context).events[0];
 const log=${JSON.stringify(piCall)};
+const get=(flag)=>process.argv[process.argv.indexOf(flag)+1];
+const resume=process.argv.includes('--session')?get('--session'):undefined;
+const session=get('--session-id');
+if(resume) JSON.parse(fs.readFileSync(resume,'utf8').split('\\n',1)[0]);
+else fs.writeFileSync(require('node:path').join(get('--session-dir'), 'test_'+session+'.jsonl'),JSON.stringify({type:'session',id:session})+'\\n');
 const previous=fs.existsSync(log)?fs.readFileSync(log,'utf8'):'';
 fs.appendFileSync(log,JSON.stringify({pid:process.pid,args:process.argv.slice(2),cwd:process.cwd(),workspace:process.env.CMUX_WORKSPACE_ID,context})+'\\n');
 if(event.id==='om_cancel'||(event.id==='om_interrupted'&&!previous.includes('om_interrupted'))) {
   process.on('SIGTERM',()=>{});
   setInterval(()=>{},1000);
 } else {
+  if (event.id==='om_resume_base') while (!fs.existsSync(${JSON.stringify(join(home, "finish-parent"))})) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,25);
   if (event.id==='om_recover') while (!fs.existsSync(${JSON.stringify(join(home, "finish-recover"))})) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,25);
   const text=event.id==='om_recover'?'回执已找回':event.id==='om_retry'&&!previous.includes('om_retry')?'没跑成：临时故障':'处理完成';
   console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content:[{type:'text',text}]}}));
@@ -248,25 +256,73 @@ test("if the cmux runner dies, the live Pi is stopped before the attempt can set
   }
 });
 
-test("the worker recovers a recorded Pi receipt if the relay dies before forwarding it", async () => {
+test("if the wrapper dies, the worker waits for the terminal to publish a completed receipt", async () => {
   await dispatch("om_recover");
   const received = () => invocations().filter((call) => JSON.parse(call.context).events[0].id === "om_recover");
   await until(worker, () => received().length === 1);
   const [{ pid, dir, turn }] = worker.entries();
   assert.ok(pid);
+  const terminal = Number(readFileSync(childPid, "utf8").trim().split("\n").at(-1));
+  const saved = join(dir, `terminal-${turn}.receipt.json`);
+  const restarted = makeWorker();
+  process.kill(terminal, "SIGSTOP");
   process.kill(-pid, "SIGSTOP");
   try {
     writeFileSync(join(home, "finish-recover"), "");
-    const saved = join(dir, `terminal-${turn}.receipt.json`);
-    for (let i = 0; i < 160 && !existsSync(saved); i++) await new Promise((resolve) => setTimeout(resolve, 25));
-    assert.ok(existsSync(saved), "terminal writes the receipt before the relay resumes");
+    const [{ pid: pi }] = received();
+    const alive = () => spawnSync("ps", ["-p", String(pi), "-o", "pid="], { stdio: "ignore" }).status === 0;
+    for (let i = 0; i < 160 && alive(); i++) await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(alive(), false, "Pi exited before the wrapper was killed");
+    process.kill(pid, "SIGKILL");
+    await restarted.tick();
+    await restarted.tick();
+    assert.equal(restarted.entries().length, 1, "the terminal is still writing the result");
+    assert.equal(existsSync(saved), false);
   } finally {
-    process.kill(-pid, "SIGKILL");
+    process.kill(terminal, "SIGCONT");
+    try {
+      process.kill(-pid, "SIGKILL");
+    } catch (error) {
+      if (!(error instanceof Error) || !("code" in error) || error.code !== "ESRCH") throw error;
+    }
   }
-  const restarted = makeWorker();
   await until(restarted, () => restarted.entries().length === 0);
   assert.equal(received().length, 1);
+  assert.ok(existsSync(saved), readFileSync(join(home, "terminal.log"), "utf8"));
   assert.ok((await owner.state()).runs.some((run: { summary?: string }) => run.summary === "回执已找回"));
+});
+
+test("a verified reply waits for the original task, resumes its Pi session, and cannot silently replace it", async () => {
+  const subject = "om_resume_base";
+  const run = () => invocations().filter((call) => JSON.parse(call.context).events[0].subject === subject);
+  const reply = (id: string) => source.event({ id, type: "mention.received", subject, summary: "补充资料" });
+  await dispatch(subject);
+  await until(worker, () => run().length === 1);
+  try {
+    await reply("om_resume_reply");
+    assert.equal((await reply("om_resume_reply")).duplicate, true);
+    const restarted = makeWorker();
+    await restarted.tick();
+    assert.equal(run().length, 1);
+    writeFileSync(join(home, "finish-parent"), "");
+    await until(restarted, () => run().length === 2 && restarted.entries().length === 0);
+    const [first, second] = run();
+    const arg = (call: { args: string[] }, flag: string) => call.args[call.args.indexOf(flag) + 1];
+    assert.equal(first.workspace, second.workspace);
+    const sessionFile = join(arg(first, "--session-dir"), `test_${arg(first, "--session-id")}.jsonl`);
+    assert.equal(arg(second, "--session"), sessionFile);
+    assert.match(second.context, /om_resume_reply/);
+    rmSync(sessionFile);
+    await reply("om_resume_no_session");
+    await restarted.tick();
+    await until(restarted, () => restarted.entries().length === 0);
+    assert.equal(run().length, 2, "a reply must not generate a new Pi session if the original disappeared");
+    assert.ok(
+      (await owner.state()).runs.some((row: { summary?: string }) => row.summary === "待你处理：找不到原来的 Pi 会话"),
+    );
+  } finally {
+    writeFileSync(join(home, "finish-parent"), "");
+  }
 });
 
 test("a restarted worker cancels the Pi process in the cmux terminal before settling", async () => {
