@@ -43,6 +43,22 @@ node --disable-warning=ExperimentalWarning --test --test-name-pattern='agent-aut
 
 只需要打印最后一条消息时，用内置 `command` 加参数数组即可，不必写插件。
 
+### 飞书任务中的项目修改
+
+`feishu-pi` 默认只给 Pi 读取工具。需要修改代码的规则可在 Agent 的 `command` 数组中，依次指定 cmux、Pi 和可信项目配置文件的绝对路径：
+
+```json
+{ "use": "feishu-pi", "worker": "my-computer", "access": "edit", "command": ["/usr/local/bin/cmux", "/usr/local/bin/pi", "/Users/me/.agent-autoloop/feishu-projects.json"] }
+```
+
+配置文件由本人维护，列出允许选择的项目；目录和文件都用绝对路径，项目名是根目录下的相对路径，最多四个：
+
+```json
+{ "root": "/Users/me/dev", "projects": ["shop", "website"], "launcher": "macos-sandbox-exec" }
+```
+
+只有一个项目时直接选定，多个项目时用问题卡片请本人选择。项目确认后，插件在任务目录下创建独立 worktree；后续轮次复用该 worktree 和会话。编辑需要 macOS 的 `/usr/bin/sandbox-exec`，它把文件写入限制在 worktree 和该任务的会话目录，Pi 只启用读取、编辑和写文件工具。该隔离不限制读取或网络访问；不要让不可信的人修改项目配置文件。没有配置项目文件的规则仍只启用读取工具。其他系统暂不支持项目编辑。
+
 ### 浏览器接入
 
 浏览器工具装在运行 Agent 的电脑上，由该 CLI 的工具配置或项目 Skill 提供。Codex 插件启动的是后台 [`codex exec`](https://developers.openai.com/codex/noninteractive/)；可以使用它已配置的 [MCP 工具](https://developers.openai.com/codex/mcp/)，不能只凭桌面应用能打开网页就认定后台也能访问同一浏览器。

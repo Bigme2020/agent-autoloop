@@ -7,6 +7,7 @@ import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { object } from "./agent.ts";
 import { lock, type Launch } from "./launch.ts";
+import { sandboxCommand } from "./project.ts";
 
 function groupAlive(pid: number) {
   return execFileSync("ps", ["-ax", "-o", "pgid=", "-o", "stat="], { encoding: "utf8" })
@@ -32,35 +33,35 @@ async function run(config: Launch, emit: (event: Record<string, string>) => void
     mkdirSync(sessions, { recursive: true, mode: 0o700 });
     if (cancelled.aborted) return;
     // Pi's child processes belong to this turn, even when cmux owns the terminal process.
-    const pi = spawn(
-      config.pi,
-      [
-        "--mode",
-        "json",
-        "--session-dir",
-        sessions,
-        "--session-id",
-        config.session,
-        "--no-extensions",
-        "--no-approve",
-        "--no-skills",
-        "--no-prompt-templates",
-        "--no-context-files",
-        "--no-mcp",
-        "--tools",
-        "read",
-        ...(config.model ? ["--model", config.model] : []),
-        ...(config.effort ? ["--thinking", config.effort] : []),
-        "--",
-        config.prompt,
-      ],
-      {
-        cwd: config.dir,
-        detached: true,
-        env: { ...process.env, AGENT_AUTOLOOP_CONTEXT: config.context },
-        stdio: ["ignore", "pipe", "pipe"],
-      },
-    );
+    const args = [
+      "--mode",
+      "json",
+      "--session-dir",
+      sessions,
+      "--session-id",
+      config.session,
+      "--no-extensions",
+      "--no-approve",
+      "--no-skills",
+      "--no-prompt-templates",
+      "--no-context-files",
+      "--no-mcp",
+      "--tools",
+      config.sandbox ? "read,edit,write" : "read",
+      ...(config.model ? ["--model", config.model] : []),
+      ...(config.effort ? ["--thinking", config.effort] : []),
+      "--",
+      config.prompt,
+    ];
+    const invocation = config.sandbox
+      ? sandboxCommand(config.cwd ?? config.dir, sessions, config.pi, args)
+      : { command: config.pi, args };
+    const pi = spawn(invocation.command, invocation.args, {
+      cwd: config.cwd ?? config.dir,
+      detached: true,
+      env: { ...process.env, AGENT_AUTOLOOP_CONTEXT: config.context },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
     const pid = pi.pid;
     const exited = once(pi, "close");
     if (!pid) {

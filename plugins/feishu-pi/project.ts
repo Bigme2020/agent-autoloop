@@ -1,9 +1,37 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
 export type ProjectConfig = { root: string; projects: string[] };
+
+export function readPolicy(path: string): ProjectConfig & { launcher?: "macos-sandbox-exec" } {
+  if (!isAbsolute(path) || !statSync(path).isFile()) throw new Error("项目配置必须是绝对路径的文件");
+  const value: unknown = JSON.parse(readFileSync(path, "utf8"));
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("项目配置无效");
+  if (
+    !("root" in value) ||
+    typeof value.root !== "string" ||
+    !isAbsolute(value.root) ||
+    !("projects" in value) ||
+    !Array.isArray(value.projects) ||
+    !value.projects.every((name: unknown) => typeof name === "string" && [...name].length <= 200) ||
+    ("launcher" in value && value.launcher !== "macos-sandbox-exec") ||
+    Object.keys(value).some((key) => !["root", "projects", "launcher"].includes(key))
+  )
+    throw new Error("项目配置无效");
+  return {
+    root: value.root,
+    projects: value.projects,
+    ...("launcher" in value && { launcher: "macos-sandbox-exec" as const }),
+  };
+}
+
+export function sandboxCommand(cwd: string, sessions: string, pi: string, args: string[]) {
+  if (process.platform !== "darwin") throw new Error("项目编辑需要 macOS 写入隔离");
+  const profile = `(version 1)(allow default)(deny file-write*)(allow file-write* (subpath ${JSON.stringify(cwd)}) (subpath ${JSON.stringify(sessions)}))`;
+  return { command: "/usr/bin/sandbox-exec", args: ["-p", profile, pi, ...args] };
+}
 type Answer = { about?: unknown; options?: unknown; choice?: unknown };
 type Question = { title: string; text: string; options: string[]; about: string; key: string };
 
@@ -49,14 +77,25 @@ export function prepareProject(input: {
   const hadProjectAnswer = input.answers.some(
     (item) => typeof item.about === "string" && item.about.startsWith("feishu-project:"),
   );
+  const boundPath = join(task, "project.json");
+  const bound: unknown = existsSync(boundPath) ? JSON.parse(readFileSync(boundPath, "utf8")) : undefined;
+  const savedIndex = typeof bound === "string" ? repos.indexOf(bound) : -1;
+  if (bound !== undefined && savedIndex < 0) throw new Error("已确认的项目不在当前可信配置中");
   const index =
-    names.length === 1 && !hadProjectAnswer ? 0 : Number.isInteger(choice) && typeof choice === "number" ? choice : -1;
+    !hadProjectAnswer && savedIndex >= 0
+      ? savedIndex
+      : names.length === 1 && !hadProjectAnswer
+        ? 0
+        : Number.isInteger(choice) && typeof choice === "number"
+          ? choice
+          : -1;
   if (index < 0 || index >= names.length) {
     return {
       kind: "ask",
       question: { title: "请选择要修改的项目", text: "请选择这次任务对应的项目。", options, about, key: about },
     };
   }
+  if (savedIndex >= 0 && index !== savedIndex) throw new Error("不能更换已确认的项目");
   const repo = repos[index];
   mkdirSync(task, { recursive: true, mode: 0o700 });
   const taskDir = realpathSync(task);

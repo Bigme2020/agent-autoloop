@@ -84,7 +84,11 @@ test("only the current owner's exact card choice selects a trusted candidate", (
       assert.equal(prepareProject({ config, taskDir, answers: [bad] }).kind, "ask");
     const selected = prepareProject({ config, taskDir, answers: [answer] });
     assert.equal(selected.kind, "ready");
-    if (selected.kind === "ready") assert.equal(readFileSync(join(selected.cwd, "file"), "utf8"), "second");
+    if (selected.kind === "ready") {
+      assert.equal(readFileSync(join(selected.cwd, "file"), "utf8"), "second");
+      assert.deepEqual(prepareProject({ config, taskDir, answers: [] }), selected);
+      assert.throws(() => prepareProject({ config: { root: dev, projects: ["first"] }, taskDir, answers: [] }));
+    }
     mkdirSync(join(root, "outside"));
     symlinkSync(join(root, "outside"), join(dev, "escape"));
     for (const name of ["../outside", join(root, "outside"), "escape"])

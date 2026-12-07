@@ -16,6 +16,7 @@ import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 import { object } from "./agent.ts";
+import { prepareProject, readPolicy } from "./project.ts";
 
 const exec = promisify(execFile);
 const quote = (arg: string) => `'${arg.replaceAll("'", "'\\''")}'`;
@@ -29,6 +30,10 @@ export type Launch = {
   prompt: string;
   cmux: string;
   pi: string;
+  policy?: string;
+  access?: "read" | "edit";
+  cwd?: string;
+  sandbox?: boolean;
   model?: string;
   effort?: string;
 };
@@ -162,6 +167,23 @@ async function launch(config: Launch) {
   process.on("SIGINT", stop);
   try {
     lock(dir, "execution")();
+    let runConfig: Launch = { ...config, dir };
+    if (config.policy) {
+      const policy = readPolicy(config.policy);
+      if (config.access === "edit" && (policy.launcher !== "macos-sandbox-exec" || process.platform !== "darwin"))
+        throw new Error("项目编辑需要配置 macOS 写入隔离");
+      const context: unknown = JSON.parse(readFileSync(config.context, "utf8"));
+      if (!object(context) || !Array.isArray(context.answers) || !context.answers.every(object))
+        throw new Error("无法核对项目确认回答");
+      const project = prepareProject({ config: policy, taskDir: dir, answers: context.answers });
+      if (project.kind === "ask") {
+        const text = `待你处理：请选择项目\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [project.question] })}\n\`\`\``;
+        console.log(JSON.stringify({ type: "session", session: config.session }));
+        console.log(JSON.stringify({ type: "receipt", text }));
+        return;
+      }
+      runConfig = { ...runConfig, cwd: project.cwd, sandbox: config.access === "edit" };
+    }
     chmodSync(mailbox, 0o700);
     const connected = once(server, "connection", { signal: controller.signal });
     void connected.catch(() => {});
@@ -197,7 +219,7 @@ async function launch(config: Launch) {
         )
           throw new Error("cmux 终端与当前飞书任务不匹配");
         writeFileSync(join(dir, "surface"), data.surface, { mode: 0o600 });
-        socket.write(JSON.stringify({ ...config, dir }) + "\n");
+        socket.write(JSON.stringify(runConfig) + "\n");
         sent = true;
         clearTimeout(handshake);
       } else if (data.type === "session" && data.session === config.session) {

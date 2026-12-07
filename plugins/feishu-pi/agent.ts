@@ -31,6 +31,8 @@ export default {
       prompt: turn.prompt,
       cmux: turn.command?.[0] ?? process.env.FEISHU_PI_CMUX ?? "cmux",
       pi: turn.command?.[1] ?? process.env.FEISHU_PI_COMMAND ?? "pi",
+      policy: turn.command?.[2],
+      access: turn.access,
       model: turn.model,
       effort: turn.effort,
     };
