@@ -18,17 +18,21 @@ function taskIdentity(turn: Turn) {
     throw new Error("飞书任务需要一个有效的消息编号");
   const hash = createHash("sha256").update(`feishu-mentions:${subject}`).digest("hex");
   const session = `${hash.slice(0, 8)}-${hash.slice(8, 12)}-4${hash.slice(13, 16)}-a${hash.slice(17, 20)}-${hash.slice(20, 32)}`;
-  return { subject, hash, session };
+  const requireSession =
+    events.some((event) => object(event) && event.type === "mention.received") &&
+    !events.some((event) => object(event) && event.id === subject);
+  return { subject, hash, session, requireSession };
 }
 
 export default {
   command(turn) {
-    const { hash, subject, session } = taskIdentity(turn);
+    const { hash, subject, session, requireSession } = taskIdentity(turn);
     if (turn.access !== "read") throw new Error("普通飞书任务须配置只读权限");
     const config = {
       subject,
       hash,
       session,
+      requireSession,
       dir: join(turn.cwd, hash),
       context: turn.contextFile,
       prompt: turn.prompt,
