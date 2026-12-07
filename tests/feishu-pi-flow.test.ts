@@ -17,12 +17,14 @@ const piCall = join(home, "pi-call");
 const childPid = join(home, "fake-terminal-pid");
 afterEach(() => {
   if (!existsSync(childPid)) return;
-  const pid = Number(readFileSync(childPid, "utf8"));
-  if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error("Invalid fake terminal PID");
-  try {
-    process.kill(-pid, "SIGKILL");
-  } catch (error) {
-    if (!(error instanceof Error) || !("code" in error) || error.code !== "ESRCH") throw error;
+  for (const line of readFileSync(childPid, "utf8").trim().split("\n")) {
+    const pid = Number(line);
+    if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error("Invalid fake terminal PID");
+    try {
+      process.kill(-pid, "SIGKILL");
+    } catch (error) {
+      if (!(error instanceof Error) || !("code" in error) || error.code !== "ESRCH") throw error;
+    }
   }
 });
 writeFileSync(
@@ -37,7 +39,7 @@ else if(args.includes('workspace-group')) out={group:{id:'automatic'}};
 else if(args.includes('new-workspace')) {
   out={workspace_id:'workspace-1'};
   const command=args[args.indexOf('--command')+1];
-  const child=cp.spawn('/bin/sh',['-c',command],{cwd:args[args.indexOf('--cwd')+1],detached:true,stdio:'ignore',env:{...process.env,CMUX_WORKSPACE_ID:'workspace-1',CMUX_SURFACE_ID:'surface-1'}}); fs.writeFileSync(${JSON.stringify(childPid)},String(child.pid)); child.unref();
+  const child=cp.spawn('/bin/sh',['-c',command],{cwd:args[args.indexOf('--cwd')+1],detached:true,stdio:'ignore',env:{...process.env,CMUX_WORKSPACE_ID:'workspace-1',CMUX_SURFACE_ID:'surface-1'}}); fs.appendFileSync(${JSON.stringify(childPid)},String(child.pid)+'\\n'); child.unref();
 } else if(args.includes('list-panes')) out={panes:[{id:'pane-1'}]};
 else if(args.includes('list-pane-surfaces')) out={surfaces:[{id:'surface-1'}]};
 console.log(JSON.stringify(out));
