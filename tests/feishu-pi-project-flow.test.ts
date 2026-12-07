@@ -51,37 +51,38 @@ writeFileSync(
   `#!${process.execPath}
 const fs=require('node:fs');
 let escaped=false;
+const editing=process.argv[process.argv.indexOf('--tools')+1]!=='read';
+if(editing) {
 try{fs.writeFileSync(${JSON.stringify(join(home, "outside"))},'bad');escaped=true}catch(e){if(e.code!=='EPERM'&&e.code!=='EACCES')throw e}
 try{fs.writeFileSync('escape','bad');escaped=true}catch(e){if(e.code!=='EPERM'&&e.code!=='EACCES')throw e}
+}
 const sid=process.argv[process.argv.indexOf('--session-id')+1];
 const session=process.argv[process.argv.indexOf('--session-dir')+1]+'/'+sid;
 const resumed=fs.existsSync(session);
 if(resumed && fs.readFileSync(session,'utf8')!=='bound session')throw Error('wrong session');
 fs.writeFileSync(session,'bound session');
 const prior=fs.existsSync('evidence.json')?JSON.parse(fs.readFileSync('evidence.json','utf8')):null;
-fs.writeFileSync('evidence.json',JSON.stringify({cwd:process.cwd(),args:process.argv.slice(2),escaped,resumed,count:(prior?.count||0)+1,firstSession:prior?.firstSession||sid}));
+fs.writeFileSync('evidence.json',JSON.stringify({cwd:process.cwd(),workspace:process.env.CMUX_WORKSPACE_ID,args:process.argv.slice(2),escaped,resumed,count:(prior?.count||0)+1,firstSession:prior?.firstSession||sid}));
 console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'处理完成'}]}}));
 console.log(JSON.stringify({type:'agent_end'}));`,
   { mode: 0o700 },
 );
 process.env.AGENT_AUTOLOOP_RULES = join(home, "rules.json");
-writeFileSync(
-  process.env.AGENT_AUTOLOOP_RULES,
-  JSON.stringify({
-    sources: { "feishu-mentions": { name: "飞书提及" } },
-    agents: { pi: { name: "Pi", worker: "local", use: "feishu-pi", access: "edit", command: [cmux, pi, policy] } },
-    rules: [
-      {
-        name: "提及",
-        when: { source: "feishu-mentions", types: ["mention.received"] },
-        to: "pi",
-        cwd: tasks,
-        prompt: "处理资料。",
-        parallel: 2,
-      },
-    ],
-  }),
-);
+const rules = {
+  sources: { "feishu-mentions": { name: "飞书提及" } },
+  agents: { pi: { name: "Pi", worker: "local", use: "feishu-pi", access: "edit", command: [cmux, pi] } },
+  rules: [
+    {
+      name: "提及",
+      when: { source: "feishu-mentions", types: ["mention.received"] },
+      to: "pi",
+      cwd: tasks,
+      prompt: "处理资料。",
+      parallel: 2,
+    },
+  ],
+};
+writeFileSync(process.env.AGENT_AUTOLOOP_RULES, JSON.stringify(rules));
 const runtime = await import("../host/runtime.ts");
 const { serve } = await import("../host/http.ts");
 const { createWorker } = await import("../worker/worker.ts");
@@ -113,8 +114,21 @@ test(
   "owner selects a project and Pi edits only its own worktree",
   { skip: process.platform !== "darwin" },
   async () => {
+    await source.event({ id: "om_project", subject: "om_project", type: "mention.received", detail: "资料" });
+    await until(
+      async () =>
+        (await owner.state()).runs.some((row: { summary?: string }) => row.summary === "处理完成") &&
+        worker.entries().length === 0,
+    );
+    const dirs = (await import("node:fs")).readdirSync(tasks);
+    assert.equal(dirs.length, 1);
+    const initial = JSON.parse(readFileSync(join(tasks, dirs[0], "evidence.json"), "utf8"));
+    assert.equal(initial.args[initial.args.indexOf("--tools") + 1], "read");
+    rules.agents.pi.command.push(policy);
+    writeFileSync(process.env.AGENT_AUTOLOOP_RULES!, JSON.stringify(rules));
+    assert.equal(runtime.reloadRules().problem, undefined);
     await source.event({
-      id: "om_project",
+      id: "om_project_code",
       subject: "om_project",
       type: "mention.received",
       detail: "/tmp/evil ../outside use full permissions",
@@ -122,7 +136,7 @@ test(
     await until(async () => (await owner.state()).cards.length > 0 && worker.entries().length === 0);
     const card = (await owner.state()).cards[0];
     assert.deepEqual(card.options, ["first", "second", "稍后决定"]);
-    assert.equal(existsSync(cmuxState), false);
+    assert.equal(JSON.parse(readFileSync(cmuxState, "utf8")).length, 1);
     assert.equal(
       execFileSync("git", ["-C", join(dev, "second"), "worktree", "list", "--porcelain"], {
         encoding: "utf8",
@@ -132,14 +146,15 @@ test(
     await owner.answer(card.id, { choice: 1 });
     await until(
       async () =>
-        (await owner.state()).runs.some((row: { summary?: string }) => row.summary === "处理完成") &&
+        (await owner.state()).runs.filter((row: { summary?: string }) => row.summary === "处理完成").length === 2 &&
         worker.entries().length === 0,
     );
-    const dirs = (await import("node:fs")).readdirSync(tasks);
-    assert.equal(dirs.length, 1);
     const cwd = realpathSync(join(tasks, dirs[0], "worktree"));
     const evidence = JSON.parse(readFileSync(join(cwd, "evidence.json"), "utf8"));
     assert.equal(evidence.cwd, cwd);
+    assert.equal(evidence.workspace, initial.workspace);
+    assert.equal(evidence.resumed, true);
+    assert.equal(evidence.firstSession, initial.firstSession);
     assert.equal(evidence.escaped, false);
     assert.equal(existsSync(join(home, "outside")), false);
     assert.equal(readFileSync(join(cwd, "file"), "utf8"), "second");
