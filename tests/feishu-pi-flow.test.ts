@@ -31,17 +31,27 @@ writeFileSync(
   cmux,
   `#!${process.execPath}
 const fs=require('node:fs'),cp=require('node:child_process');
-const args=process.argv.slice(2); fs.appendFileSync(${JSON.stringify(calls)},JSON.stringify(args)+'\\n');
+const args=process.argv.slice(2); fs.appendFileSync(${JSON.stringify(calls)}, JSON.stringify(args)+'\\n');
+const recorded=fs.readFileSync(${JSON.stringify(calls)},'utf8').trim().split('\\n').map(JSON.parse).filter(args=>args.includes('new-workspace'));
+function value(args, flag) { return args[args.indexOf(flag)+1]; }
+function terminal(command, cwd, workspace, surface) {
+  const child=cp.spawn('/bin/sh',['-c',command],{cwd,detached:true,stdio:'ignore',env:{...process.env,CMUX_WORKSPACE_ID:workspace,CMUX_SURFACE_ID:surface}});
+  if(child.pid) fs.appendFileSync(${JSON.stringify(childPid)},String(child.pid)+'\\n');
+  child.unref();
+}
 let out={};
 if(args.includes('list-windows')) out=[{id:'window-1',key:true}];
-else if(args.includes('list-workspaces')) out={workspaces:[]};
+else if(args.includes('list-workspaces')) out={workspaces:recorded.map((call,index)=>({id:'workspace-'+(index+1),description:value(call,'--description')}))};
 else if(args.includes('workspace-group')) out={group:{id:'automatic'}};
 else if(args.includes('new-workspace')) {
-  out={workspace_id:'workspace-1'};
-  const command=args[args.indexOf('--command')+1];
-  const child=cp.spawn('/bin/sh',['-c',command],{cwd:args[args.indexOf('--cwd')+1],detached:true,stdio:'ignore',env:{...process.env,CMUX_WORKSPACE_ID:'workspace-1',CMUX_SURFACE_ID:'surface-1'}}); if(child.pid) fs.appendFileSync(${JSON.stringify(childPid)},String(child.pid)+'\\n'); child.unref();
+  out={workspace_id:'workspace-'+recorded.length};
+  terminal(value(args,'--command'),value(args,'--cwd'),out.workspace_id,'surface-'+recorded.length);
+} else if(args.includes('respawn-pane')) {
+  const workspace=value(args,'--workspace');
+  const call=recorded[Number(workspace.split('-').at(-1))-1];
+  terminal(value(args,'--command'),value(call,'--cwd'),workspace,value(args,'--surface'));
 } else if(args.includes('list-panes')) out={panes:[{id:'pane-1'}]};
-else if(args.includes('list-pane-surfaces')) out={surfaces:[{id:'surface-1'}]};
+else if(args.includes('list-pane-surfaces')) out={surfaces:[{id:value(args,'--workspace').replace('workspace','surface')}]};
 console.log(JSON.stringify(out));
 `,
   { mode: 0o700 },
@@ -49,9 +59,20 @@ console.log(JSON.stringify(out));
 writeFileSync(
   pi,
   `#!${process.execPath}
-const fs=require('node:fs'); fs.writeFileSync(${JSON.stringify(piCall)},JSON.stringify({args:process.argv.slice(2),cwd:process.cwd(),workspace:process.env.CMUX_WORKSPACE_ID,context:fs.readFileSync(process.env.AGENT_AUTOLOOP_CONTEXT,'utf8')}));
-console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'处理完成'}]}}));
-console.log(JSON.stringify({type:'agent_end'}));
+const fs=require('node:fs');
+const context=fs.readFileSync(process.env.AGENT_AUTOLOOP_CONTEXT,'utf8');
+const event=JSON.parse(context).events[0];
+const log=${JSON.stringify(piCall)};
+const previous=fs.existsSync(log)?fs.readFileSync(log,'utf8'):'';
+fs.appendFileSync(log,JSON.stringify({pid:process.pid,args:process.argv.slice(2),cwd:process.cwd(),workspace:process.env.CMUX_WORKSPACE_ID,context})+'\\n');
+if(event.id==='om_cancel') {
+  process.on('SIGTERM',()=>{});
+  setInterval(()=>{},1000);
+} else {
+  const text=event.id==='om_retry'&&!previous.includes('om_retry')?'没跑成：临时故障':'处理完成';
+  console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content:[{type:'text',text}]}}));
+  console.log(JSON.stringify({type:'agent_end'}));
+}
 `,
   { mode: 0o700 },
 );
@@ -81,6 +102,12 @@ const { createWorker } = await import("../worker/worker.ts");
 const sourceKey = runtime.addKey("source", "feishu-mentions");
 const workerKey = runtime.addKey("worker", "local");
 const ownerKey = runtime.addKey("owner", "owner");
+const realNow = Date.now;
+let clockOffset = 0;
+Date.now = () => realNow() + clockOffset;
+after(() => {
+  Date.now = realNow;
+});
 const server = serve(0);
 await new Promise<void>((resolve) => server.once("listening", resolve));
 after(() => {
@@ -92,7 +119,24 @@ assert.ok(address && typeof address !== "string");
 const url = `http://127.0.0.1:${address.port}`;
 const source = hubClient(url, sourceKey);
 const owner = hubClient(url, ownerKey);
-const worker = createWorker({ hub: hubClient(url, workerKey), name: "local", wait: 0 });
+const makeWorker = () => createWorker({ hub: hubClient(url, workerKey), name: "local", wait: 0 });
+const worker = makeWorker();
+const invocations = () =>
+  existsSync(piCall)
+    ? readFileSync(piCall, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line))
+    : [];
+const dispatch = (id: string) => source.event({ id, subject: id, type: "mention.received", summary: "资料文字" });
+async function until(run: typeof worker, check: () => boolean) {
+  for (let i = 0; i < 350; i++) {
+    await run.tick();
+    if (check()) return;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.fail("飞书轮次未在规定时间内到达预期状态");
+}
 
 test("a mention runs Pi in its automatic workspace and returns its receipt", async () => {
   await source.event({
@@ -108,7 +152,7 @@ test("a mention runs Pi in its automatic workspace and returns its receipt", asy
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
   assert.ok(existsSync(piCall), "Pi must actually execute in the workspace");
-  const invocation = JSON.parse(readFileSync(piCall, "utf8"));
+  const [invocation] = invocations();
   assert.equal(invocation.workspace, "workspace-1");
   assert.ok(realpathSync(invocation.cwd).startsWith(`${realpathSync(tasks)}/`));
   const sessionIndex = invocation.args.indexOf("--session-id");
@@ -131,4 +175,38 @@ test("a mention runs Pi in its automatic workspace and returns its receipt", asy
   assert.equal(created[created.indexOf("--group") + 1], "automatic");
   const state = await owner.state();
   assert.ok(state.runs.some((run: { summary?: string }) => run.summary === "处理完成"));
+});
+
+test("duplicate deliveries do not run again and a retry uses the original workspace and session", async () => {
+  const find = () => invocations().filter((call) => JSON.parse(call.context).events[0].id === "om_retry");
+  await dispatch("om_retry");
+  const duplicate = await dispatch("om_retry");
+  assert.equal(duplicate.duplicate, true);
+  await until(worker, () => find().length === 1 && worker.entries().length === 0);
+  const [first] = find();
+  assert.notEqual(first.workspace, invocations()[0].workspace);
+  clockOffset += 6 * 60_000;
+  runtime.tick();
+  await until(worker, () => find().length === 2 && worker.entries().length === 0);
+  const [, retried] = find();
+  assert.equal(retried.workspace, first.workspace);
+  assert.equal(
+    retried.args[retried.args.indexOf("--session-id") + 1],
+    first.args[first.args.indexOf("--session-id") + 1],
+  );
+  assert.notEqual(retried.pid, first.pid);
+  assert.equal((await owner.state()).runs.filter((run: { summary?: string }) => run.summary === "处理完成").length, 2);
+});
+
+test("a restarted worker cancels the Pi process in the cmux terminal before settling", async () => {
+  await dispatch("om_cancel");
+  const find = () => invocations().find((call) => JSON.parse(call.context).events[0].id === "om_cancel");
+  await until(worker, () => Boolean(find()));
+  const [{ run }] = worker.entries();
+  await owner.cancel(run);
+  const restarted = makeWorker();
+  await until(restarted, () => restarted.entries().length === 0);
+  assert.throws(() => process.kill(find().pid, 0), { code: "ESRCH" });
+  const state = await owner.state();
+  assert.ok(state.runs.some((row: { summary?: string }) => row.summary === "已停止"));
 });

@@ -1,0 +1,56 @@
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { tail, type Adapter, type Turn } from "../../worker/agents.ts";
+
+export const object = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+function taskIdentity(turn: Turn) {
+  const context: unknown = JSON.parse(readFileSync(turn.contextFile, "utf8"));
+  if (!object(context) || !Array.isArray(context.events)) throw new Error("找不到飞书任务资料");
+  const subjects = new Set(context.events.map((event: unknown) => (object(event) ? event.subject : undefined)));
+  const subject: unknown = [...subjects][0];
+  if (subjects.size !== 1 || typeof subject !== "string" || !/^om_[a-zA-Z0-9_-]{1,87}$/.test(subject))
+    throw new Error("飞书任务需要一个有效的消息编号");
+  const hash = createHash("sha256").update(`feishu-mentions:${subject}`).digest("hex");
+  const session = `${hash.slice(0, 8)}-${hash.slice(8, 12)}-4${hash.slice(13, 16)}-a${hash.slice(17, 20)}-${hash.slice(20, 32)}`;
+  return { subject, hash, session };
+}
+
+export default {
+  command(turn) {
+    const { hash, subject, session } = taskIdentity(turn);
+    if (turn.access === "full") throw new Error("飞书任务不允许完整权限");
+    const config = {
+      subject,
+      hash,
+      session,
+      dir: join(turn.cwd, hash),
+      context: turn.contextFile,
+      prompt: turn.prompt,
+      cmux: turn.command?.[0] ?? process.env.FEISHU_PI_CMUX ?? "cmux",
+      pi: turn.command?.[1] ?? process.env.FEISHU_PI_COMMAND ?? "pi",
+      model: turn.model,
+      effort: turn.effort,
+    };
+    return [process.execPath, join(import.meta.dirname, "launch.ts"), JSON.stringify(config)];
+  },
+  read(stdout, code, stderr) {
+    let session: string | undefined;
+    let text: string | undefined;
+    for (const line of stdout.split("\n")) {
+      let value: unknown;
+      try {
+        value = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (!object(value)) continue;
+      if (value.type === "session" && typeof value.session === "string") session = value.session;
+      if (value.type === "receipt" && typeof value.text === "string") text = value.text;
+    }
+    if (code !== null && (code !== 0 || !text)) return { session, error: tail(stderr) || "Pi 没有留下完整回执" };
+    return { session, text };
+  },
+} satisfies Adapter;

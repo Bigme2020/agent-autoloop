@@ -1,0 +1,166 @@
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
+import { mkdirSync } from "node:fs";
+import { createConnection } from "node:net";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { setTimeout as delay } from "node:timers/promises";
+import { object } from "./agent.ts";
+import { lock, type Launch } from "./launch.ts";
+
+function groupAlive(pid: number) {
+  return execFileSync("ps", ["-ax", "-o", "pgid=", "-o", "stat="], { encoding: "utf8" })
+    .split("\n")
+    .some((line) => {
+      const [group, state] = line.trim().split(/\s+/);
+      return Number(group) === pid && state && !state.startsWith("Z");
+    });
+}
+
+function signalGroup(pid: number, signal: NodeJS.Signals) {
+  try {
+    process.kill(-pid, signal);
+  } catch (error) {
+    if (!object(error) || error.code !== "ESRCH") throw error;
+  }
+}
+
+async function run(config: Launch, emit: (event: Record<string, string>) => void, cancelled: AbortSignal) {
+  const release = lock(config.dir, "execution");
+  const sessions = join(config.dir, "sessions");
+  try {
+    mkdirSync(sessions, { recursive: true, mode: 0o700 });
+    if (cancelled.aborted) return;
+    // Pi's child processes belong to this turn, even when cmux owns the terminal process.
+    const pi = spawn(
+      config.pi,
+      [
+        "--mode",
+        "json",
+        "--session-dir",
+        sessions,
+        "--session-id",
+        config.session,
+        "--no-extensions",
+        "--no-approve",
+        "--no-skills",
+        "--no-prompt-templates",
+        "--no-context-files",
+        "--no-mcp",
+        "--tools",
+        "read",
+        ...(config.model ? ["--model", config.model] : []),
+        ...(config.effort ? ["--thinking", config.effort] : []),
+        "--",
+        config.prompt,
+      ],
+      {
+        cwd: config.dir,
+        detached: true,
+        env: { ...process.env, AGENT_AUTOLOOP_CONTEXT: config.context },
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
+    const pid = pi.pid;
+    const exited = once(pi, "close");
+    if (!pid) {
+      await exited;
+      throw new Error("无法在 cmux 终端启动 Pi");
+    }
+    let stopped = false;
+    let force: ReturnType<typeof setTimeout> | undefined;
+    const stop = () => {
+      if (stopped) return;
+      stopped = true;
+      signalGroup(pid, "SIGTERM");
+      force = setTimeout(() => signalGroup(pid, "SIGKILL"), 3_000);
+    };
+    cancelled.addEventListener("abort", stop, { once: true });
+    if (cancelled.aborted) stop();
+    let said = "";
+    let complete = false;
+    let lastError = "";
+    pi.stderr.on("data", (chunk: Buffer) => {
+      lastError = `${lastError}${chunk}`.slice(-500);
+      process.stderr.write(chunk);
+    });
+    const messages = createInterface({ input: pi.stdout, terminal: false, crlfDelay: Infinity });
+    try {
+      emit({ type: "session", session: config.session });
+      console.log(`Pi 正在处理飞书任务 ${config.subject}。会话 ${config.session}`);
+      for await (const line of messages) {
+        let event: unknown;
+        try {
+          event = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (!object(event)) continue;
+        const message = event.message;
+        if (event.type === "message_end" && object(message) && message.role === "assistant") {
+          said =
+            message.stopReason === "error" || message.stopReason === "aborted" || !Array.isArray(message.content)
+              ? ""
+              : message.content
+                  .flatMap((block: unknown) =>
+                    object(block) && block.type === "text" && typeof block.text === "string" ? [block.text] : [],
+                  )
+                  .join("\n");
+        }
+        if (event.type === "agent_end" && !event.willRetry) complete = true;
+      }
+      const [code] = await exited;
+      if (cancelled.aborted) return;
+      if (code !== 0 || !complete || !said.trim()) throw new Error(lastError.trim() || "Pi 没有完成这轮飞书任务");
+      console.log(said);
+    } finally {
+      try {
+        if (groupAlive(pid)) {
+          stop();
+          while (groupAlive(pid)) await delay(50);
+        }
+      } finally {
+        if (force) clearTimeout(force);
+        cancelled.removeEventListener("abort", stop);
+      }
+    }
+    if (!cancelled.aborted) emit({ type: "receipt", text: said });
+  } finally {
+    release();
+  }
+}
+
+async function terminal(address: string) {
+  const socket = createConnection({ path: address, allowHalfOpen: true });
+  const cancelled = new AbortController();
+  const stop = () => cancelled.abort();
+  for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"] as const) process.on(signal, stop);
+  socket.on("end", stop).on("close", stop).on("error", stop);
+  const emit = (event: Record<string, string>) => {
+    if (!socket.destroyed && !socket.writableEnded) socket.write(JSON.stringify(event) + "\n");
+  };
+  try {
+    await once(socket, "connect");
+    const lines = createInterface({ input: socket, terminal: false, crlfDelay: Infinity });
+    const request = once(lines, "line", { signal: cancelled.signal });
+    emit({
+      type: "terminal",
+      workspace: process.env.CMUX_WORKSPACE_ID ?? "",
+      surface: process.env.CMUX_SURFACE_ID ?? "",
+    });
+    const [descriptor] = await request;
+    await run(JSON.parse(descriptor), emit, cancelled.signal);
+    lines.close();
+  } catch (error) {
+    if (!cancelled.signal.aborted) {
+      const message = error instanceof Error ? error.message : "终端里的 Pi 无法启动";
+      emit({ type: "error", message });
+      console.error(message);
+      process.exitCode = 1;
+    }
+  } finally {
+    socket.end();
+  }
+}
+
+await terminal(process.argv[2]);
