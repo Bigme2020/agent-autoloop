@@ -241,7 +241,9 @@ async function launch(config: Omit<Launch, "artifacts" | "marker" | "resumeFile"
     const recovery = context.answers.find(
       (answer) => answer.about === recoveryKey && JSON.stringify(answer.options) === JSON.stringify(recoveryOptions),
     );
+    if (config.repairing && !original) throw new Error("找不到要重写回执的 Pi 会话");
     if (recovery && recovery.choice !== 0) {
+      keepMentions(recoveryFile, context.events);
       console.log(JSON.stringify({ type: "receipt", text: "没事可做：等待恢复原来的 Pi 会话" }));
       return;
     }
@@ -267,6 +269,7 @@ async function launch(config: Omit<Launch, "artifacts" | "marker" | "resumeFile"
       const project = prepareProject({ config: policy, taskDir: dir, answers: context.answers });
       if (project.kind === "ask") {
         keepMentions(file, context.events);
+        if (original) console.log(JSON.stringify({ type: "session", session: config.session }));
         ask("待你处理：请选择项目", project.question);
         return;
       }

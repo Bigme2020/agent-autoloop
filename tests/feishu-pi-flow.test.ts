@@ -444,8 +444,19 @@ test("a verified reply waits for the original task, resumes its Pi session, and 
     );
     assert.ok(waiting, "the owner gets the recovery instructions in a card");
     assert.deepEqual(waiting.options, ["已恢复，继续", "稍后恢复"]);
+    await reply("om_resume_queued_while_waiting");
+    await owner.answer(waiting.id, { choice: 1 });
+    await restarted.tick();
+    await until(restarted, () => restarted.entries().length === 0);
+    const pending = JSON.parse(readFileSync(join(first.cwd, "pending-session.json"), "utf8"));
+    assert.ok(pending.some((event: { id: string }) => event.id === "om_resume_queued_while_waiting"));
+    await reply("om_resume_ask_again");
+    await restarted.tick();
+    await until(restarted, () => restarted.entries().length === 0);
+    const ready = (await owner.state()).cards.find((card: { title: string }) => card.title === "请恢复原来的 Pi 会话");
+    assert.ok(ready);
     writeFileSync(sessionFile, JSON.stringify({ type: "session", id: first.session, cwd: first.cwd }) + "\n");
-    await owner.answer(waiting.id, { choice: 0 });
+    await owner.answer(ready.id, { choice: 0 });
     await until(restarted, () => run().length === 3 && restarted.entries().length === 0);
     assert.equal(arg(run()[2], "--session"), sessionFile);
   } finally {
