@@ -21,6 +21,7 @@ export type Turn = {
   command?: string[];
   contextFile: string;
   folder: string;
+  repairing?: boolean;
 };
 export type Reading = { text?: string; session?: string; usage?: Usage; error?: string; finished?: boolean };
 export type TrackedProcess = { pid: number; marker: string };
@@ -31,6 +32,8 @@ export type Adapter = {
   command(turn: Turn): string[];
   /** What its output says so far. `code` is null while it's still running or when it died without saying. */
   read(stdout: string, code: number | null, stderr: string): Reading;
+  /** A session can rewrite its receipt even when it has no shareable link. */
+  repairReceipt?: true;
   /** Where a person can open this session. */
   link?(session: string): string;
   /** Whether it's installed and signed in: what's wrong, in words a person can act on, or nothing. */

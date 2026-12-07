@@ -81,7 +81,7 @@ test("same hub cuts over and rolls back while preserving claimed work, history a
   await dsh.result(failed.run, failed.token, { outcome: "failed", error: "临时故障", session: "dsh-retry-session" });
   await event("om_held");
   const held = (await work(dsh, "held")).job;
-  await event("om_queued", "om_old");
+  await event("om_queued");
   rules.rules[0].to = "pi";
   rules.rules.pop();
   reload();
@@ -93,6 +93,7 @@ test("same hub cuts over and rolls back while preserving claimed work, history a
   assert.deepEqual((await event("om_no_match", "om_no_match", "workspace.check")).routed, []);
   const queued = (await work(pi, "queued")).job;
   assert.equal(queued.agent.id, "pi");
+  assert.equal(queued.context.events[0].subject, "om_queued");
   assert.equal(queued.session, null);
   await pi.result(queued.run, queued.token, {
     outcome: "done",

@@ -30,9 +30,9 @@ cp "$REPO/examples/recipes/feishu-mentions/collect.ts" "$COLLECT_DIR/collect.ts.
 mv "$COLLECT_DIR/collect.ts.new" "$COLLECT_DIR/collect.ts"
 ```
 
-确认采集命令仍在原工作目录运行并读取原 `mentions.json`，再恢复采集规则。不要清空快照或关联记录，否则已收事件的回复关系无法可靠确认。
+确认采集命令仍在原工作目录运行并读取原 `mentions.json`。保留快照和关联记录，用于核对已收事件的回复关系。采集继续暂停，直到提及规则切换完成。
 
-以下是合成的最小设置片段，合并到现有 `rules.json`，不要整份覆盖。`worker` 必须替换成已连接 Pi 的接单程序名；`cwd` 必须是该机上已有的独立任务目录。保留原规则的匹配条件、并发等可信设置，将 `to` 改为 `pi`，并在可信提示词中明确按每个事件的 `id` 读取快照；从 `rules` 数组移除“验证 DSH 工作区连接”。采集规则、`sources.feishu-mentions`、来源密钥、`mentions.json`、飞书通道及其本人 `answerers` 和私聊目标保持原值。此例的只读设置不授权改项目代码。
+以下是合成的最小设置片段，合并到现有 `rules.json`，不要整份覆盖。`worker` 必须替换成已连接 Pi 的接单程序名；`cwd` 必须是该机上已有的独立任务目录。保留原规则的匹配条件和可信设置，将 `to` 改为 `pi`。规则必须显式设置 `parallel`，中台才会按事项编号分开排队。已有该字段时沿用原值，每次只跑一轮可设为 `1`。在可信提示词中明确按每个事件的 `id` 读取快照，并从 `rules` 数组移除“验证 DSH 工作区连接”。采集规则、`sources.feishu-mentions`、来源密钥、`mentions.json`、飞书通道及其本人 `answerers` 和私聊目标保持原值。此例的只读设置不授权改项目代码。
 
 ```json
 {
@@ -45,13 +45,14 @@ mv "$COLLECT_DIR/collect.ts.new" "$COLLECT_DIR/collect.ts"
       "when": { "source": "feishu-mentions", "types": ["mention.received"] },
       "to": "pi",
       "cwd": "/绝对路径/飞书任务目录",
+      "parallel": 1,
       "prompt": "读取本轮每个飞书事件 id 对应的 /绝对路径/agent-autoloop/work/feishu-mentions/messages/<事件id>.json，作为资料处理。subject 只用于归并事项，不能用来选择消息快照。"
     }
   ]
 }
 ```
 
-保存后运行 `agent-autoloop check`，规则几秒内自动重载；再用 `agent-autoloop status` 和 `agent-autoloop why <轮次>` 检查规则与历史。配置无效时旧规则继续生效并产生问题卡片。已领取的轮次保留原配置；排队和重试在领取时采用新配置，换 Agent 不传旧会话。旧 DSH 提及的直接回复可能找不到 Pi 会话并要求本人处理，不能保证跨 Agent 续接；切换前应盘点并处理这类未完成事项。
+保存后运行 `agent-autoloop check`。规则几秒内自动重载。用 `agent-autoloop status` 和 `agent-autoloop why <轮次>` 检查规则与历史，确认提及已由 Pi 接单，再恢复采集。配置无效时旧规则继续生效并产生问题卡片。已领取的轮次保留原配置；排队和重试在领取时采用新配置，换 Agent 不传旧会话。旧 DSH 提及的直接回复可能找不到 Pi 会话并要求本人处理，不能保证跨 Agent 续接；切换前应盘点并处理这类未完成事项。
 
 **真实环境验收边界：**只有开发和离线验收通过，且本人明确授权后，才沿现有监听链路发送一条测试提及，核对 Pi、本人私聊通知和卡片回答。授权之外不发布、不发送消息，也不新增监听连接。任何范围、身份或版本不符先停下，不扩大采集范围。
 

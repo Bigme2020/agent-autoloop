@@ -78,7 +78,7 @@ if(event.id==='om_cancel'||(event.id==='om_interrupted'&&!previous.includes('om_
 } else {
   if (event.id==='om_resume_base') while (!fs.existsSync(${JSON.stringify(join(home, "finish-parent"))})) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,25);
   if (event.id==='om_recover') while (!fs.existsSync(${JSON.stringify(join(home, "finish-recover"))})) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,25);
-  const text=event.id==='om_episode_root'?'收到提及\\n\\n\\x60\\x60\\x60agent-autoloop\\n'+JSON.stringify({notice:[{title:'提及通知',text:'已收到'}],ask:[{title:'请确认',text:'继续处理？',options:['继续','停止']}]})+'\\n\\x60\\x60\\x60':event.id==='om_recover'?'回执已找回':event.id==='om_retry'&&!previous.includes('om_retry')?'没跑成：临时故障':'处理完成';
+  const text=event.id==='om_repair'?(process.argv.at(-1).startsWith('你上一条消息的回执读不懂')?'修好了回执':'已做完\\n\\n\\x60\\x60\\x60agent-autoloop\\n{bad\\n\\x60\\x60\\x60'):event.id==='om_episode_root'?'收到提及\\n\\n\\x60\\x60\\x60agent-autoloop\\n'+JSON.stringify({notice:[{title:'提及通知',text:'已收到'}],ask:[{title:'请确认',text:'继续处理？',options:['继续','停止']}]})+'\\n\\x60\\x60\\x60':event.id==='om_recover'?'回执已找回':event.id==='om_retry'&&!previous.includes('om_retry')?'没跑成：临时故障':'处理完成';
   console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content:[{type:'text',text}]}}));
   console.log(JSON.stringify({type:'agent_end'}));
 }
@@ -439,12 +439,29 @@ test("a verified reply waits for the original task, resumes its Pi session, and 
     await restarted.tick();
     await until(restarted, () => restarted.entries().length === 0);
     assert.equal(run().length, 2, "a reply must not generate a new Pi session if the original disappeared");
-    assert.ok(
-      (await owner.state()).runs.some((row: { summary?: string }) => row.summary === "待你处理：找不到原来的 Pi 会话"),
+    const waiting = (await owner.state()).cards.find(
+      (card: { title: string }) => card.title === "请恢复原来的 Pi 会话",
     );
+    assert.ok(waiting, "the owner gets the recovery instructions in a card");
+    assert.deepEqual(waiting.options, ["已恢复，继续", "稍后恢复"]);
+    writeFileSync(sessionFile, JSON.stringify({ type: "session", id: first.session, cwd: first.cwd }) + "\n");
+    await owner.answer(waiting.id, { choice: 0 });
+    await until(restarted, () => run().length === 3 && restarted.entries().length === 0);
+    assert.equal(arg(run()[2], "--session"), sessionFile);
   } finally {
     writeFileSync(join(home, "finish-parent"), "");
   }
+});
+
+test("Pi repairs the receipt in its original session without a link", async () => {
+  await dispatch("om_repair");
+  const runs = () => invocations().filter((call) => JSON.parse(call.context).events[0].id === "om_repair");
+  await until(worker, () => runs().length === 2 && worker.entries().length === 0);
+  const [first, repaired] = runs();
+  assert.equal(repaired.session, first.session);
+  assert.match(repaired.args.at(-1), /^你上一条消息的回执读不懂/);
+  assert.ok(repaired.args.includes("--no-tools"));
+  assert.ok((await owner.state()).runs.some((row: { summary?: string }) => row.summary === "修好了回执"));
 });
 
 test("a restarted worker cancels the Pi process in the cmux terminal before settling", async () => {

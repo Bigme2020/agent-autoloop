@@ -30,11 +30,12 @@ export default {
     const policy = turn.command?.[2];
     if (turn.access === "full" || (turn.access === "edit" && !policy))
       throw new Error("飞书任务只支持只读权限或有项目配置的编辑权限");
+    const requiresPriorTurn = turn.resume === session || requireSession;
     const config = {
       subject,
       hash,
       session,
-      requireSession,
+      requireSession: requiresPriorTurn,
       dir: join(turn.cwd, hash),
       context: turn.contextFile,
       prompt: turn.prompt,
@@ -42,11 +43,13 @@ export default {
       pi: turn.command?.[1] ?? process.env.FEISHU_PI_COMMAND ?? "pi",
       policy,
       access: turn.access,
+      repairing: turn.repairing,
       model: turn.model,
       effort: turn.effort,
     };
     return [process.execPath, join(import.meta.dirname, "launch.ts"), JSON.stringify(config)];
   },
+  repairReceipt: true,
   recover(folder, turn) {
     function load(kind: "process" | "receipt"): Record<string, unknown> | undefined {
       try {

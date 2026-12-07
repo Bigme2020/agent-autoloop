@@ -40,6 +40,7 @@ export type Launch = {
   effort?: string;
   policy?: string;
   access: Turn["access"];
+  repairing?: boolean;
   cwd?: string;
   sandbox?: boolean;
   artifacts: string;
@@ -152,6 +153,27 @@ function writeAtomic(path: string, text: string) {
   renameSync(`${path}.tmp`, path);
 }
 
+function keepMentions(file: string, events: Record<string, unknown>[]) {
+  const mentions = events.filter((event) => event.type === "mention.received");
+  if (!mentions.length) return;
+  const previous: unknown = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : [];
+  if (!Array.isArray(previous) || !previous.every(object)) throw new Error("无法读取待续办的飞书资料");
+  const received = new Map([...previous, ...mentions].map((event) => [event.id, event]));
+  writeAtomic(file, JSON.stringify([...received.values()]));
+}
+
+function ask(
+  summary: string,
+  question: { title: string; text: string; options: string[]; key: string; about: string },
+) {
+  console.log(
+    JSON.stringify({
+      type: "receipt",
+      text: `${summary}\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [question] })}\n\`\`\``,
+    }),
+  );
+}
+
 function originalSession(dir: string, session: string) {
   const folder = join(dir, "sessions");
   if (!existsSync(folder)) return;
@@ -204,50 +226,53 @@ async function launch(config: Omit<Launch, "artifacts" | "marker" | "resumeFile"
   try {
     lock(dir, "execution")();
     const original = originalSession(dir, config.session);
-    if (config.requireSession && !original) {
-      const summary = "待你处理：找不到原来的 Pi 会话";
-      console.log(
-        JSON.stringify({
-          type: "receipt",
-          text: `${summary}\n请恢复任务目录内的原会话文件，再直接回复原飞书消息。当前回复资料已保留。`,
-        }),
-      );
+    const context: unknown = JSON.parse(readFileSync(config.context, "utf8"));
+    if (
+      !object(context) ||
+      !Array.isArray(context.answers) ||
+      !context.answers.every(object) ||
+      !Array.isArray(context.events) ||
+      !context.events.every(object)
+    )
+      throw new Error("无法读取飞书任务资料");
+    const recoveryKey = `feishu-pi-session:${config.session}`;
+    const recoveryFile = join(dir, "pending-session.json");
+    const recoveryOptions = ["已恢复，继续", "稍后恢复"];
+    const recovery = context.answers.find(
+      (answer) => answer.about === recoveryKey && JSON.stringify(answer.options) === JSON.stringify(recoveryOptions),
+    );
+    if (recovery && recovery.choice !== 0) {
+      console.log(JSON.stringify({ type: "receipt", text: "没事可做：等待恢复原来的 Pi 会话" }));
+      return;
+    }
+    if ((config.requireSession || recovery) && !original) {
+      keepMentions(recoveryFile, context.events);
+      ask("待你处理：找不到原来的 Pi 会话", {
+        key: recoveryKey,
+        about: recoveryKey,
+        title: "请恢复原来的 Pi 会话",
+        text: "请在接单电脑恢复这项任务的原会话文件，再选择继续处理。",
+        options: recoveryOptions,
+      });
       return;
     }
     let runConfig: Launch = { ...config, dir, artifacts, marker, resumeFile: original?.path };
+    if (recovery && existsSync(recoveryFile))
+      runConfig.prompt += `\n续办前读取 ${recoveryFile} 中保留的飞书事件资料。遇到飞书消息，用事件 id 查对应快照。`;
     if (config.policy) {
       const policy = readPolicy(config.policy);
       if (config.access === "edit" && (policy.launcher !== "macos-sandbox-exec" || process.platform !== "darwin"))
         throw new Error("项目编辑需要配置 macOS 写入隔离");
-      const context: unknown = JSON.parse(readFileSync(config.context, "utf8"));
-      if (
-        !object(context) ||
-        !Array.isArray(context.answers) ||
-        !context.answers.every(object) ||
-        !Array.isArray(context.events) ||
-        !context.events.every(object)
-      )
-        throw new Error("无法核对项目确认回答");
+      const file = join(dir, "pending-project.json");
       const project = prepareProject({ config: policy, taskDir: dir, answers: context.answers });
       if (project.kind === "ask") {
-        const file = join(dir, `${project.question.about}.json`);
-        const events = context.events.filter((event) => event.type === "mention.received");
-        if (events.length) {
-          const previous: unknown = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : [];
-          if (!Array.isArray(previous) || !previous.every(object)) throw new Error("无法读取项目请求资料");
-          const received = new Map([...previous, ...events].map((event) => [event.id, event]));
-          writeAtomic(file, JSON.stringify([...received.values()]));
-        }
-        const text = `待你处理：请选择项目\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [project.question] })}\n\`\`\``;
-        console.log(JSON.stringify({ type: "receipt", text }));
+        keepMentions(file, context.events);
+        ask("待你处理：请选择项目", project.question);
         return;
       }
       runConfig = { ...runConfig, cwd: project.cwd, sandbox: config.access === "edit" };
-      if (context.answers.some((answer) => answer.about === project.about)) {
-        const file = join(dir, `${project.about}.json`);
-        if (existsSync(file))
-          runConfig.prompt += `\nProject request context: ${file}\n这里是发出项目确认卡片时保留的事件资料。遇到飞书消息，用事件 id 查对应快照。`;
-      }
+      if (context.answers.some((answer) => answer.about === project.about) && existsSync(file))
+        runConfig.prompt += `\nProject request context: ${file}\n这里是发出项目确认卡片时保留的事件资料。遇到飞书消息，用事件 id 查对应快照。`;
     }
     const cwd = runConfig.cwd ?? dir;
     if (original && original.header.cwd !== cwd) {

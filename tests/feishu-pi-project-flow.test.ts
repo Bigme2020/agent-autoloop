@@ -150,7 +150,17 @@ test(
       }).includes(tasks),
       false,
     );
+    writeFileSync(policy, JSON.stringify({ root: dev, projects: ["second", "first"], launcher: "macos-sandbox-exec" }));
     await owner.answer(card.id, { choice: 1 });
+    await until(
+      async () =>
+        (await owner.state()).cards.some((next: { id: number }) => next.id !== card.id) &&
+        worker.entries().length === 0,
+    );
+    assert.equal(existsSync(join(tasks, dirs[0], "worktree")), false, "changed candidates need a new answer");
+    const fresh = (await owner.state()).cards.find((next: { id: number }) => next.id !== card.id);
+    assert.deepEqual(fresh.options, ["second", "first", "稍后决定"]);
+    await owner.answer(fresh.id, { choice: 0 });
     await until(
       async () =>
         (await owner.state()).runs.filter((row: { summary?: string }) => row.summary === "处理完成").length === 2 &&
