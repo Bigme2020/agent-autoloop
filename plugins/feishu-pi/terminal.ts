@@ -1,6 +1,6 @@
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -25,7 +25,17 @@ function signalGroup(pid: number, signal: NodeJS.Signals) {
   }
 }
 
-async function run(config: Launch, emit: (event: Record<string, string>) => void, cancelled: AbortSignal) {
+function save(path: string, value: Record<string, string | number>) {
+  writeFileSync(`${path}.tmp`, JSON.stringify(value), { mode: 0o600 });
+  renameSync(`${path}.tmp`, path);
+}
+
+async function run(
+  config: Launch,
+  emit: (event: Record<string, string>) => void,
+  cancelled: AbortSignal,
+  proceed: () => Promise<boolean>,
+) {
   const release = lock(config.dir, "execution");
   const sessions = join(config.dir, "sessions");
   try {
@@ -33,8 +43,12 @@ async function run(config: Launch, emit: (event: Record<string, string>) => void
     if (cancelled.aborted) return;
     // Pi's child processes belong to this turn, even when cmux owns the terminal process.
     const pi = spawn(
-      config.pi,
+      "/bin/sh",
       [
+        "-c",
+        'IFS= read -r gate && [ "$gate" = go ] || exit 1; "$@"; exit "$?"',
+        config.marker,
+        config.pi,
         "--mode",
         "json",
         "--session-dir",
@@ -58,11 +72,13 @@ async function run(config: Launch, emit: (event: Record<string, string>) => void
         cwd: config.dir,
         detached: true,
         env: { ...process.env, AGENT_AUTOLOOP_CONTEXT: config.context },
-        stdio: ["ignore", "pipe", "pipe"],
+        stdio: ["pipe", "pipe", "pipe"],
       },
     );
     const pid = pi.pid;
     const exited = once(pi, "close");
+    void exited.catch(() => {});
+    pi.stdin.on("error", () => pi.stdin.destroy());
     if (!pid) {
       await exited;
       throw new Error("无法在 cmux 终端启动 Pi");
@@ -86,6 +102,10 @@ async function run(config: Launch, emit: (event: Record<string, string>) => void
     });
     const messages = createInterface({ input: pi.stdout, terminal: false, crlfDelay: Infinity });
     try {
+      // The worker can verify the group even if the terminal and its relay both die.
+      save(`${config.artifacts}.process.json`, { pid, marker: config.marker });
+      if (!(await proceed()) || cancelled.aborted) return;
+      pi.stdin.end("go\n");
       emit({ type: "session", session: config.session });
       console.log(`Pi 正在处理飞书任务 ${config.subject}。会话 ${config.session}`);
       for await (const line of messages) {
@@ -124,7 +144,11 @@ async function run(config: Launch, emit: (event: Record<string, string>) => void
         cancelled.removeEventListener("abort", stop);
       }
     }
-    if (!cancelled.aborted) emit({ type: "receipt", text: said });
+    if (!cancelled.aborted) {
+      const result = { session: config.session, text: said };
+      save(`${config.artifacts}.receipt.json`, result);
+      emit({ type: "receipt", ...result });
+    }
   } finally {
     release();
   }
@@ -149,7 +173,12 @@ async function terminal(address: string) {
       surface: process.env.CMUX_SURFACE_ID ?? "",
     });
     const [descriptor] = await request;
-    await run(JSON.parse(descriptor), emit, cancelled.signal);
+    await run(JSON.parse(descriptor), emit, cancelled.signal, async () => {
+      const approved = once(lines, "line", { signal: cancelled.signal });
+      emit({ type: "ready" });
+      const [control] = await approved;
+      return control === "go";
+    });
     lines.close();
   } catch (error) {
     if (!cancelled.signal.aborted) {

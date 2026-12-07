@@ -9,7 +9,10 @@ export const object = (value: unknown): value is Record<string, unknown> =>
 function taskIdentity(turn: Turn) {
   const context: unknown = JSON.parse(readFileSync(turn.contextFile, "utf8"));
   if (!object(context) || !Array.isArray(context.events)) throw new Error("找不到飞书任务资料");
-  const subjects = new Set(context.events.map((event: unknown) => (object(event) ? event.subject : undefined)));
+  const events: unknown[] = context.events;
+  if (events.some((event) => !object(event) || event.source !== "feishu-mentions"))
+    throw new Error("飞书任务来源不匹配");
+  const subjects = new Set(events.map((event) => (object(event) ? event.subject : undefined)));
   const subject: unknown = [...subjects][0];
   if (subjects.size !== 1 || typeof subject !== "string" || !/^om_[a-zA-Z0-9_-]{1,87}$/.test(subject))
     throw new Error("飞书任务需要一个有效的消息编号");
@@ -21,7 +24,7 @@ function taskIdentity(turn: Turn) {
 export default {
   command(turn) {
     const { hash, subject, session } = taskIdentity(turn);
-    if (turn.access === "full") throw new Error("飞书任务不允许完整权限");
+    if (turn.access !== "read") throw new Error("普通飞书任务须配置只读权限");
     const config = {
       subject,
       hash,
@@ -35,6 +38,37 @@ export default {
       effort: turn.effort,
     };
     return [process.execPath, join(import.meta.dirname, "launch.ts"), JSON.stringify(config)];
+  },
+  recover(folder, turn) {
+    function load(kind: "process" | "receipt"): Record<string, unknown> | undefined {
+      try {
+        const value: unknown = JSON.parse(readFileSync(join(folder, `terminal-${turn}.${kind}.json`), "utf8"));
+        return object(value) ? value : undefined;
+      } catch (error) {
+        if (object(error) && error.code === "ENOENT") return undefined;
+        throw error;
+      }
+    }
+    const proc = load("process");
+    const receipt = load("receipt");
+    return {
+      process:
+        object(proc) &&
+        typeof proc.pid === "number" &&
+        Number.isSafeInteger(proc.pid) &&
+        proc.pid > 1 &&
+        typeof proc.marker === "string" &&
+        /^autoloop-pi:[a-f0-9]{32}$/.test(proc.marker)
+          ? { pid: proc.pid, marker: proc.marker }
+          : undefined,
+      result:
+        object(receipt) &&
+        typeof receipt.session === "string" &&
+        typeof receipt.text === "string" &&
+        receipt.text.trim()
+          ? { session: receipt.session, text: receipt.text, finished: true }
+          : undefined,
+    };
   },
   read(stdout, code, stderr) {
     let session: string | undefined;

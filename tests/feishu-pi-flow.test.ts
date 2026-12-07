@@ -35,7 +35,7 @@ const args=process.argv.slice(2); fs.appendFileSync(${JSON.stringify(calls)}, JS
 const recorded=fs.readFileSync(${JSON.stringify(calls)},'utf8').trim().split('\\n').map(JSON.parse).filter(args=>args.includes('new-workspace'));
 function value(args, flag) { return args[args.indexOf(flag)+1]; }
 function terminal(command, cwd, workspace, surface) {
-  const child=cp.spawn('/bin/sh',['-c',command],{cwd,detached:true,stdio:'ignore',env:{...process.env,CMUX_WORKSPACE_ID:workspace,CMUX_SURFACE_ID:surface}});
+  const child=cp.spawn('/bin/sh',['-c','exec '+command],{cwd,detached:true,stdio:'ignore',env:{...process.env,CMUX_WORKSPACE_ID:workspace,CMUX_SURFACE_ID:surface}});
   if(child.pid) fs.appendFileSync(${JSON.stringify(childPid)},String(child.pid)+'\\n');
   child.unref();
 }
@@ -65,11 +65,12 @@ const event=JSON.parse(context).events[0];
 const log=${JSON.stringify(piCall)};
 const previous=fs.existsSync(log)?fs.readFileSync(log,'utf8'):'';
 fs.appendFileSync(log,JSON.stringify({pid:process.pid,args:process.argv.slice(2),cwd:process.cwd(),workspace:process.env.CMUX_WORKSPACE_ID,context})+'\\n');
-if(event.id==='om_cancel') {
+if(event.id==='om_cancel'||(event.id==='om_interrupted'&&!previous.includes('om_interrupted'))) {
   process.on('SIGTERM',()=>{});
   setInterval(()=>{},1000);
 } else {
-  const text=event.id==='om_retry'&&!previous.includes('om_retry')?'没跑成：临时故障':'处理完成';
+  if (event.id==='om_recover') while (!fs.existsSync(${JSON.stringify(join(home, "finish-recover"))})) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,25);
+  const text=event.id==='om_recover'?'回执已找回':event.id==='om_retry'&&!previous.includes('om_retry')?'没跑成：临时故障':'处理完成';
   console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content:[{type:'text',text}]}}));
   console.log(JSON.stringify({type:'agent_end'}));
 }
@@ -83,7 +84,7 @@ writeFileSync(
   process.env.AGENT_AUTOLOOP_RULES,
   JSON.stringify({
     sources: { "feishu-mentions": { name: "飞书提及" } },
-    agents: { pi: { name: "Pi", worker: "local", use: "feishu-pi", access: "edit" } },
+    agents: { pi: { name: "Pi", worker: "local", use: "feishu-pi", access: "read" } },
     rules: [
       {
         name: "提及",
@@ -99,6 +100,7 @@ writeFileSync(
 const runtime = await import("../host/runtime.ts");
 const { serve } = await import("../host/http.ts");
 const { createWorker } = await import("../worker/worker.ts");
+const { alignmentEntry } = await import("../examples/recipes/issue-tracker/cmux.ts");
 const sourceKey = runtime.addKey("source", "feishu-mentions");
 const workerKey = runtime.addKey("worker", "local");
 const ownerKey = runtime.addKey("owner", "owner");
@@ -178,6 +180,14 @@ test("a mention runs Pi in its automatic workspace and returns its receipt", asy
 });
 
 test("duplicate deliveries do not run again and a retry uses the original workspace and session", async () => {
+  const tracker = alignmentEntry({
+    command: cmux,
+    stateDir: join(home, "tracker"),
+    itemId: "tracker-1",
+    title: "测试",
+    cwd: tasks,
+    openCommand: "pi --resume",
+  });
   const find = () => invocations().filter((call) => JSON.parse(call.context).events[0].id === "om_retry");
   await dispatch("om_retry");
   const duplicate = await dispatch("om_retry");
@@ -185,6 +195,18 @@ test("duplicate deliveries do not run again and a retry uses the original worksp
   await until(worker, () => find().length === 1 && worker.entries().length === 0);
   const [first] = find();
   assert.notEqual(first.workspace, invocations()[0].workspace);
+  assert.notEqual(first.workspace, tracker.workspace);
+  const groupCalls = readFileSync(calls, "utf8")
+    .trim()
+    .split("\n")
+    .map((line: string) => JSON.parse(line) as string[]);
+  const grouped = groupCalls.filter((argv) => argv.includes("new-workspace"));
+  assert.equal(grouped.length, 3);
+  assert.ok(grouped.every((argv) => argv[argv.indexOf("--group") + 1] === "automatic"));
+  assert.notEqual(
+    first.args[first.args.indexOf("--session-id") + 1],
+    invocations()[0].args[invocations()[0].args.indexOf("--session-id") + 1],
+  );
   clockOffset += 6 * 60_000;
   runtime.tick();
   await until(worker, () => find().length === 2 && worker.entries().length === 0);
@@ -196,6 +218,55 @@ test("duplicate deliveries do not run again and a retry uses the original worksp
   );
   assert.notEqual(retried.pid, first.pid);
   assert.equal((await owner.state()).runs.filter((run: { summary?: string }) => run.summary === "处理完成").length, 2);
+});
+
+test("if the cmux runner dies, the live Pi is stopped before the attempt can settle and retry", async () => {
+  await dispatch("om_interrupted");
+  const find = () => invocations().filter((call) => JSON.parse(call.context).events[0].id === "om_interrupted");
+  await until(worker, () => find().length === 1);
+  const [first] = find();
+  const terminal = Number(readFileSync(childPid, "utf8").trim().split("\n").at(-1));
+  process.kill(terminal, "SIGKILL");
+  try {
+    await until(worker, () => worker.entries().length === 0);
+    assert.throws(() => process.kill(first.pid, 0), { code: "ESRCH" });
+    clockOffset += 6 * 60_000;
+    runtime.tick();
+    await until(worker, () => find().length === 2 && worker.entries().length === 0);
+    const [, second] = find();
+    assert.equal(second.workspace, first.workspace);
+    assert.deepEqual(
+      second.args.slice(0, second.args.indexOf("--no-extensions")),
+      first.args.slice(0, first.args.indexOf("--no-extensions")),
+    );
+  } finally {
+    try {
+      process.kill(first.pid, "SIGKILL");
+    } catch (error) {
+      if (!(error instanceof Error) || !("code" in error) || error.code !== "ESRCH") throw error;
+    }
+  }
+});
+
+test("the worker recovers a recorded Pi receipt if the relay dies before forwarding it", async () => {
+  await dispatch("om_recover");
+  const received = () => invocations().filter((call) => JSON.parse(call.context).events[0].id === "om_recover");
+  await until(worker, () => received().length === 1);
+  const [{ pid, dir, turn }] = worker.entries();
+  assert.ok(pid);
+  process.kill(-pid, "SIGSTOP");
+  try {
+    writeFileSync(join(home, "finish-recover"), "");
+    const saved = join(dir, `terminal-${turn}.receipt.json`);
+    for (let i = 0; i < 160 && !existsSync(saved); i++) await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.ok(existsSync(saved), "terminal writes the receipt before the relay resumes");
+  } finally {
+    process.kill(-pid, "SIGKILL");
+  }
+  const restarted = makeWorker();
+  await until(restarted, () => restarted.entries().length === 0);
+  assert.equal(received().length, 1);
+  assert.ok((await owner.state()).runs.some((run: { summary?: string }) => run.summary === "回执已找回"));
 });
 
 test("a restarted worker cancels the Pi process in the cmux terminal before settling", async () => {

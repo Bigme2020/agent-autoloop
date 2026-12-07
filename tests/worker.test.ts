@@ -152,15 +152,16 @@ test("a job runs in its rule's folder with the prompt and context file, and with
 
 test("a bad exit code, or no last message, is a failure saying why", async () => {
   const hub = fakeHub();
-  hub.jobs.push(
-    job({ command: ["/bin/sh", "-c", "echo boom >&2; exit 3"] }),
-    job({ command: ["/bin/sh", "-c", "true"] }),
-  );
+  const crashed = job({ command: ["/bin/sh", "-c", "echo boom >&2; exit 3"] });
+  const silent = job({ command: ["/bin/sh", "-c", "true"] });
+  hub.jobs.push(crashed, silent);
   const w = worker(hub);
   await until(w, () => hub.results.length === 2);
-  assert.equal(hub.results[0].outcome, "failed");
-  assert.match(hub.results[0].error, /退出码 3：boom/);
-  assert.deepEqual([hub.results[1].outcome, hub.results[1].error], ["failed", "没留下结果"]);
+  const first = hub.results.find((result) => result.run === crashed.run);
+  const second = hub.results.find((result) => result.run === silent.run);
+  assert.equal(first?.outcome, "failed");
+  assert.match(first?.error ?? "", /退出码 3：boom/);
+  assert.deepEqual([second?.outcome, second?.error], ["failed", "没留下结果"]);
 });
 
 test("a last message saying it couldn't, or that there was nothing to do, is what it says", async () => {
@@ -346,7 +347,9 @@ test("cancellation waits for a child ignoring SIGTERM, including after worker re
   } finally {
     try {
       process.kill(-entry.pid!, "SIGKILL");
-    } catch {}
+    } catch (error) {
+      if (!(error instanceof Error) || !("code" in error) || error.code !== "ESRCH") throw error;
+    }
     rmSync(entry.dir, { recursive: true, force: true });
   }
 });
@@ -508,11 +511,7 @@ test("a turn that is over but doesn't exit is ended after a while, and its answe
   hub.jobs.push(job({ use: "scripted", command: ["printf 'session=s-h\\nTURN-OVER\\n挂住之前说的\\n'; sleep 30"] }));
   const w = worker(hub, { now: () => clock });
   await w.tick();
-  for (let i = 0; i < 10 && !w.entries()[0]?.finishedAt; i++) {
-    await w.tick();
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  }
-  assert.ok(w.entries()[0].finishedAt, "it saw the turn was over");
+  await until(w, () => Boolean(w.entries()[0]?.finishedAt));
   await w.tick();
   assert.equal(hub.results.length, 0, "it gets a while to exit by itself");
   clock += 31_000;

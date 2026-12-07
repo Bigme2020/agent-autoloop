@@ -4,7 +4,6 @@
 // rules.json.
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import path from "node:path";
 import { loadPlugin } from "../host/plugins.ts";
 import type { Usage } from "../protocol/validate.ts";
 
@@ -24,7 +23,10 @@ export type Turn = {
   folder: string;
 };
 export type Reading = { text?: string; session?: string; usage?: Usage; error?: string; finished?: boolean };
+export type TrackedProcess = { pid: number; marker: string };
 export type Adapter = {
+  /** A turn that owns a process group outside the wrapper may recover it and its completed output. */
+  recover?(folder: string, turn: number): { process?: TrackedProcess; result?: Reading };
   /** Its command line for this turn. */
   command(turn: Turn): string[];
   /** What its output says so far. `code` is null while it's still running or when it died without saying. */
@@ -59,7 +61,9 @@ export function findProgram(name: string, elsewhere: () => string[] = () => []) 
         stdio: ["ignore", "pipe", "ignore"],
       });
       onPath = printed.trim().split("\n").at(-1) || null;
-    } catch {}
+    } catch {
+      // A login shell without the program can still use an explicitly supplied location.
+    }
     found.set(name, onPath ?? elsewhere().find(existsSync) ?? null);
   }
   const program = found.get(name);
