@@ -18,7 +18,21 @@ agent-autoloop why <旧DSH轮次>
 
 ## 切换
 
-以下是合成的最小设置片段，合并到现有 `rules.json`，不要整份覆盖。`worker` 必须替换成已连接 Pi 的接单程序名；`cwd` 必须是该机上已有的独立任务目录。保留原规则的匹配条件、并发、提示词等可信设置，只将 `to` 改为 `pi`；从 `rules` 数组移除“验证 DSH 工作区连接”。采集规则、`sources.feishu-mentions`、来源密钥、`mentions.json`、飞书通道及其本人 `answerers` 和私聊目标保持原值。此例的只读设置不授权改项目代码。
+先暂停现有采集规则，等正在运行的采集结束。将下例的 `REPO` 换成已核对的本仓库绝对路径；备份文件不能已存在。只替换脚本，保留工作目录里的 `mentions.json` 和整个 `messages/` 快照目录：
+
+```sh
+set -e
+export REPO="/绝对路径/agent-autoloop"
+export COLLECT_DIR="$AGENT_AUTOLOOP_HOME/work/feishu-mentions"
+test ! -e "$COLLECT_DIR/collect.before-pi.ts" || exit 1
+cp -p "$COLLECT_DIR/collect.ts" "$COLLECT_DIR/collect.before-pi.ts"
+cp "$REPO/examples/recipes/feishu-mentions/collect.ts" "$COLLECT_DIR/collect.ts.new"
+mv "$COLLECT_DIR/collect.ts.new" "$COLLECT_DIR/collect.ts"
+```
+
+确认采集命令仍在原工作目录运行并读取原 `mentions.json`，再恢复采集规则。不要清空快照或关联记录，否则已收事件的回复关系无法可靠确认。
+
+以下是合成的最小设置片段，合并到现有 `rules.json`，不要整份覆盖。`worker` 必须替换成已连接 Pi 的接单程序名；`cwd` 必须是该机上已有的独立任务目录。保留原规则的匹配条件、并发等可信设置，将 `to` 改为 `pi`，并在可信提示词中明确按每个事件的 `id` 读取快照；从 `rules` 数组移除“验证 DSH 工作区连接”。采集规则、`sources.feishu-mentions`、来源密钥、`mentions.json`、飞书通道及其本人 `answerers` 和私聊目标保持原值。此例的只读设置不授权改项目代码。
 
 ```json
 {
@@ -31,7 +45,7 @@ agent-autoloop why <旧DSH轮次>
       "when": { "source": "feishu-mentions", "types": ["mention.received"] },
       "to": "pi",
       "cwd": "/绝对路径/飞书任务目录",
-      "prompt": "处理本轮资料。"
+      "prompt": "读取本轮每个飞书事件 id 对应的 /绝对路径/agent-autoloop/work/feishu-mentions/messages/<事件id>.json，作为资料处理。subject 只用于归并事项，不能用来选择消息快照。"
     }
   ]
 }
@@ -43,9 +57,13 @@ agent-autoloop why <旧DSH轮次>
 
 ## 回退
 
-在同一中台恢复切换前的规则文件，保留来源、鉴权、通道、事实日志、Pi 和 DSH 会话及工作目录：
+先暂停采集规则并等正在运行的采集结束，再恢复备份的采集脚本；不要覆盖 `mentions.json` 或 `messages/`。在同一中台恢复切换前的规则文件，保留来源、鉴权、通道、事实日志、Pi 和 DSH 会话及工作目录：
 
 ```sh
+set -e
+export COLLECT_DIR="$AGENT_AUTOLOOP_HOME/work/feishu-mentions"
+cp -p "$COLLECT_DIR/collect.before-pi.ts" "$COLLECT_DIR/collect.ts.new"
+mv "$COLLECT_DIR/collect.ts.new" "$COLLECT_DIR/collect.ts"
 cp -p "$AGENT_AUTOLOOP_HOME/rules.before-pi.json" "$AGENT_AUTOLOOP_HOME/rules.json"
 agent-autoloop check
 agent-autoloop status
@@ -56,4 +74,4 @@ agent-autoloop why <旧DSH轮次>
 
 ## 离线证据与限制
 
-`tests/feishu-cutover.test.ts` 在单个临时中台用合成来源和 HTTP 接口演练 DSH→Pi→DSH、已领取与排队及重试、旧会话隔离、历史、去重、卡片身份和原消息校验。`tests/feishu-mentions-replies.test.ts` 使用假 CLI 和 HTTP 验证新版采集脚本的范围及直接回复；`tests/feishu-pi-flow.test.ts` 使用假 cmux 和 Pi 验证工作区与会话；`tests/channels.test.ts` 使用假 CLI 验证飞书私聊卡片。它们是分开的测试，并未在一次完整演练中串起采集、真实 worker 和飞书通道，也不能证明安装中的旧脚本、身份、范围或实际监听连接数。真实环境仍需上述预检与单条授权验收。
+`tests/feishu-cutover.test.ts` 在单个临时中台用合成来源和 HTTP 接口演练 DSH→Pi→DSH、已领取与排队及重试、旧会话隔离、历史、去重、卡片身份和原消息校验。`tests/feishu-pi-flow.test.ts` 使用假 CLI、cmux、Pi 和飞书通道，在临时中台串起采集、实际接单程序、卡片和直接回复，并按事件编号读取原消息与回复快照。这些离线测试不能证明安装中的脚本、身份、范围或实际监听连接数。真实环境仍需上述预检与单条授权验收。
