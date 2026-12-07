@@ -162,7 +162,7 @@ async function launch(config: Omit<Launch, "artifacts" | "marker">) {
   let stopping = false;
   const stop = () => {
     stopping = true;
-    if (sent) socket?.end();
+    if (sent) socket?.end("cancel\n");
     else controller.abort();
   };
   process.on("SIGTERM", stop);

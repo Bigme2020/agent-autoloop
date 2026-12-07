@@ -26,7 +26,7 @@ export type Reading = { text?: string; session?: string; usage?: Usage; error?: 
 export type TrackedProcess = { pid: number; marker: string };
 export type Adapter = {
   /** A turn that owns a process group outside the wrapper may recover it and its completed output. */
-  recover?(folder: string, turn: number): { process?: TrackedProcess; result?: Reading };
+  recover?(folder: string, turn: number): { process?: TrackedProcess; producer?: TrackedProcess; result?: Reading };
   /** Its command line for this turn. */
   command(turn: Turn): string[];
   /** What its output says so far. `code` is null while it's still running or when it died without saying. */

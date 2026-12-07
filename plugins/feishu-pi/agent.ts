@@ -51,7 +51,17 @@ export default {
     }
     const proc = load("process");
     const receipt = load("receipt");
+    const producer =
+      proc &&
+      typeof proc.producerPid === "number" &&
+      Number.isSafeInteger(proc.producerPid) &&
+      proc.producerPid > 1 &&
+      typeof proc.address === "string" &&
+      /^\/tmp\/autoloop-pi-[\w-]+\/run\.sock$/.test(proc.address)
+        ? { pid: proc.producerPid, marker: proc.address }
+        : undefined;
     return {
+      producer,
       process:
         object(proc) &&
         typeof proc.pid === "number" &&

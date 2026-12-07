@@ -35,7 +35,9 @@ const args=process.argv.slice(2); fs.appendFileSync(${JSON.stringify(calls)}, JS
 const recorded=fs.readFileSync(${JSON.stringify(calls)},'utf8').trim().split('\\n').map(JSON.parse).filter(args=>args.includes('new-workspace'));
 function value(args, flag) { return args[args.indexOf(flag)+1]; }
 function terminal(command, cwd, workspace, surface) {
-  const child=cp.spawn('/bin/sh',['-c','exec '+command],{cwd,detached:true,stdio:'ignore',env:{...process.env,CMUX_WORKSPACE_ID:workspace,CMUX_SURFACE_ID:surface}});
+  const fd=fs.openSync(${JSON.stringify(join(home, "terminal.log"))},'a');
+  const child=cp.spawn('/bin/sh',['-c','exec '+command],{cwd,detached:true,stdio:['ignore',fd,fd],env:{...process.env,CMUX_WORKSPACE_ID:workspace,CMUX_SURFACE_ID:surface}});
+  fs.closeSync(fd);
   if(child.pid) fs.appendFileSync(${JSON.stringify(childPid)},String(child.pid)+'\\n');
   child.unref();
 }
@@ -248,24 +250,39 @@ test("if the cmux runner dies, the live Pi is stopped before the attempt can set
   }
 });
 
-test("the worker recovers a recorded Pi receipt if the relay dies before forwarding it", async () => {
+test("if the wrapper dies, the worker waits for the terminal to publish a completed receipt", async () => {
   await dispatch("om_recover");
   const received = () => invocations().filter((call) => JSON.parse(call.context).events[0].id === "om_recover");
   await until(worker, () => received().length === 1);
   const [{ pid, dir, turn }] = worker.entries();
   assert.ok(pid);
+  const terminal = Number(readFileSync(childPid, "utf8").trim().split("\n").at(-1));
+  const saved = join(dir, `terminal-${turn}.receipt.json`);
+  const restarted = makeWorker();
+  process.kill(terminal, "SIGSTOP");
   process.kill(-pid, "SIGSTOP");
   try {
     writeFileSync(join(home, "finish-recover"), "");
-    const saved = join(dir, `terminal-${turn}.receipt.json`);
-    for (let i = 0; i < 160 && !existsSync(saved); i++) await new Promise((resolve) => setTimeout(resolve, 25));
-    assert.ok(existsSync(saved), "terminal writes the receipt before the relay resumes");
+    const [{ pid: pi }] = received();
+    const alive = () => spawnSync("ps", ["-p", String(pi), "-o", "pid="], { stdio: "ignore" }).status === 0;
+    for (let i = 0; i < 160 && alive(); i++) await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(alive(), false, "Pi exited before the wrapper was killed");
+    process.kill(pid, "SIGKILL");
+    await restarted.tick();
+    await restarted.tick();
+    assert.equal(restarted.entries().length, 1, "the terminal is still writing the result");
+    assert.equal(existsSync(saved), false);
   } finally {
-    process.kill(-pid, "SIGKILL");
+    process.kill(terminal, "SIGCONT");
+    try {
+      process.kill(-pid, "SIGKILL");
+    } catch (error) {
+      if (!(error instanceof Error) || !("code" in error) || error.code !== "ESRCH") throw error;
+    }
   }
-  const restarted = makeWorker();
   await until(restarted, () => restarted.entries().length === 0);
   assert.equal(received().length, 1);
+  assert.ok(existsSync(saved), readFileSync(join(home, "terminal.log"), "utf8"));
   assert.ok((await owner.state()).runs.some((run: { summary?: string }) => run.summary === "回执已找回"));
 });
 
