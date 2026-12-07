@@ -2,11 +2,11 @@
 
 先看 [README 的内置插件目录](../README.md#插件体系四个方向都能自由替换)选择已有实现；需要扩展时，从下面三个可运行的最小模板开始，替换业务部分：
 
-| 模板 | 已经演示了什么 | 你要替换什么 |
-|---|---|---|
-| [Agent 模板](../examples/plugins/hello-agent/agent.ts) | 用 `echo` 模拟执行，读取输出与会话编号 | 新 Agent 的启动命令和输出解析 |
-| [通道模板](../examples/plugins/hello-channel/channel.ts) | 领卡片、写到文件、报告送达；通过命令行回答 | 目标平台的发送、更新和回答回调 |
-| [事件插件模板](../examples/plugins/hello-source/source.ts) | 验证 HMAC-SHA256 签名，把模拟订单转换成事件 | 业务系统的验签方式和字段映射 |
+| 模板                                                       | 已经演示了什么                              | 你要替换什么                   |
+| ---------------------------------------------------------- | ------------------------------------------- | ------------------------------ |
+| [Agent 模板](../examples/plugins/hello-agent/agent.ts)     | 用 `echo` 模拟执行，读取输出与会话编号      | 新 Agent 的启动命令和输出解析  |
+| [通道模板](../examples/plugins/hello-channel/channel.ts)   | 领卡片、写到文件、报告送达；通过命令行回答  | 目标平台的发送、更新和回答回调 |
+| [事件插件模板](../examples/plugins/hello-source/source.ts) | 验证 HMAC-SHA256 签名，把模拟订单转换成事件 | 业务系统的验签方式和字段映射   |
 
 事件插件、接单程序、通道和命令行共用同一套 HTTP + JSON 接口。只用 Shell 接协议，可以看 [接单脚本](../examples/worker.sh) 和 [通道脚本](../examples/channel.sh)：设置中台地址与密钥后运行，需要 `curl`、`jq`。它们适合演示短任务；长任务使用内置接单程序的心跳、停止和恢复能力。
 
@@ -26,12 +26,12 @@ node --disable-warning=ExperimentalWarning --test --test-name-pattern='agent-aut
 
 从 [hello-agent/agent.ts](../examples/plugins/hello-agent/agent.ts) 开始。它用 `echo` 代替模型，克隆到别处也能运行。
 
-| 导出对象的方法 | 作用 |
-|---|---|
-| `command(turn)` | 返回命令参数数组；参数不作为 shell 代码执行 |
+| 导出对象的方法               | 作用                                                                          |
+| ---------------------------- | ----------------------------------------------------------------------------- |
+| `command(turn)`              | 返回命令参数数组；参数不作为 shell 代码执行                                   |
 | `read(stdout, code, stderr)` | 返回 `text`、`session`、`usage`、`error`、`finished`；运行中 `code` 为 `null` |
-| `link(session)` | 可选，会话链接；支持会话的插件可只重写错误回执 |
-| `check()` | 可选，能用返回 `null`，否则返回下一步怎么做 |
+| `link(session)`              | 可选，会话链接；支持会话的插件可只重写错误回执                                |
+| `check()`                    | 可选，能用返回 `null`，否则返回下一步怎么做                                   |
 
 `turn` 包含 `prompt`、`session`、`resume`、`cwd`、`access`、`model`、`effort`、`command`、`contextFile`、`folder`。`contextFile` 是资料文件，受限 CLI 需要允许读取 `folder`。`read` 要能处理未写完的输出；CLI 真正完成后才返回 `text`。
 
@@ -59,12 +59,12 @@ Claude 委托 Codex 的完整规则、Skill 和参数调用脚本见[浏览器�
 
 默认导出异步函数，参数是 `{ hub, options, log, signal }`；`options` 来自 `config.json`，不含中台密钥。
 
-| 调用 | 作用 |
-|---|---|
-| `hub.nextCard(50)` | 长轮询领卡片，没卡片返回 `{ card: null }` |
-| `hub.delivered(id, version, ref)` | 报告送达，保存外部消息编号 |
-| `hub.failed(id, version, error)` | 报告发送失败 |
-| `hub.answer(id, { choice, by, ref })` | 转交回答；核对回答人和原消息 |
+| 调用                                  | 作用                                      |
+| ------------------------------------- | ----------------------------------------- |
+| `hub.nextCard(50)`                    | 长轮询领卡片，没卡片返回 `{ card: null }` |
+| `hub.delivered(id, version, ref)`     | 报告送达，保存外部消息编号                |
+| `hub.failed(id, version, error)`      | 报告发送失败                              |
+| `hub.answer(id, { choice, by, ref })` | 转交回答；核对回答人和原消息              |
 
 `ref` 为空就发新消息，有值就更新原消息；不能更新时只报告。没报告的卡片一分钟后重派。`signal` 中止时退出，函数异常退出后由外壳重启。
 
@@ -98,10 +98,10 @@ Claude 委托 Codex 的完整规则、Skill 和参数调用脚本见[浏览器�
 
 `access` 由插件翻译，不是中台提供的系统沙箱。以下是未额外放宽本机权限时的行为。
 
-| 插件 | `read` | `edit` | `full` |
-|---|---|---|---|
-| Codex | `read-only`：能跑 shell，不能写文件，命令默认不能联网 | `workspace-write`：能跑 shell、写工作目录和临时目录，命令默认不能联网 | `danger-full-access`：能写文件、跑 shell、联网，无审批 |
-| Claude Code | `plan`：能读文件和运行只读命令；其他命令取决于自动审批及本机规则 | `acceptEdits`：再允许目录内文件编辑和常见文件操作；任意 shell 或联网仍需放行 | `bypassPermissions`：跳过工具审批，没有额外系统隔离 |
+| 插件        | `read`                                                           | `edit`                                                                       | `full`                                                 |
+| ----------- | ---------------------------------------------------------------- | ---------------------------------------------------------------------------- | ------------------------------------------------------ |
+| Codex       | `read-only`：能跑 shell，不能写文件，命令默认不能联网            | `workspace-write`：能跑 shell、写工作目录和临时目录，命令默认不能联网        | `danger-full-access`：能写文件、跑 shell、联网，无审批 |
+| Claude Code | `plan`：能读文件和运行只读命令；其他命令取决于自动审批及本机规则 | `acceptEdits`：再允许目录内文件编辑和常见文件操作；任意 shell 或联网仍需放行 | `bypassPermissions`：跳过工具审批，没有额外系统隔离    |
 
 Codex 的三个档位已用插件命令实跑；Claude Code 依据[官方权限说明](https://code.claude.com/docs/en/permission-modes)整理，没有调用模型实跑。Codex 的命令网络限制与托管搜索、MCP 不是同一个边界，详见[官方沙箱说明](https://learn.chatgpt.com/docs/agent-approvals-security)。用户的 CLI 配置可能改变上述能力；`read` 也不代表读不到本机密钥。
 
