@@ -7,6 +7,7 @@ import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { object } from "./agent.ts";
 import { lock, type Launch } from "./launch.ts";
+import { sandboxCommand } from "./project.ts";
 
 function groupAlive(pid: number) {
   return execFileSync("ps", ["-ax", "-o", "pgid=", "-o", "stat="], { encoding: "utf8" })
@@ -44,33 +45,38 @@ async function run(
     mkdirSync(sessions, { recursive: true, mode: 0o700 });
     const stopping = AbortSignal.any([cancelled, disconnected]);
     if (stopping.aborted) return;
+    const cwd = config.cwd ?? config.dir;
+    const args = [
+      "--mode",
+      "json",
+      "--session-dir",
+      sessions,
+      ...(config.resumeFile ? ["--session", config.resumeFile] : ["--session-id", config.session]),
+      "--no-extensions",
+      "--no-approve",
+      "--no-skills",
+      "--no-prompt-templates",
+      "--no-context-files",
+      "--no-mcp",
+      "--tools",
+      config.sandbox ? "read,edit,write" : "read",
+      ...(config.model ? ["--model", config.model] : []),
+      ...(config.effort ? ["--thinking", config.effort] : []),
+      "--",
+      config.prompt,
+    ];
+    const invocation = config.sandbox ? sandboxCommand(cwd, sessions, config.pi, args) : { command: config.pi, args };
     const pi = spawn(
       "/bin/sh",
       [
         "-c",
         'IFS= read -r gate && [ "$gate" = go ] || exit 1; "$@"; exit "$?"',
         config.marker,
-        config.pi,
-        "--mode",
-        "json",
-        "--session-dir",
-        sessions,
-        ...(config.resumeFile ? ["--session", config.resumeFile] : ["--session-id", config.session]),
-        "--no-extensions",
-        "--no-approve",
-        "--no-skills",
-        "--no-prompt-templates",
-        "--no-context-files",
-        "--no-mcp",
-        "--tools",
-        "read",
-        ...(config.model ? ["--model", config.model] : []),
-        ...(config.effort ? ["--thinking", config.effort] : []),
-        "--",
-        config.prompt,
+        invocation.command,
+        ...invocation.args,
       ],
       {
-        cwd: config.dir,
+        cwd,
         detached: true,
         env: { ...process.env, AGENT_AUTOLOOP_CONTEXT: config.context },
         stdio: ["pipe", "pipe", "pipe"],

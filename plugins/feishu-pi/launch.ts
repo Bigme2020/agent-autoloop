@@ -18,6 +18,8 @@ import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 import { object } from "./agent.ts";
+import { prepareProject, readPolicy } from "./project.ts";
+import type { Turn } from "../../worker/agents.ts";
 
 const exec = promisify(execFile);
 const quote = (arg: string) => `'${arg.replaceAll("'", "'\\''")}'`;
@@ -35,6 +37,10 @@ export type Launch = {
   pi: string;
   model?: string;
   effort?: string;
+  policy?: string;
+  access: Turn["access"];
+  cwd?: string;
+  sandbox?: boolean;
   artifacts: string;
   marker: string;
 };
@@ -199,6 +205,22 @@ async function launch(config: Omit<Launch, "artifacts" | "marker" | "resumeFile"
       );
       return;
     }
+    let runConfig: Launch = { ...config, dir, artifacts, marker, resumeFile };
+    if (config.policy) {
+      const policy = readPolicy(config.policy);
+      if (config.access === "edit" && (policy.launcher !== "macos-sandbox-exec" || process.platform !== "darwin"))
+        throw new Error("项目编辑需要配置 macOS 写入隔离");
+      const context: unknown = JSON.parse(readFileSync(config.context, "utf8"));
+      if (!object(context) || !Array.isArray(context.answers) || !context.answers.every(object))
+        throw new Error("无法核对项目确认回答");
+      const project = prepareProject({ config: policy, taskDir: dir, answers: context.answers });
+      if (project.kind === "ask") {
+        const text = `待你处理：请选择项目\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [project.question] })}\n\`\`\``;
+        console.log(JSON.stringify({ type: "receipt", text }));
+        return;
+      }
+      runConfig = { ...runConfig, cwd: project.cwd, sandbox: config.access === "edit" };
+    }
     chmodSync(mailbox, 0o700);
     const connected = once(server, "connection", { signal: controller.signal });
     void connected.catch(() => {});
@@ -234,7 +256,7 @@ async function launch(config: Omit<Launch, "artifacts" | "marker" | "resumeFile"
         )
           throw new Error("cmux 终端与当前飞书任务不匹配");
         writeFileSync(join(dir, "surface"), data.surface, { mode: 0o600 });
-        socket.write(JSON.stringify({ ...config, dir, artifacts, marker, resumeFile }) + "\n");
+        socket.write(JSON.stringify(runConfig) + "\n");
         sent = true;
       } else if (data.type === "ready" && !stopping) {
         clearTimeout(handshake);

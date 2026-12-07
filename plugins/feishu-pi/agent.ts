@@ -27,7 +27,8 @@ function taskIdentity(turn: Turn) {
 export default {
   command(turn) {
     const { hash, subject, session, requireSession } = taskIdentity(turn);
-    if (turn.access !== "read") throw new Error("普通飞书任务须配置只读权限");
+    const policy = turn.command?.[2];
+    if (turn.access !== "read" && !policy) throw new Error("普通飞书任务须配置只读权限");
     const config = {
       subject,
       hash,
@@ -38,6 +39,8 @@ export default {
       prompt: turn.prompt,
       cmux: turn.command?.[0] ?? process.env.FEISHU_PI_CMUX ?? "cmux",
       pi: turn.command?.[1] ?? process.env.FEISHU_PI_COMMAND ?? "pi",
+      policy,
+      access: turn.access,
       model: turn.model,
       effort: turn.effort,
     };
