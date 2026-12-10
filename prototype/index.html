@@ -1,0 +1,339 @@
+<!doctype html>
+<html lang="zh-CN" data-type="software" data-site-kind="software" data-radius="soft" data-buttons="solid">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="page-type" content="software" />
+    <meta name="site-kind" content="software" />
+    <title>Autoloop · 工作台</title>
+    <meta name="description" content="Agent Autoloop 可视化中台工作台原型" />
+    <style>
+      @import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap');
+
+      :root {
+        color-scheme: dark;
+        --bg: #111210;
+        --panel: #191b18;
+        --panel-raised: #20231f;
+        --panel-soft: #161815;
+        --line: #30342e;
+        --line-strong: #444a41;
+        --ink: #f2f0e9;
+        --muted: #9ba096;
+        --quiet: #697068;
+        --accent: #f47d52;
+        --accent-soft: #2f211c;
+        --green: #82bd8d;
+        --yellow: #e4b66b;
+        --blue: #8db6d5;
+        --danger: #e57d7d;
+        --radius: 14px;
+        --nav: 72px;
+        font-family: 'DM Sans', -apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif;
+        font-size: 16px;
+      }
+
+      * { box-sizing: border-box; }
+      html, body { margin: 0; min-height: 100%; background: var(--bg); }
+      body { color: var(--ink); }
+      button, input { font: inherit; }
+      button { color: inherit; }
+      button:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+      .mono { font-family: 'IBM Plex Mono', monospace; }
+      .muted { color: var(--muted); }
+      .quiet { color: var(--quiet); }
+
+      .app-shell { min-height: 100vh; }
+      .topbar { position: fixed; inset: 0 0 auto; height: var(--nav); z-index: 10; background: rgba(17,18,16,.94); border-bottom: 1px solid var(--line); }
+      .topbar-inner { max-width: 1480px; height: 100%; margin: auto; padding: 0 40px; display: flex; align-items: center; justify-content: space-between; gap: 32px; }
+      .brand { display: flex; align-items: center; gap: 11px; min-width: 180px; text-decoration: none; color: var(--ink); }
+      .brand-mark { width: 28px; height: 28px; display: grid; place-items: center; border: 1px solid var(--accent); border-radius: 50%; color: var(--accent); font-size: 14px; font-weight: 700; }
+      .brand-word { font-weight: 700; letter-spacing: -.03em; }
+      .brand-word span { color: var(--muted); font-weight: 500; }
+      .brand { margin-right: auto; }
+      .brand h1 { font-size: 17px; }
+      .status-pill { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 13px; }
+
+      main { max-width: 1480px; margin: auto; padding: calc(var(--nav) + 24px) 40px 40px; }
+      h1, h2, h3, h4, p, dl, dd { margin: 0; }
+      .btn { min-height: 44px; padding: 0 17px; border-radius: 10px; border: 1px solid var(--line-strong); background: transparent; cursor: pointer; transition: transform .18s ease, border-color .18s ease, background .18s ease; }
+      .btn:hover { transform: translateY(-2px); border-color: var(--muted); }
+      .btn:active { transform: translateY(1px); }
+      .btn-primary { background: var(--accent); border-color: var(--accent); color: #291810; font-weight: 700; }
+      .btn-primary:hover { background: #ff9064; border-color: #ff9064; }
+      .btn-small { min-height: 36px; padding: 0 12px; font-size: 13px; }
+      .btn-danger { color: var(--danger); border-color: #5e3636; }
+
+      .metrics { display: grid; grid-template-columns: repeat(4, 1fr); margin-bottom: 18px; }
+      .metric { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 18px; border-right: 1px solid var(--line); }
+      .metric:last-child { border-right: 0; }
+      .metric-label { color: var(--muted); font-size: 13px; }
+      .metric-value { font: 500 20px 'IBM Plex Mono', monospace; }
+
+      .workspace { display: grid; grid-template-columns: minmax(220px, 2fr) minmax(0, 8fr); gap: 18px; align-items: start; }
+      .section-card { border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); }
+      .section-head { display: flex; align-items: center; justify-content: space-between; padding: 0 32px; border-bottom: 1px solid var(--line); }
+      .section-head h2 { font-size: 16px; font-weight: 600; }
+      .sidebar { min-width: 0; }
+      .workspace { scroll-margin-top: calc(var(--nav) + 16px); }
+      .category-nav { padding: 8px; margin-bottom: 12px; }
+      .category-button { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 44px; padding: 0 12px; border: 1px solid transparent; border-radius: 9px; background: transparent; color: var(--muted); text-align: left; cursor: pointer; transition: background .18s ease, border-color .18s ease, color .18s ease; }
+      .category-button:hover { background: var(--panel-raised); color: var(--ink); }
+      .category-button.active { border-color: var(--line-strong); background: var(--panel-raised); color: var(--ink); }
+      .category-button.has-new .category-name { color: var(--accent); }
+      .category-name { display: flex; align-items: center; gap: 9px; font-size: 14px; font-weight: 600; }
+      .category-name::before { content: ''; width: 7px; height: 7px; border-radius: 50%; background: var(--quiet); }
+      .category-button.active .category-name::before { background: var(--accent); }
+      .category-button[data-category="processing"] .category-name::before { background: var(--green); }
+      .category-button[data-category="done"] .category-name::before { background: var(--blue); }
+      .category-new { margin-left: auto; color: var(--accent); font-size: 12px; }
+      .category-count { color: var(--quiet); font-family: 'IBM Plex Mono', monospace; font-size: 12px; }
+      .category-button.active .category-count { color: var(--muted); }
+      .item-list { padding: 0; }
+      .item-list-head { padding: 18px 18px 14px; border-bottom: 1px solid var(--line); color: var(--quiet); font-size: 11px; letter-spacing: .08em; text-transform: uppercase; }
+      .list-item { position: relative; display: block; width: 100%; padding: 16px 18px; border: 0; border-bottom: 1px solid var(--line); background: transparent; color: inherit; text-align: left; cursor: pointer; transition: background .18s ease, box-shadow .18s ease; }
+      .list-item:last-child { border-bottom: 0; }
+      .list-item:hover { background: var(--panel-raised); }
+      .list-item.active { background: var(--panel-raised); }
+      .list-item.new { background: var(--accent-soft); box-shadow: inset 3px 0 0 var(--accent); }
+      .list-item.new:hover, .list-item.new.active { background: #382720; }
+      .list-item:last-child { border-radius: 0 0 var(--radius) var(--radius); }
+      .list-item-title { padding-right: 5px; font-size: 14px; font-weight: 600; line-height: 1.4; }
+      .list-item-summary { display: -webkit-box; margin-top: 7px; overflow: hidden; color: var(--muted); font-size: 12px; line-height: 1.45; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+      .list-item-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 11px; color: var(--quiet); font-size: 11px; }
+      .list-item-state { color: var(--muted); }
+      .list-item.new .list-item-state { color: var(--accent); }
+      .detail { min-width: 0; }
+      .detail .section-head { min-height: 56px; }
+      .detail-body { padding: 24px 32px 32px; }
+      .detail-kicker { display: flex; justify-content: space-between; align-items: center; color: var(--muted); font-size: 12px; }
+      .detail-kicker .live-state { display: inline-flex; align-items: center; gap: 7px; color: var(--green); }
+      .detail-kicker .live-state::before { content: ''; width: 7px; height: 7px; border-radius: 50%; background: currentColor; box-shadow: 0 0 0 4px color-mix(in srgb, currentColor 12%, transparent); }
+      .detail-body h3 { margin-top: 12px; font-size: 32px; line-height: 1.16; letter-spacing: -.04em; }
+      .detail-lead { margin-top: 12px; color: var(--muted); font-size: 16px; line-height: 1.65; }
+      .detail-tags { display: flex; gap: 8px; margin-top: 16px; }
+      .detail-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(240px, .75fr); gap: 28px; border-top: 1px solid var(--line); margin-top: 24px; padding-top: 22px; }
+      .detail-grid h4 { font-size: 15px; margin-bottom: 16px; }
+      .facts-block { border-left: 1px solid var(--line); padding-left: 28px; }
+      .facts { font-size: 14px; }
+      .facts div { display: grid; grid-template-columns: 72px minmax(0, 1fr); gap: 12px; padding: 9px 0; border-bottom: 1px solid var(--line); }
+      .facts dt { color: var(--muted); }
+      .facts dd { overflow-wrap: anywhere; }
+      .next-step { padding: 14px 16px; margin-top: 18px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--panel-soft); }
+      .next-step strong { font-size: 13px; color: var(--accent); }
+      .next-step p { margin-top: 6px; font-size: 14px; line-height: 1.55; }
+      .timeline { position: relative; list-style: none; margin: 0; padding-left: 20px; }
+      .tag { padding: 6px 9px; border: 1px solid var(--line-strong); border-radius: 7px; color: var(--muted); font-size: 13px; }
+      .tag.accent { color: var(--accent); border-color: #68402f; background: var(--accent-soft); }
+      .timeline::before { content: ''; position: absolute; inset: 7px auto 7px 4px; width: 1px; background: var(--line-strong); }
+      .timeline-item { position: relative; padding: 0 0 24px 16px; }
+      .timeline-item:last-child { padding-bottom: 0; }
+      .timeline-dot { position: absolute; left: -20px; top: 5px; width: 9px; height: 9px; border: 2px solid var(--panel); border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+      .timeline-dot.dim { background: var(--panel); box-shadow: 0 0 0 1px var(--line-strong); }
+      .timeline-title { font-size: 14px; font-weight: 600; }
+      .timeline-time, .timeline-text { color: var(--muted); font-size: 13px; font-weight: 400; }
+      .timeline-time { margin-left: 8px; }
+      .timeline-text { margin-top: 6px; }
+      .detail-actions { display: flex; gap: 12px; max-width: 760px; margin-top: 34px; padding-top: 20px; border-top: 1px solid var(--line); }
+      .empty { padding: 42px 18px; color: var(--muted); text-align: center; font-size: 14px; line-height: 1.5; }
+      .toast { position: fixed; right: 24px; bottom: 24px; z-index: 20; padding: 13px 16px; border: 1px solid var(--line-strong); border-radius: 10px; background: var(--panel-raised); color: var(--ink); font-size: 13px; opacity: 0; transform: translateY(8px); pointer-events: none; transition: opacity .2s, transform .2s; }
+      .toast.show { opacity: 1; transform: translateY(0); }
+
+      @media (max-width: 980px) {
+        .topbar-inner, main { padding-inline: 24px; }
+        .detail-grid { gap: 18px; }
+        .facts-block { padding-left: 18px; }
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        *, *::before, *::after { transition-duration: .01ms !important; scroll-behavior: auto !important; }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="topbar-inner">
+          <div class="brand">
+            <span class="brand-mark" aria-hidden="true">a</span>
+            <h1 class="brand-word">Autoloop <span>/ 事项工作台</span></h1>
+          </div>
+          <div class="status-pill">演示数据 · 未连接中台</div>
+          <button class="btn btn-primary" type="button" id="simulateButton">模拟新消息</button>
+        </div>
+      </header>
+
+      <main id="overview">
+        <dl class="section-card metrics" aria-label="运行概览">
+          <div class="metric"><dt class="metric-label">待你处理</dt><dd class="metric-value" id="attentionCount"></dd></div>
+          <div class="metric"><dt class="metric-label">正在运行</dt><dd class="metric-value" id="runningCount"></dd></div>
+          <div class="metric"><dt class="metric-label">已完成事项</dt><dd class="metric-value" id="completedCount"></dd></div>
+          <div class="metric"><dt class="metric-label">本周已上报成本</dt><dd class="metric-value">$4.82</dd></div>
+        </dl>
+
+        <div class="workspace" id="workspace">
+          <aside class="sidebar" aria-label="事项分类和列表">
+            <nav class="section-card category-nav" aria-label="事项分类">
+              <button class="category-button" data-category="attention" type="button"><span class="category-name">待处理</span><span class="category-new" hidden>新</span><span class="category-count"></span></button>
+              <button class="category-button" data-category="processing" type="button"><span class="category-name">处理中</span><span class="category-new" hidden>新</span><span class="category-count"></span></button>
+              <button class="category-button" data-category="done" type="button"><span class="category-name">已完成</span><span class="category-new" hidden>新</span><span class="category-count"></span></button>
+            </nav>
+            <section class="section-card item-list" aria-labelledby="list-title">
+              <div class="item-list-head" id="list-title">待处理事项</div>
+              <div id="categoryList"></div>
+            </section>
+          </aside>
+
+          <section class="section-card detail" aria-labelledby="detail-title">
+            <div class="section-head"><h2 id="detail-title">事项详情</h2><span class="quiet mono" id="detailId">#issue-248</span></div>
+            <div class="detail-body" id="detailBody"></div>
+          </section>
+        </div>
+      </main>
+    </div>
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+    <script>
+      const state = {
+        runs: [
+          { id: 248, round: 382, rule: '发布前检查', agent: 'Claude Code', state: 'waiting', unread: true, subject: '商店官网 v2.8.0', trigger: 'GitHub / release.published', summary: '构建产物已核实，浏览器连接断开，页面核对尚未完成。', next: '恢复浏览器连接后，Agent 只复查登录页和支付页，不重跑构建检查。', time: '12 分钟前', events: ['收到发布事件 · v2.8.0 进入发布检查', '开始检查 · 比对构建产物与发布记录', '结束这一轮 · 构建产物核对通过，浏览器已断开', '发出提问卡片 · 等你恢复连接'] },
+          { id: 249, round: 380, rule: '整理用户反馈', title: '确认本周修复范围', agent: 'Hermes', state: 'waiting', subject: '本周产品反馈', trigger: '飞书 / feedback.new', summary: '发现 14 条同类反馈，等你确认是否合并为一个修复事项。', next: '确认合并方式后，Agent 按你的决定更新周计划。', time: '1 小时前', events: ['收到反馈事件 · 导入本周新增反馈', '发出提问卡片 · 等你确认修复范围'] },
+          { id: 247, round: 381, rule: '整理用户反馈', agent: 'Hermes', state: 'claimed', subject: '本周产品反馈', trigger: '飞书 / feedback.new', summary: '正在把 14 条反馈归并到本周版本。', next: '归并结束后，Agent 会在回执里列出建议保留的修复事项。', time: '38 分钟前', events: ['收到反馈事件 · 读取待整理反馈', '开始归并 · 按反馈主题去重'] },
+          { id: 246, round: 379, rule: '每日站点巡检', agent: 'Claude Code', state: 'done', subject: '商店官网', trigger: '定时任务 / 每日 09:00', summary: '首页、登录和支付流程检查通过。', next: '不需要你处理。下次巡检按原定时间执行。', time: '今天 09:42', events: ['到达巡检时间 · 每日 09:00', '提交回执 · 3 个流程均通过'] },
+          { id: 245, round: 378, rule: '同步工单状态', agent: 'Hermes', state: 'done', subject: '工单看板', trigger: 'GitHub / issues.updated', summary: '同步了 8 个已关闭工单。', next: '不需要你处理。有新工单变更时再同步。', time: '今天 08:16', events: ['收到工单事件 · 读取已关闭工单', '提交回执 · 看板已更新 8 条记录'] }
+        ]
+      };
+
+      const categoryList = document.querySelector('#categoryList');
+      const detailBody = document.querySelector('#detailBody');
+      const detailId = document.querySelector('#detailId');
+      const listTitle = document.querySelector('#list-title');
+      const toast = document.querySelector('#toast');
+      let currentCategory = 'attention';
+      let selectedRunId = 248;
+
+      const categoryLabels = { attention: '待处理事项', processing: '处理中事项', done: '已完成事项' };
+      const categoryForRun = (run) => run.state === 'waiting' ? 'attention' : run.state === 'claimed' ? 'processing' : 'done';
+      const categoryButtons = document.querySelectorAll('.category-button');
+      const runsForCategory = (category) => state.runs.filter((run) => categoryForRun(run) === category);
+
+      function showToast(message) {
+        toast.textContent = message;
+        toast.classList.add('show');
+        window.clearTimeout(showToast.timer);
+        showToast.timer = window.setTimeout(() => toast.classList.remove('show'), 2400);
+      }
+
+      function stateLabel(value) {
+        return { waiting: '等你处理', claimed: '正在运行', done: '已完成', stopped: '已停止' }[value];
+      }
+
+      function renderCategoryCounts() {
+        for (const button of categoryButtons) {
+          const category = button.dataset.category;
+          const runs = runsForCategory(category);
+          const hasNew = runs.some((run) => run.unread);
+          const active = category === currentCategory;
+          button.classList.toggle('active', active);
+          button.classList.toggle('has-new', hasNew);
+          button.setAttribute('aria-pressed', String(active));
+          button.querySelector('.category-count').textContent = runs.length;
+          button.querySelector('.category-new').hidden = !hasNew;
+        }
+        document.querySelector('#attentionCount').textContent = runsForCategory('attention').length;
+        document.querySelector('#runningCount').textContent = runsForCategory('processing').length;
+        document.querySelector('#completedCount').textContent = state.runs.filter((run) => run.state === 'done').length;
+      }
+
+      function renderCategoryList() {
+        const runs = runsForCategory(currentCategory);
+        listTitle.textContent = categoryLabels[currentCategory];
+        categoryList.innerHTML = runs.length ? runs.map((run) => {
+          const selected = run.id === selectedRunId;
+          return `<button class="list-item ${selected ? 'active' : ''} ${run.unread ? 'new' : ''}" data-run="${run.id}" type="button" aria-pressed="${selected}">
+            <span class="list-item-title">${run.title ?? run.rule}</span>
+            <span class="list-item-summary">${run.summary}</span>
+            <span class="list-item-meta"><span class="list-item-state">${run.unread ? '新消息 · ' : ''}${stateLabel(run.state)}</span><span>${run.time}</span></span>
+          </button>`;
+        }).join('') : '<div class="empty">这个分类里暂时没有事项。</div>';
+        categoryList.querySelectorAll('[data-run]').forEach((item) => item.addEventListener('click', () => {
+          const run = runs.find((entry) => entry.id === Number(item.dataset.run));
+          run.unread = false;
+          selectCategory(currentCategory, run);
+          categoryList.querySelector(`[data-run="${run.id}"]`).focus({ preventScroll: true });
+        }));
+      }
+
+      function selectCategory(category, run) {
+        currentCategory = category;
+        const runs = runsForCategory(category);
+        const selected = run ?? runs.find((entry) => entry.unread) ?? runs[0];
+        selectedRunId = selected?.id;
+        renderCategoryCounts();
+        renderCategoryList();
+        renderDetail(selected);
+      }
+
+      function renderDetail(run) {
+        if (!run) {
+          detailId.textContent = '';
+          detailBody.textContent = '这个分类里暂时没有事项。';
+          return;
+        }
+        detailId.textContent = `#${run.id}`;
+        const active = run.state === 'claimed';
+        const status = active ? '<span class="live-state">正在运行</span>' : `<span>${stateLabel(run.state)}</span>`;
+        detailBody.innerHTML = `
+          <div class="detail-kicker"><span>${run.subject} · ${run.time}</span>${status}</div>
+          <h3>${run.title ?? run.rule}</h3>
+          <p class="detail-lead">${run.summary}</p>
+          ${run.unread ? '<div class="detail-tags"><span class="tag accent">新消息</span></div>' : ''}
+          <div class="detail-grid">
+            <section aria-label="活动记录">
+              <h4>活动记录</h4>
+              <ol class="timeline" role="list">${run.events.map((event, index) => {
+                const [title, text] = event.split(' · ');
+                return `<li class="timeline-item"><span class="timeline-dot" aria-hidden="true"></span><div class="timeline-title">${title}<span class="timeline-time">${index === run.events.length - 1 ? run.time : ''}</span></div><p class="timeline-text">${text}</p></li>`;
+              }).join('')}</ol>
+            </section>
+            <section class="facts-block" aria-label="执行信息">
+              <h4>执行信息</h4>
+              <dl class="facts">
+                <div><dt>触发来源</dt><dd>${run.trigger}</dd></div>
+                <div><dt>命中规则</dt><dd>${run.rule}</dd></div>
+                <div><dt>执行 Agent</dt><dd>${run.agent}</dd></div>
+                <div><dt>最近一轮</dt><dd>第 ${run.round} 轮 · ${active ? '执行中' : '已结束'}</dd></div>
+              </dl>
+              <div class="next-step"><strong>下一步</strong><p>${run.next}</p></div>
+            </section>
+          </div>
+          ${active ? '<div class="detail-actions"><button class="btn btn-danger" id="stopRun" type="button">模拟停止这一轮</button></div>' : ''}`;
+        document.querySelector('#stopRun')?.addEventListener('click', () => {
+          run.state = 'stopped';
+          run.summary = '这一轮已停止，事项记录已保留。';
+          run.next = '这一轮不会继续执行。';
+          run.time = '刚刚';
+          run.events.push('本轮已停止 · 演示操作');
+          selectCategory('done', run);
+          categoryList.querySelector(`[data-run="${run.id}"]`).focus({ preventScroll: true });
+        });
+      }
+
+      categoryButtons.forEach((button) => button.addEventListener('click', () => selectCategory(button.dataset.category)));
+      let nextUpdate = 0;
+      const demoUpdates = [247, 246, 249];
+      document.querySelector('#simulateButton').addEventListener('click', () => {
+        const run = state.runs.find((entry) => entry.id === demoUpdates[nextUpdate++ % demoUpdates.length]);
+        run.unread = true;
+        run.time = '刚刚';
+        renderCategoryCounts();
+        const focused = categoryList.contains(document.activeElement) ? document.activeElement.dataset.run : null;
+        renderCategoryList();
+        if (focused) categoryList.querySelector(`[data-run="${focused}"]`)?.focus({ preventScroll: true });
+        if (selectedRunId === run.id) renderDetail(run);
+        showToast(`${categoryLabels[categoryForRun(run)]}有新消息：${run.title ?? run.rule}`);
+      });
+      selectCategory('attention');
+    </script>
+  </body>
+</html>

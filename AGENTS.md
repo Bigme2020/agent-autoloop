@@ -2,6 +2,11 @@
 
 先读 [docs/protocol.md](docs/protocol.md) 和 [架构图](docs/architecture.svg)：它们说明最终实现。
 
+## Agent skills
+
+- 用 `/to-spec` 等技能发布或读取规格、工单时，按[本地 Markdown 工单约定](docs/agents/issue-tracker.md)操作。
+- 用工程技能讨论领域术语或设计决策时，按[领域文档约定](docs/agents/domain.md)查阅术语表和相关 ADR。
+
 ## 原则
 
 - **内核只收、只分、只派、只记。** `kernel/` 不主动连接任何东西，不知道任何产品的名字。`tests/purity.test.ts` 守着这几条。新的产品、新的连接方式都是外面的插件。

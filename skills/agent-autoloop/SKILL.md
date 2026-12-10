@@ -98,7 +98,12 @@ Claude 主任务要委托 Codex 操作网页时，从 `examples/recipes/browser-
   "check": { "workflow": "check.yml", "job": "check" },
   "ship": { "workflow": "ship.yml" },
   "review": { "points": "AGENTS.md", "status": "agent-review", "xhigh": ["src/auth/*"] },
-  "health": { "url": "https://app.example/health", "field": "commit", "pattern": "(?P<sha>[0-9a-f]{40})", "require": { "ok": true } }
+  "health": {
+    "url": "https://app.example/health",
+    "field": "commit",
+    "pattern": "(?P<sha>[0-9a-f]{40})",
+    "require": { "ok": true }
+  }
 }
 ```
 
@@ -110,13 +115,32 @@ Claude 主任务要委托 Codex 操作网页时，从 `examples/recipes/browser-
 {
   "sources": { "github": { "name": "GitHub" } },
   "agents": {
-    "poll": { "name": "查看交付标签", "worker": "mac-mini", "use": "command", "command": ["node", "/绝对路径/agent-autoloop/plugins/delivery/poll.ts", "owner/app"] },
+    "poll": {
+      "name": "查看交付标签",
+      "worker": "mac-mini",
+      "use": "command",
+      "command": ["node", "/绝对路径/agent-autoloop/plugins/delivery/poll.ts", "owner/app"]
+    },
     "delivery": { "name": "交付", "worker": "mac-mini", "use": "delivery", "command": ["owner/app"], "timeout": 35 }
   },
   "channels": {},
   "rules": [
-    { "name": "查看待交付", "when": { "cron": "*/2 * * * *" }, "to": "poll", "cwd": "/已有的工作目录", "prompt": "查看项目交付标签", "emits": { "source": "github", "types": ["pull_request.labeled", "issues.labeled"] } },
-    { "name": "交付", "when": { "source": "github", "types": ["pull_request.*", "issues.labeled"] }, "to": "delivery", "cwd": "/已有的工作目录", "parallel": 2, "prompt": "按 main 的项目设置完成交付" }
+    {
+      "name": "查看待交付",
+      "when": { "cron": "*/2 * * * *" },
+      "to": "poll",
+      "cwd": "/已有的工作目录",
+      "prompt": "查看项目交付标签",
+      "emits": { "source": "github", "types": ["pull_request.labeled", "issues.labeled"] }
+    },
+    {
+      "name": "交付",
+      "when": { "source": "github", "types": ["pull_request.*", "issues.labeled"] },
+      "to": "delivery",
+      "cwd": "/已有的工作目录",
+      "parallel": 2,
+      "prompt": "按 main 的项目设置完成交付"
+    }
   ]
 }
 ```
