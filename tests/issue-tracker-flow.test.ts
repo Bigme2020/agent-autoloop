@@ -2420,6 +2420,12 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
         options: ["按工单", "按 PRD", "按设计稿", "继续讨论"],
       },
       {
+        key: "issue-material-conflict:scope",
+        title: "工单和设计稿的范围不一致",
+        text: "工单要求头像预览；设计稿包含购买入口。请决定本次范围。",
+        options: ["只做头像预览", "包含购买入口", "继续讨论"],
+      },
+      {
         key: "issue-confirm",
         title: "过早的完整约定",
         text: "范围：头像预览\n验收项：按工单要求显示头像\n待验项：无",
@@ -2478,6 +2484,10 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
     );
     assert.ok(conflictCard);
     assert.deepEqual(conflictCard.options, conflict.ask[0].options);
+    const scopeConflict = cardsAfterConflict.find(
+      (card: { title: string; state: string }) => card.title === conflict.ask[1].title && card.state === "open",
+    );
+    assert.ok(scopeConflict);
     const alignmentArgs = JSON.parse(readFileSync(piLog, "utf8").trim().split("\n")[0]);
     const prompt = alignmentArgs[alignmentArgs.indexOf("-p") + 1];
     assert.match(prompt, /逐项列出.*来源/);
@@ -2497,20 +2507,39 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
     });
     assert.deepEqual(readFileSync(launchLog, "utf8").trim().split("\n"), ["alignment"]);
 
-    writeFileSync(
-      alignmentOutput,
-      `裁定已纳入完整约定\n\n\`\`\`agent-autoloop\n${JSON.stringify({
-        ask: [
-          {
-            key: "issue-confirm",
-            title: "确认裁定后的需求",
-            text: "范围：头像预览\n验收项：按工单要求显示头像\n待验项：无",
-            options: ["确认整份约定", "继续讨论"],
-          },
-        ],
-      })}\n\`\`\``,
-    );
+    const agreementOutput = `裁定已纳入完整约定\n\n\`\`\`agent-autoloop\n${JSON.stringify({
+      ask: [
+        {
+          key: "issue-confirm",
+          title: "确认裁定后的需求",
+          text: "范围：头像预览\n验收项：按工单确认头像要求，并按设计稿限制范围\n待验项：无",
+          options: ["确认整份约定", "继续讨论"],
+        },
+      ],
+    })}\n\`\`\``;
+    writeFileSync(alignmentOutput, agreementOutput);
     await owner.answer(conflictCard.id, { choice: 0 });
+    for (let i = 0; i < 150; i++) {
+      await worker.tick();
+      if (worker.entries().length === 0) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    let stateAfterOneRuling = await owner.state();
+    assert.ok(!stateAfterOneRuling.cards.some((card: { title: string }) => card.title === "确认裁定后的需求"));
+    assert.ok(
+      stateAfterOneRuling.cards.some(
+        (card: { id: number; state: string }) => card.id === scopeConflict.id && card.state === "open",
+      ),
+    );
+    assert.deepEqual(readFileSync(launchLog, "utf8").trim().split("\n"), ["alignment", "alignment"]);
+    assert.deepEqual(
+      readdirSync(join(repo, ".git", "issue-tracker-workspaces", "agreements")).filter((name: string) =>
+        name.startsWith(`${createHash("sha256").update(id).digest("hex")}.`),
+      ),
+      [],
+    );
+    await owner.answer(scopeConflict.id, { choice: 0 });
+    writeFileSync(alignmentOutput, agreementOutput);
     let agreement;
     for (let i = 0; i < 150; i++) {
       await worker.tick();
@@ -2527,7 +2556,7 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
       readFileSync(join(repo, ".git", "issue-tracker-workspaces", `${digest}.materials.json`), "utf8"),
     );
     assert.equal(materials.tracker.item.titleDocumentUrl, next.titleDocumentUrl);
-    assert.deepEqual(readFileSync(launchLog, "utf8").trim().split("\n"), ["alignment", "alignment"]);
+    assert.deepEqual(readFileSync(launchLog, "utf8").trim().split("\n"), ["alignment", "alignment", "alignment"]);
     await owner.answer(agreement.id, { choice: 0 });
     let confirmation;
     for (let i = 0; i < 150; i++) {
@@ -2542,7 +2571,7 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
     assert.deepEqual(confirmation.options, ["确认前端设计开发", "继续讨论"]);
     assert.match(confirmation.text, /design:\/\/CONFLICT-1/);
     assert.match(confirmation.text, /fixture-revision/);
-    assert.deepEqual(readFileSync(launchLog, "utf8").trim().split("\n"), ["alignment", "alignment"]);
+    assert.deepEqual(readFileSync(launchLog, "utf8").trim().split("\n"), ["alignment", "alignment", "alignment"]);
     await owner.answer(confirmation.id, { choice: 0 });
     for (let i = 0; i < 150; i++) {
       await worker.tick();
@@ -2550,10 +2579,10 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
     const launches = readFileSync(launchLog, "utf8").trim().split("\n");
-    assert.deepEqual(launches, ["alignment", "alignment", "development"]);
+    assert.deepEqual(launches, ["alignment", "alignment", "alignment", "development"]);
     assert.equal(
       JSON.parse(readFileSync(join(home, "agreement.json"), "utf8")).text,
-      "范围：头像预览\n验收项：按工单要求显示头像\n待验项：无",
+      "范围：头像预览\n验收项：按工单确认头像要求，并按设计稿限制范围\n待验项：无",
     );
     assert.ok(existsSync(join(repo, ".git", "issue-tracker-workspaces", "agreements")));
   } finally {

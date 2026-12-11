@@ -814,6 +814,16 @@ try {
       throw new Error("Work item no longer eligible");
     }
     const digest = createHash("sha256").update(itemId).digest("hex");
+    const materialConflictsDir = join(stateDir, "material-conflicts");
+    const materialConflictsPath = join(materialConflictsDir, `${digest}.json`);
+    const previousMaterialConflicts = existsSync(materialConflictsPath)
+      ? JSON.parse(readFileSync(materialConflictsPath, "utf8"))
+      : [];
+    if (
+      !Array.isArray(previousMaterialConflicts) ||
+      previousMaterialConflicts.some((key: unknown) => typeof key !== "string")
+    )
+      throw new Error("Invalid unresolved material conflicts");
     const currentAgreementPath = join(stateDir, `${digest}.agreement-current.json`);
     const currentAgreement = existsSync(currentAgreementPath) ? readFileSync(currentAgreementPath, "utf8") : undefined;
     const replay = restoredIntentKey || existsSync(join(stateDir, "commit-intents", `${turnKey}.json`));
@@ -2175,14 +2185,35 @@ try {
       } else {
         const receipt = parsed.receipt ?? {};
         const asks = Array.isArray(receipt.ask) ? receipt.ask : [];
-        const hasUnresolvedMaterialConflict = asks.some(
-          (ask: unknown) =>
-            !!ask &&
-            typeof ask === "object" &&
-            "key" in ask &&
-            typeof ask.key === "string" &&
-            ask.key.startsWith("issue-material-conflict:"),
+        const answeredMaterialConflicts = new Set(
+          recovered.context.answers.flatMap(
+            (answer: { about?: unknown; choice?: unknown; options?: unknown; text?: unknown }) => {
+              if (typeof answer.about !== "string") return [];
+              const match = /\n(issue-material-conflict:[A-Za-z0-9._-]+)$/.exec(answer.about);
+              if (!match) return [];
+              const discussion =
+                Array.isArray(answer.options) &&
+                answer.options.at(-1) === "继续讨论" &&
+                answer.choice === answer.options.length - 1;
+              return discussion ? [] : [match[1]];
+            },
+          ),
         );
+        const unresolvedMaterialConflicts = [
+          ...new Set([
+            ...previousMaterialConflicts.filter((key: string) => !answeredMaterialConflicts.has(key)),
+            ...asks.flatMap((ask: unknown) =>
+              !!ask &&
+              typeof ask === "object" &&
+              "key" in ask &&
+              typeof ask.key === "string" &&
+              ask.key.startsWith("issue-material-conflict:")
+                ? [ask.key]
+                : [],
+            ),
+          ]),
+        ];
+        const hasUnresolvedMaterialConflict = unresolvedMaterialConflicts.length > 0;
         const normalized = asks
           .filter(
             (ask: unknown) =>
@@ -2226,6 +2257,9 @@ try {
                 !(typeof entry.key === "string" && entry.key.startsWith("issue-material-conflict:")))
                 ? { key: `issue-question:${turnKey}:${index}`, once: true }
                 : {}),
+              ...(typeof entry.key === "string" && entry.key.startsWith("issue-material-conflict:")
+                ? { once: true }
+                : {}),
               ...(entry.key === "issue-material" && typeof entry.text === "string"
                 ? {
                     text:
@@ -2234,11 +2268,22 @@ try {
                         : `${[...entry.text].slice(0, 3800).join("")}\n请到需求对齐标签页查看打开命令。`,
                   }
                 : {}),
-              about: `${reference}\n核对资料后继续需求对齐。`,
+              about:
+                typeof entry.key === "string" && entry.key.startsWith("issue-material-conflict:")
+                  ? `${reference}\n${entry.key}`
+                  : `${reference}\n核对资料后继续需求对齐。`,
             };
           });
+        mkdirSync(materialConflictsDir, { recursive: true, mode: 0o700 });
+        if (unresolvedMaterialConflicts.length) {
+          const temporary = `${materialConflictsPath}.${process.pid}.tmp`;
+          writeFileSync(temporary, JSON.stringify(unresolvedMaterialConflicts), { mode: 0o600 });
+          renameSync(temporary, materialConflictsPath);
+        } else {
+          rmSync(materialConflictsPath, { force: true });
+        }
         const finalReceipt = withPendingTimer(
-          `${parsed.outcome === "nothing" ? `没事可做：${parsed.summary}` : parsed.summary || "待你处理：请确认需求范围"}\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ...receipt, ...(normalized.length ? { ask: normalized } : {}) }).replace(/`/g, "\\u0060")}\n\`\`\`\n`,
+          `${parsed.outcome === "nothing" ? `没事可做：${parsed.summary}` : parsed.summary || "待你处理：请确认需求范围"}\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ...receipt, ...(asks.length ? { ask: normalized } : {}) }).replace(/`/g, "\\u0060")}\n\`\`\`\n`,
         );
         if (resultFrom(readMessage(finalReceipt), {}).problem) throw new Error("Invalid rewritten alignment receipt");
         if (normalized.length)
