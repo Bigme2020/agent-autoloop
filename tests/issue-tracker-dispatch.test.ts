@@ -1,20 +1,22 @@
-// Failure modes: a qualified item is emitted but never reaches a worker, or its coworker exclusions
-// and unassigned range are lost while crossing the real hub protocol.
+// Failure modes: a qualified item is emitted but never reaches a worker, its coworker exclusions or
+// unassigned range are lost in transit, or first-poll parent registration blocks later child dispatch.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
-import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { setup } from "./helpers.ts";
 import { hubClient } from "../protocol/client.ts";
 import { parseRules } from "../protocol/rules.ts";
 import type { WorkItem } from "../examples/recipes/issue-tracker/eligibility.ts";
+import { poll } from "../examples/recipes/issue-tracker/poll.ts";
+import { publishPending } from "../examples/recipes/issue-tracker/publish.ts";
 const home = setup("issue-dispatch");
 const command = join(home, "fake-agent.mjs");
 writeFileSync(
   command,
-  `import fs from 'node:fs'; fs.writeFileSync('claimed.json',fs.readFileSync(process.env.AGENT_AUTOLOOP_CONTEXT)); console.log('已领取');`,
+  `import fs from 'node:fs'; const context=fs.readFileSync(process.env.AGENT_AUTOLOOP_CONTEXT); fs.writeFileSync('claimed.json',context); fs.appendFileSync('received.ndjson',JSON.stringify(JSON.parse(context))+'\\n'); console.log('已领取');`,
 );
 const rules = {
   sources: { tracker: { name: "Tracker" } },
@@ -132,4 +134,143 @@ test("fake tracker to source endpoint to real worker carries exact scoped work",
     await worker.tick();
   }
   assert.equal(worker.entries().length, 0);
+});
+
+test("first-poll parent registration does not block a newly eligible child from reaching the worker", async () => {
+  const path = join(home, "parent-baseline-state.json");
+  rmSync(path, { force: true });
+  let parent = { ...root("me"), title: "Parent" };
+  let children: WorkItem[] = [];
+  const tracker = {
+    async search(offset: number) {
+      assert.equal(offset, 0);
+      return {
+        metadata: { page: { offset: 0, total: 1, nextOffset: null } },
+        data: { items: [parent], treeItems: [parent, ...children] },
+      };
+    },
+    async detail(id: string) {
+      const item = [parent, ...children].find((candidate) => candidate.id === id);
+      assert.ok(item);
+      return { data: item };
+    },
+  };
+  try {
+    const first = await poll(tracker, { categoryId: "avatar", memberId: "me" }, path);
+    assert.deepEqual(first.events, [], "initially eligible parent is registration-only");
+
+    parent = { ...parent, title: "Parent edited" };
+    children = [
+      {
+        ...parent,
+        id: "new-child",
+        parentId: "root",
+        type: "TASK",
+        title: "New child",
+        ownerId: "me",
+      },
+    ];
+    const next = await poll(tracker, { categoryId: "avatar", memberId: "me" }, path);
+    assert.deepEqual(
+      next.events.map((event) => event.subject),
+      ["new-child"],
+    );
+    const beforePublish = readFileSync(path, "utf8");
+    await publishPending(url, sourceKey, path);
+    writeFileSync(path, beforePublish);
+    await publishPending(url, sourceKey, path);
+    assert.deepEqual((await poll(tracker, { categoryId: "avatar", memberId: "me" }, path)).events, []);
+    rmSync(join(home, "claimed.json"), { force: true });
+    rmSync(join(home, "received.ndjson"), { force: true });
+    const client = hubClient(url, workerKey);
+    const worker = createWorker({ hub: client, name: "w1", wait: 0 });
+    await worker.tick();
+    for (let i = 0; i < 100 && !existsSync(join(home, "claimed.json")); i++)
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.ok(existsSync(join(home, "claimed.json")), "new child was not dispatched");
+    const context = JSON.parse(readFileSync(join(home, "claimed.json"), "utf8"));
+    assert.deepEqual(
+      context.events.map((item: { subject: string }) => item.subject),
+      ["new-child"],
+    );
+    for (let i = 0; i < 100 && worker.entries().length; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      await worker.tick();
+    }
+    assert.equal(worker.entries().length, 0, "receiver did not finish and settle the child run");
+    assert.equal(readFileSync(join(home, "received.ndjson"), "utf8").trim().split("\n").length, 1);
+    assert.equal((await client.work({ claim: "after-replay", wait: 0, running: [], capacity: true }))?.job, null);
+  } finally {
+    rmSync(path, { force: true });
+  }
+});
+
+test("a parent actually delivered to the worker continues to cover its overlapping child", async () => {
+  const path = join(home, "accepted-parent-state.json");
+  rmSync(path, { force: true });
+  let parent = { ...root("other"), id: "accepted-parent", rootId: "accepted-parent", title: "Parent" };
+  let childItem: WorkItem = {
+    ...parent,
+    id: "covered-child",
+    parentId: "accepted-parent",
+    type: "TASK",
+    title: "Covered child",
+    ownerId: null,
+  };
+  let children: WorkItem[] = [childItem];
+  const tracker = {
+    async search(offset: number) {
+      assert.equal(offset, 0);
+      return {
+        metadata: { page: { offset: 0, total: 1, nextOffset: null } },
+        data: { items: [parent], treeItems: [parent, ...children] },
+      };
+    },
+    async detail(id: string) {
+      const item = [parent, ...children].find((candidate) => candidate.id === id);
+      assert.ok(item);
+      return { data: item };
+    },
+  };
+  try {
+    assert.deepEqual((await poll(tracker, { categoryId: "avatar", memberId: "me" }, path)).events, []);
+    parent = { ...parent, ownerId: "me" };
+    assert.deepEqual(
+      (await poll(tracker, { categoryId: "avatar", memberId: "me" }, path)).events.map((event) => event.subject),
+      ["accepted-parent"],
+    );
+    await publishPending(url, sourceKey, path);
+    rmSync(join(home, "claimed.json"), { force: true });
+    rmSync(join(home, "received.ndjson"), { force: true });
+    const client = hubClient(url, workerKey);
+    const worker = createWorker({ hub: client, name: "w1", wait: 0 });
+    await worker.tick();
+    for (let i = 0; i < 100 && !existsSync(join(home, "claimed.json")); i++)
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.ok(existsSync(join(home, "claimed.json")), "accepted parent was not dispatched");
+    const context = JSON.parse(readFileSync(join(home, "claimed.json"), "utf8"));
+    assert.deepEqual(
+      context.events.map((event: { subject: string }) => event.subject),
+      ["accepted-parent"],
+    );
+
+    for (let i = 0; i < 100 && worker.entries().length; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      await worker.tick();
+    }
+    assert.equal(worker.entries().length, 0);
+    assert.equal(readFileSync(join(home, "received.ndjson"), "utf8").trim().split("\n").length, 1);
+    childItem = { ...childItem, ownerId: "me" };
+    children = [childItem];
+    assert.deepEqual((await poll(tracker, { categoryId: "avatar", memberId: "me" }, path)).events, []);
+    await publishPending(url, sourceKey, path);
+    await worker.tick();
+    assert.equal(readFileSync(join(home, "received.ndjson"), "utf8").trim().split("\n").length, 1);
+    assert.equal(
+      (await client.work({ claim: "covered-child-check", wait: 0, running: [], capacity: true }))?.job,
+      null,
+    );
+  } finally {
+    rmSync(path, { force: true });
+  }
 });
