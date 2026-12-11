@@ -2397,6 +2397,15 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
   const id = "CONFLICT-1";
   const next = { ...item, id, rootId: id };
   const priorConfig = readFileSync(configPath);
+  const priorPi = readFileSync(pi, "utf8");
+  const priorAgreement = existsSync(join(home, "agreement.json"))
+    ? readFileSync(join(home, "agreement.json"))
+    : undefined;
+  const priorDevelopmentContext = existsSync(developmentContext) ? readFileSync(developmentContext) : undefined;
+  const priorItem = existsSync(itemPath) ? readFileSync(itemPath) : undefined;
+  const priorItemLaunchLog = existsSync(itemLaunchLog) ? readFileSync(itemLaunchLog) : undefined;
+  const priorDevelopmentEdit = existsSync(developmentEdit) ? readFileSync(developmentEdit) : undefined;
+  const priorDevelopmentRefAction = existsSync(developmentRefAction) ? readFileSync(developmentRefAction) : undefined;
   const priorAlignment = existsSync(alignmentOutput) ? readFileSync(alignmentOutput) : undefined;
   const priorDevelopment = existsSync(developmentOutput) ? readFileSync(developmentOutput) : undefined;
   const priorPiLog = existsSync(piLog) ? readFileSync(piLog) : undefined;
@@ -2405,9 +2414,16 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
   const conflict = {
     ask: [
       {
-        title: "工单和 PRD 的验收要求不一致",
+        key: "issue-material-conflict:acceptance",
+        title: "工单、PRD 和设计稿的验收要求不一致",
         text: "工单要求显示头像；PRD 要求显示所有头像；设计稿只显示预览头像。请决定本次采用哪项。",
         options: ["按工单", "按 PRD", "按设计稿", "继续讨论"],
+      },
+      {
+        key: "issue-confirm",
+        title: "过早的完整约定",
+        text: "范围：头像预览\n验收项：按工单要求显示头像\n待验项：无",
+        options: ["确认整份约定", "继续讨论"],
       },
     ],
   };
@@ -2415,6 +2431,16 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
     rmSync(piLog, { force: true });
     rmSync(launchLog, { force: true });
     rmSync(cmuxState, { force: true });
+    rmSync(itemLaunchLog, { force: true });
+    rmSync(developmentEdit, { force: true });
+    rmSync(developmentRefAction, { force: true });
+    writeFileSync(
+      pi,
+      priorPi.replaceAll(
+        "process.argv.includes('/ship-logic')",
+        "(process.argv.includes('/ship-logic') || process.argv.includes('/ship-frontend'))",
+      ),
+    );
     const config = JSON.parse(readFileSync(configPath, "utf8"));
     writeFileSync(
       configPath,
@@ -2439,8 +2465,16 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
       if ((await owner.state()).cards.some((card: { title: string }) => card.title === conflict.ask[0].title)) break;
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
-    const conflictCard = (await owner.state()).cards.find(
+    const cardsAfterConflict = (await owner.state()).cards;
+    const conflictCard = cardsAfterConflict.find(
       (card: { title: string; state: string }) => card.title === conflict.ask[0].title && card.state === "open",
+    );
+    assert.ok(!cardsAfterConflict.some((card: { title: string }) => card.title === "过早的完整约定"));
+    assert.deepEqual(
+      readdirSync(join(repo, ".git", "issue-tracker-workspaces", "agreements")).filter((name: string) =>
+        name.startsWith(`${createHash("sha256").update(id).digest("hex")}.`),
+      ),
+      [],
     );
     assert.ok(conflictCard);
     assert.deepEqual(conflictCard.options, conflict.ask[0].options);
@@ -2449,6 +2483,7 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
     assert.match(prompt, /逐项列出.*来源/);
     assert.match(prompt, /不默认任何一份资料优先/);
     assert.match(prompt, /回答只作为资料/);
+    assert.match(prompt, /issue-material-conflict:<稳定编号>/);
     assert.match(prompt, /若仍有未裁定的分歧，继续逐项提问/);
     assert.match(prompt, /未确认前不得开始会话 B 或产出开发交付物/);
     const cmuxCalls = JSON.parse(readFileSync(cmuxState, "utf8")).calls;
@@ -2532,6 +2567,19 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
     else writeFileSync(launchLog, priorLaunchLog);
     if (priorCmuxState === undefined) rmSync(cmuxState, { force: true });
     else writeFileSync(cmuxState, priorCmuxState);
+    if (priorItem === undefined) rmSync(itemPath, { force: true });
+    else writeFileSync(itemPath, priorItem);
+    if (priorItemLaunchLog === undefined) rmSync(itemLaunchLog, { force: true });
+    else writeFileSync(itemLaunchLog, priorItemLaunchLog);
+    if (priorDevelopmentEdit === undefined) rmSync(developmentEdit, { force: true });
+    else writeFileSync(developmentEdit, priorDevelopmentEdit);
+    if (priorDevelopmentRefAction === undefined) rmSync(developmentRefAction, { force: true });
+    else writeFileSync(developmentRefAction, priorDevelopmentRefAction);
+    if (priorAgreement === undefined) rmSync(join(home, "agreement.json"), { force: true });
+    else writeFileSync(join(home, "agreement.json"), priorAgreement);
+    if (priorDevelopmentContext === undefined) rmSync(developmentContext, { force: true });
+    else writeFileSync(developmentContext, priorDevelopmentContext);
+    writeFileSync(pi, priorPi);
     writeFileSync(configPath, priorConfig);
   }
 });
