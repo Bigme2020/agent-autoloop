@@ -836,6 +836,7 @@ try {
           const route = routeFor(answer, itemId, true);
           if (!route) return true;
           return !(
+            previousMaterialConflicts.length > 0 ||
             ((route.kind === "development" || route.kind === "screenshot") &&
               currentAgreement &&
               currentAgreement !== route.hash) ||
@@ -2256,9 +2257,6 @@ try {
                 entry.key !== "issue-material" &&
                 !(typeof entry.key === "string" && entry.key.startsWith("issue-material-conflict:")))
                 ? { key: `issue-question:${turnKey}:${index}`, once: true }
-                : {}),
-              ...(typeof entry.key === "string" && entry.key.startsWith("issue-material-conflict:")
-                ? { once: true }
                 : {}),
               ...(entry.key === "issue-material" && typeof entry.text === "string"
                 ? {
