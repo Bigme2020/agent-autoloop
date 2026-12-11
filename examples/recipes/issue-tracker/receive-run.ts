@@ -32,7 +32,7 @@ import { resumeDispatch } from "./resume.ts";
 import { workspaceStateDir } from "./workspace.ts";
 import { lockWorkspace } from "./workspace-lock.ts";
 import { preflight, protectedWorkspace } from "./launcher-preflight.ts";
-import { publishProgress } from "./progress.ts";
+import { publishProgress, publishRealignmentProgress } from "./progress.ts";
 import { readableScreenshot } from "./screenshot.ts";
 import { materialsChanged } from "./material-comparison.ts";
 import { designEvidence, verifyDesign } from "./design-evidence.ts";
@@ -1239,7 +1239,14 @@ try {
           renameSync(temporary, currentAgreementPath);
         }
       }
-      publishProgress(stateDir, itemId, "agreement", `需求已确认\n${agreement.text}`, publish);
+      if (route.baseAgreement) {
+        const previousAgreement = JSON.parse(
+          readFileSync(join(agreementDir, `${digest}.${route.baseAgreement}.json`), "utf8"),
+        );
+        publishRealignmentProgress(stateDir, itemId, previousAgreement.text, agreement.text, publish);
+      } else {
+        publishProgress(stateDir, itemId, "agreement", `需求已确认\n${agreement.text}`, publish);
+      }
       const publishCommit = (commit: string) =>
         publishProgress(
           stateDir,

@@ -15,7 +15,7 @@ type Request = { id: string; key: string; content: string };
 export function publishProgress(
   stateDir: string,
   id: string,
-  milestone: "agreement" | "commit",
+  milestone: "agreement" | "commit" | `realignment:${string}`,
   content: string,
   publish: (request: Request) => void,
 ): void {
@@ -62,4 +62,35 @@ export function publishProgress(
       closeSync(dir);
     }
   }
+}
+
+function confirmedSections(text: string): Map<string, string> {
+  const sections = new Map<string, string>();
+  for (const line of text.split(/\r?\n/)) {
+    const match = /^(范围|验收项|待验项)[：:]\s*(.*)$/.exec(line.trim());
+    if (!match) continue;
+    sections.set(match[1], match[2].replace(/\s+/g, " ").trim());
+  }
+  return sections;
+}
+
+export function publishRealignmentProgress(
+  stateDir: string,
+  id: string,
+  previousText: string,
+  confirmedText: string,
+  publish: (request: Request) => void,
+): void {
+  const previous = confirmedSections(previousText);
+  const confirmed = confirmedSections(confirmedText);
+  const changes = ["范围", "验收项", "待验项"].flatMap((label) => {
+    const before = previous.get(label) ?? "未列明";
+    const after = confirmed.get(label) ?? "未列明";
+    return before === after ? [] : [`${label}变化：${before} → ${after}`];
+  });
+  if (!changes.length) return;
+  const revision = createHash("sha256")
+    .update(JSON.stringify([previousText, confirmedText]))
+    .digest("hex");
+  publishProgress(stateDir, id, `realignment:${revision}`, `需求已更新\n${changes.join("\n")}`, publish);
 }

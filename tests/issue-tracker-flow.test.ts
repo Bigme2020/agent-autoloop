@@ -82,7 +82,7 @@ writeFileSync(
 );
 writeFileSync(
   pi,
-  `#!${process.execPath}\nimport {readFileSync,appendFileSync,existsSync,writeFileSync,rmSync} from 'node:fs'; import extension from ${JSON.stringify(new URL("../examples/recipes/issue-tracker/receive-extension.ts", import.meta.url).href)}; if(!process.argv.includes('rpc')) {if(!process.argv.includes('/ship-logic') && JSON.parse(readFileSync(3,'utf8')).tracker.item.description!=='requirements') process.exit(8); appendFileSync(process.env.FAKE_PI_LOG,JSON.stringify(process.argv)+'\\n'); console.log(process.argv.includes('/ship-logic') ? process.env.FAKE_DEVELOPMENT_OUTPUT ?? '需要确认开发细节\\n\\n\\x60\\x60\\x60agent-autoloop\\n{"ask":[{"title":"开发问题","text":"请选择","options":["继续","稍后"]}]}\\n\\x60\\x60\\x60' : process.env.FAKE_PI_OUTPUT ?? '范围已整理\\n\\n\\x60\\x60\\x60agent-autoloop\\n{"ask":[{"title":"请确认","text":"核对范围","options":["继续","稍后"]}]}\\n\\x60\\x60\\x60'); } else {if(existsSync(${JSON.stringify(trackerDown)})) process.exit(7); const item=JSON.parse(readFileSync(process.env.FAKE_ITEM,'utf8')); let start; extension({events:{emit(_n,r){if(r.tool==='issue_tracker_publish_activity') { appendFileSync(${JSON.stringify(progressLog)},JSON.stringify(r.args)+'\\n'); const ledger=${JSON.stringify(join(home, "progress-ledger.json"))}; const entries=existsSync(ledger)?JSON.parse(readFileSync(ledger,'utf8')):{}; entries[r.args.metadata.idempotencyKey] ??= r.args; writeFileSync(ledger,JSON.stringify(entries)); const lost=${JSON.stringify(join(home, "lose-progress"))}; if(existsSync(lost) && r.args.data.activity.content.startsWith('本地提交：')) { rmSync(lost); r.result=Promise.resolve({ok:false,error:new Error('response lost')}); return; }} const rows=item.children ? [item,...item.children] : [item]; const offset=r.args.metadata?.page?.offset; const body=r.tool==='issue_tracker_search'?{metadata:{page:{offset,total:1,nextOffset:null}},data:{items:[item],treeItems:rows}}:{data:rows.find(row=>row.id===r.args.data.target.id)}; r.result=Promise.resolve({ok:true,result:{details:{mcpResult:{structuredContent:body}}}})}},on(_n,fn){start=fn}}); await start({}, {shutdown(){}});}`,
+  `#!${process.execPath}\nimport {readFileSync,appendFileSync,existsSync,writeFileSync,rmSync} from 'node:fs'; import extension from ${JSON.stringify(new URL("../examples/recipes/issue-tracker/receive-extension.ts", import.meta.url).href)}; if(!process.argv.includes('rpc')) {if(!process.argv.includes('/ship-logic') && JSON.parse(readFileSync(3,'utf8')).tracker.item.description!=='requirements') process.exit(8); appendFileSync(process.env.FAKE_PI_LOG,JSON.stringify(process.argv)+'\\n'); console.log(process.argv.includes('/ship-logic') ? process.env.FAKE_DEVELOPMENT_OUTPUT ?? '需要确认开发细节\\n\\n\\x60\\x60\\x60agent-autoloop\\n{"ask":[{"title":"开发问题","text":"请选择","options":["继续","稍后"]}]}\\n\\x60\\x60\\x60' : process.env.FAKE_PI_OUTPUT ?? '范围已整理\\n\\n\\x60\\x60\\x60agent-autoloop\\n{"ask":[{"title":"请确认","text":"核对范围","options":["继续","稍后"]}]}\\n\\x60\\x60\\x60'); } else {if(existsSync(${JSON.stringify(trackerDown)})) process.exit(7); const item=JSON.parse(readFileSync(process.env.FAKE_ITEM,'utf8')); let start; extension({events:{emit(_n,r){if(r.tool==='issue_tracker_publish_activity') { appendFileSync(${JSON.stringify(progressLog)},JSON.stringify(r.args)+'\\n'); const ledger=${JSON.stringify(join(home, "progress-ledger.json"))}; const entries=existsSync(ledger)?JSON.parse(readFileSync(ledger,'utf8')):{}; entries[r.args.metadata.idempotencyKey] ??= r.args; writeFileSync(ledger,JSON.stringify(entries)); const lost=${JSON.stringify(join(home, "lose-progress"))}; if(existsSync(lost) && ((readFileSync(lost,'utf8')==='commit' && r.args.data.activity.content.startsWith('本地提交：')) || (readFileSync(lost,'utf8')==='realignment' && r.args.data.activity.content.startsWith('需求已更新')))) { rmSync(lost); r.result=Promise.resolve({ok:false,error:new Error('response lost')}); return; }} const rows=item.children ? [item,...item.children] : [item]; const offset=r.args.metadata?.page?.offset; const body=r.tool==='issue_tracker_search'?{metadata:{page:{offset,total:1,nextOffset:null}},data:{items:[item],treeItems:rows}}:{data:rows.find(row=>row.id===r.args.data.target.id)}; r.result=Promise.resolve({ok:true,result:{details:{mcpResult:{structuredContent:body}}}})}},on(_n,fn){start=fn}}); await start({}, {shutdown(){}});}`,
   { mode: 0o700 },
 );
 writeFileSync(
@@ -546,6 +546,7 @@ for (const variant of ["normal", "snapshotless", "unbound", "child-owner", "chil
       }
       const updated = (await owner.state()).cards.find((c: { title: string }) => c.title === "确认变更后的需求");
       assert.ok(updated);
+      if (variant === "normal") writeFileSync(join(home, "lose-progress"), "realignment");
       if (variant === "unbound") {
         const confirmation = await chooseDesign(updated);
         const routes = join(repo, ".git", "issue-tracker-workspaces", "agreement-routes");
@@ -584,6 +585,26 @@ for (const variant of ["normal", "snapshotless", "unbound", "child-owner", "chil
       } else {
         await approveAgreement(updated);
       }
+      if (variant === "normal") {
+        let recovery;
+        for (let i = 0; i < 150; i++) {
+          await worker.tick();
+          recovery = (await owner.state()).cards.find(
+            (c: { title: string; state: string }) => c.title === "请核对工作项和访问权限" && c.state === "open",
+          );
+          if (recovery && worker.entries().length === 0) break;
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        assert.ok(recovery, "lost confirmed-realignment response should wait for authorization recovery");
+        const attempts = readFileSync(progressLog, "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line))
+          .filter((entry) => entry.data.target.id === id && entry.data.activity.content.startsWith("需求已更新"));
+        assert.equal(attempts.length, 1);
+        assert.match(attempts[0].data.activity.content, /范围变化：头像 → 头像和购买按钮/);
+        await owner.answer(recovery.id, { choice: 0 });
+      }
       for (let i = 0; i < 150; i++) {
         await worker.tick();
         if (
@@ -618,6 +639,23 @@ for (const variant of ["normal", "snapshotless", "unbound", "child-owner", "chil
       );
       assert.match(JSON.parse(readFileSync(join(home, "agreement.json"), "utf8")).text, /购买按钮/);
       assert.equal(readFileSync(join(worktree, "file"), "utf8"), "unfinished edit");
+      if (variant === "normal") {
+        const attempts = readFileSync(progressLog, "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line))
+          .filter((entry) => entry.data.target.id === id && entry.data.activity.content.startsWith("需求已更新"));
+        assert.equal(attempts.length, 2);
+        assert.deepEqual(attempts[0], attempts[1]);
+        const ledger: Record<string, { data: { target: { id: string }; activity: { content: string } } }> = JSON.parse(
+          readFileSync(join(home, "progress-ledger.json"), "utf8"),
+        );
+        const published = Object.values(ledger).filter(
+          (entry) => entry.data.target.id === id && entry.data.activity.content.startsWith("需求已更新"),
+        );
+        assert.equal(published.length, 1);
+        assert.equal(JSON.parse(readFileSync(itemPath, "utf8")).status, next.status);
+      }
     } finally {
       writeFileSync(pi, originalPi);
       writeFileSync(itemPath, JSON.stringify(item));
