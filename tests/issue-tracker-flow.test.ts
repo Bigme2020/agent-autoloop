@@ -1,4 +1,4 @@
-// Failure modes: operator reconciliation leaves a partial install permanently blocked or loses evidence; a design revision changes at the final pre-write check and leaves an intent that blocks realignment; a reopened unassigned terminal child allows partially installed commit recovery to alter the index or publish before scope is resolved; accepted parent scope changes are blocked before realignment or start duplicate child work; a snapshot-less frontend intent with stale screenshot evidence launches B, issues a new screenshot route, or completes a partially installed commit without approved material provenance; confirmed eligibility loss is mistaken for an access outage or replayed into new work; frontend selection can be forged or lost, or commit activity can bypass screenshot approval and actual installation; Git objects, refs or the real index are not hardened before the installed checkpoint; staged edits after an installed commit's lost writeback response are overwritten or block recovery; mixed and repeated wake-ups duplicate work or suppress unrelated questions; a completed claim loses wrapped pending timers; a pending bundle becomes unreachable after its claiming run expires while a late result remains valid; an old development answer restarts work after a newer agreement was accepted; distinct dispatches for one item lose recovery cards during an outage; a successful checked development result is rerun after a tracker outage; a failed development result is cached across hub retries; a cached receipt loses inputs merged into the same run; a claimed job loses its session or pending answers across separate outage turns and deferral; a fresh dispatch hides an agreement or development answer; batched dispatches are stranded or exceed the receipt timer limit; full receipts delay cancellation or moves of imminent timers; cached commit completions lack proof or use indirect HEAD refs.
+// Failure modes: operator reconciliation leaves a partial install permanently blocked or loses evidence; material conflicts prematurely start B before every ruling is included in an explicitly confirmed agreement; a design revision changes at the final pre-write check and leaves an intent that blocks realignment; a reopened unassigned terminal child allows partially installed commit recovery to alter the index or publish before scope is resolved; accepted parent scope changes are blocked before realignment or start duplicate child work; a snapshot-less frontend intent with stale screenshot evidence launches B, issues a new screenshot route, or completes a partially installed commit without approved material provenance; confirmed eligibility loss is mistaken for an access outage or replayed into new work; frontend selection can be forged or lost, or commit activity can bypass screenshot approval and actual installation; Git objects, refs or the real index are not hardened before the installed checkpoint; staged edits after an installed commit's lost writeback response are overwritten or block recovery; mixed and repeated wake-ups duplicate work or suppress unrelated questions; a completed claim loses wrapped pending timers; a pending bundle becomes unreachable after its claiming run expires while a late result remains valid; an old development answer restarts work after a newer agreement was accepted; distinct dispatches for one item lose recovery cards during an outage; a successful checked development result is rerun after a tracker outage; a failed development result is cached across hub retries; a cached receipt loses inputs merged into the same run; a claimed job loses its session or pending answers across separate outage turns and deferral; a fresh dispatch hides an agreement or development answer; batched dispatches are stranded or exceed the receipt timer limit; full receipts delay cancellation or moves of imminent timers; cached commit completions lack proof or use indirect HEAD refs.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
@@ -2353,6 +2353,149 @@ test("hub dispatch, answer and revalidation resume the same alignment session", 
   const cmuxCalls = JSON.parse(readFileSync(cmuxState, "utf8")).calls;
   assert.equal(cmuxCalls.filter((args: string[]) => args.includes("new-workspace")).length, 1);
   assert.ok(cmuxCalls.some((args: string[]) => args.includes("notify") && args.includes("surface-1")));
+});
+
+test("a material conflict pauses in A until the whole ruled agreement is explicitly confirmed", async () => {
+  const id = "CONFLICT-1";
+  const next = { ...item, id, rootId: id };
+  const priorConfig = readFileSync(configPath);
+  const priorAlignment = existsSync(alignmentOutput) ? readFileSync(alignmentOutput) : undefined;
+  const priorDevelopment = existsSync(developmentOutput) ? readFileSync(developmentOutput) : undefined;
+  const priorPiLog = existsSync(piLog) ? readFileSync(piLog) : undefined;
+  const priorLaunchLog = existsSync(launchLog) ? readFileSync(launchLog) : undefined;
+  const priorCmuxState = existsSync(cmuxState) ? readFileSync(cmuxState) : undefined;
+  const conflict = {
+    ask: [
+      {
+        title: "工单和 PRD 的验收要求不一致",
+        text: "工单要求显示头像；PRD 要求显示所有头像；设计稿只显示预览头像。请决定本次采用哪项。",
+        options: ["按工单", "按 PRD", "按设计稿", "继续讨论"],
+      },
+    ],
+  };
+  try {
+    rmSync(piLog, { force: true });
+    rmSync(launchLog, { force: true });
+    rmSync(cmuxState, { force: true });
+    const config = JSON.parse(readFileSync(configPath, "utf8"));
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        ...config,
+        frontendSkill: "/ship-frontend",
+        designReferences: { ...config.designReferences, [id]: `design://${id}` },
+        designVerifier: [process.execPath, "-e", "process.stdout.write('fixture-revision')", "--"],
+      }),
+    );
+    writeFileSync(itemPath, JSON.stringify(next));
+    writeFileSync(alignmentOutput, `发现资料分歧\n\n\`\`\`agent-autoloop\n${JSON.stringify(conflict)}\n\`\`\``);
+    await source.event({
+      id: "material-conflict",
+      type: "issue.ready",
+      subject: id,
+      summary: "ready",
+      detail: JSON.stringify({ id, title: next.title, excluded: [], unassigned: [] }),
+    });
+    for (let i = 0; i < 150; i++) {
+      await worker.tick();
+      if ((await owner.state()).cards.some((card: { title: string }) => card.title === conflict.ask[0].title)) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    const conflictCard = (await owner.state()).cards.find(
+      (card: { title: string; state: string }) => card.title === conflict.ask[0].title && card.state === "open",
+    );
+    assert.ok(conflictCard);
+    assert.deepEqual(conflictCard.options, conflict.ask[0].options);
+    const alignmentArgs = JSON.parse(readFileSync(piLog, "utf8").trim().split("\n")[0]);
+    const prompt = alignmentArgs[alignmentArgs.indexOf("-p") + 1];
+    assert.match(prompt, /逐项列出.*来源/);
+    assert.match(prompt, /不默认任何一份资料优先/);
+    assert.match(prompt, /回答只作为资料/);
+    assert.match(prompt, /若仍有未裁定的分歧，继续逐项提问/);
+    assert.match(prompt, /未确认前不得开始会话 B 或产出开发交付物/);
+    const cmuxCalls = JSON.parse(readFileSync(cmuxState, "utf8")).calls;
+    assert.ok(cmuxCalls.some((args: string[]) => args.includes("notify") && args.includes("surface-1")));
+    await source.event({
+      id: "material-conflict",
+      type: "issue.ready",
+      subject: id,
+      summary: "ready",
+      detail: JSON.stringify({ id, title: next.title, excluded: [], unassigned: [] }),
+    });
+    assert.deepEqual(readFileSync(launchLog, "utf8").trim().split("\n"), ["alignment"]);
+
+    writeFileSync(
+      alignmentOutput,
+      `裁定已纳入完整约定\n\n\`\`\`agent-autoloop\n${JSON.stringify({
+        ask: [
+          {
+            key: "issue-confirm",
+            title: "确认裁定后的需求",
+            text: "范围：头像预览\n验收项：按工单要求显示头像\n待验项：无",
+            options: ["确认整份约定", "继续讨论"],
+          },
+        ],
+      })}\n\`\`\``,
+    );
+    await owner.answer(conflictCard.id, { choice: 0 });
+    let agreement;
+    for (let i = 0; i < 150; i++) {
+      await worker.tick();
+      agreement = (await owner.state()).cards.find(
+        (card: { title: string; state: string }) => card.title === "确认裁定后的需求" && card.state === "open",
+      );
+      if (agreement && worker.entries().length === 0) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok(agreement);
+    assert.deepEqual(agreement.options, ["有设计稿", "没有设计稿", "继续讨论"]);
+    const digest = createHash("sha256").update(id).digest("hex");
+    const materials = JSON.parse(
+      readFileSync(join(repo, ".git", "issue-tracker-workspaces", `${digest}.materials.json`), "utf8"),
+    );
+    assert.equal(materials.tracker.item.titleDocumentUrl, next.titleDocumentUrl);
+    assert.deepEqual(readFileSync(launchLog, "utf8").trim().split("\n"), ["alignment", "alignment"]);
+    await owner.answer(agreement.id, { choice: 0 });
+    let confirmation;
+    for (let i = 0; i < 150; i++) {
+      await worker.tick();
+      confirmation = (await owner.state()).cards.find(
+        (card: { title: string; state: string }) => card.title === "确认裁定后的需求" && card.state === "open",
+      );
+      if (confirmation && confirmation.id !== agreement.id && worker.entries().length === 0) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok(confirmation);
+    assert.deepEqual(confirmation.options, ["确认前端设计开发", "继续讨论"]);
+    assert.match(confirmation.text, /design:\/\/CONFLICT-1/);
+    assert.match(confirmation.text, /fixture-revision/);
+    assert.deepEqual(readFileSync(launchLog, "utf8").trim().split("\n"), ["alignment", "alignment"]);
+    await owner.answer(confirmation.id, { choice: 0 });
+    for (let i = 0; i < 150; i++) {
+      await worker.tick();
+      if (readFileSync(launchLog, "utf8").includes("development") && worker.entries().length === 0) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    const launches = readFileSync(launchLog, "utf8").trim().split("\n");
+    assert.deepEqual(launches, ["alignment", "alignment", "development"]);
+    assert.equal(
+      JSON.parse(readFileSync(join(home, "agreement.json"), "utf8")).text,
+      "范围：头像预览\n验收项：按工单要求显示头像\n待验项：无",
+    );
+    assert.ok(existsSync(join(repo, ".git", "issue-tracker-workspaces", "agreements")));
+  } finally {
+    if (priorAlignment === undefined) rmSync(alignmentOutput, { force: true });
+    else writeFileSync(alignmentOutput, priorAlignment);
+    if (priorDevelopment === undefined) rmSync(developmentOutput, { force: true });
+    else writeFileSync(developmentOutput, priorDevelopment);
+    if (priorPiLog === undefined) rmSync(piLog, { force: true });
+    else writeFileSync(piLog, priorPiLog);
+    if (priorLaunchLog === undefined) rmSync(launchLog, { force: true });
+    else writeFileSync(launchLog, priorLaunchLog);
+    if (priorCmuxState === undefined) rmSync(cmuxState, { force: true });
+    else writeFileSync(cmuxState, priorCmuxState);
+    writeFileSync(configPath, priorConfig);
+  }
 });
 
 test("trusted frontend confirmation selects its skill and cannot create a commit", async () => {
