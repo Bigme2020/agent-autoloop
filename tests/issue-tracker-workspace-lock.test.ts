@@ -17,8 +17,10 @@ test("item lock releases after a receiver is killed", async () => {
       stdio: ["ignore", "pipe", "pipe"],
     });
     childClosed = new Promise<void>((resolve) => child!.once("close", () => resolve()));
+    const stdout = child.stdout;
+    assert.ok(stdout);
     await new Promise<void>((resolve, reject) => {
-      child!.stdout.once("data", () => resolve());
+      stdout.once("data", () => resolve());
       child!.once("error", reject);
       child!.once("exit", () => reject(new Error("child exited")));
     });
