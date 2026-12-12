@@ -32,6 +32,7 @@ import { resumeDispatch } from "./resume.ts";
 import { workspaceStateDir } from "./workspace.ts";
 import { lockWorkspace } from "./workspace-lock.ts";
 import { withStopFence } from "./stop-fence.ts";
+import { installCommitUnderStopFence } from "./commit-install-fence.ts";
 import { preflight, protectedWorkspace } from "./launcher-preflight.ts";
 import { publishProgress, publishRealignmentProgress } from "./progress.ts";
 import { readableScreenshot } from "./screenshot.ts";
@@ -1555,7 +1556,8 @@ try {
           }
         }
         if (existsSync(intentPath)) {
-          const intent = JSON.parse(readFileSync(intentPath, "utf8"));
+          const intentJournal = readFileSync(intentPath, "utf8");
+          const intent = JSON.parse(intentJournal);
           if (selected.mode === "frontend") {
             if (!approvedScreenshot || JSON.stringify(intent.screenshot) !== JSON.stringify(approvedScreenshot))
               throw new Error("Frontend screenshot approval required");
@@ -1666,10 +1668,20 @@ try {
               writeFileSync(temporary, JSON.stringify({ ...intent, installState: "attempted" }), { mode: 0o600 });
               renameSync(temporary, intentPath);
             }
-            refTransaction(current, current === intent.head ? intent.commit : undefined);
-            git("read-tree", intent.commit);
-            refTransaction(intent.commit);
-            markInstalled();
+            installCommitUnderStopFence({
+              stateDirectory: stateDir,
+              itemId,
+              head: intent.head,
+              commit: intent.commit,
+              journalUnchanged: () => readFileSync(intentPath, "utf8") === intentJournal,
+              currentRef: directRef,
+              advanceRef: (expected, next) => refTransaction(expected, next),
+              installIndex: () => {
+                git("read-tree", intent.commit);
+                refTransaction(intent.commit);
+                markInstalled();
+              },
+            });
           }
           publishCommit(intent.commit);
           refTransaction(intent.commit);
@@ -1977,15 +1989,22 @@ try {
                 verifyDesignBeforeInstall(true);
                 const installing = JSON.parse(readFileSync(intentPath, "utf8"));
                 const installingTemp = `${intentPath}.${process.pid}.tmp`;
-                writeFileSync(installingTemp, JSON.stringify({ ...installing, installState: "attempted" }), {
-                  mode: 0o600,
-                });
+                const installingJournal = JSON.stringify({ ...installing, installState: "attempted" });
+                writeFileSync(installingTemp, installingJournal, { mode: 0o600 });
                 renameSync(installingTemp, intentPath);
-                withStopFence(stateDir, itemId, () => {
-                  refTransaction(head, commit);
-                  realIndex("read-tree", commit);
-                  refTransaction(commit);
-                  markInstalled();
+                installCommitUnderStopFence({
+                  stateDirectory: stateDir,
+                  itemId,
+                  head,
+                  commit,
+                  journalUnchanged: () => readFileSync(intentPath, "utf8") === installingJournal,
+                  currentRef: directRef,
+                  advanceRef: (expected, next) => refTransaction(expected, next),
+                  installIndex: () => {
+                    realIndex("read-tree", commit);
+                    refTransaction(commit);
+                    markInstalled();
+                  },
                 });
                 publishCommit(commit);
                 refTransaction(commit);

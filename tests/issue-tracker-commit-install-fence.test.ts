@@ -1,0 +1,104 @@
+// Failure modes: stop wins after recovery's last eligibility read but before ref CAS; after a pre-stop CAS, stop blocks repair of the already-advanced ref's index.
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { installCommitUnderStopFence } from "../examples/recipes/issue-tracker/commit-install-fence.ts";
+import { stopFencePath } from "../examples/recipes/issue-tracker/stop-fence.ts";
+
+const itemId = "A-13";
+const head = "a".repeat(40);
+const commit = "b".repeat(40);
+
+test("a stop marker written after recovery eligibility read prevents a new ref move", () => {
+  const stateDirectory = mkdtempSync(join(tmpdir(), "issue-recovery-stop-"));
+  const calls: string[] = [];
+  try {
+    const marker = stopFencePath(stateDirectory, itemId);
+    writeFileSync(marker, "stop");
+    assert.throws(
+      () =>
+        installCommitUnderStopFence({
+          stateDirectory,
+          itemId,
+          markerPath: marker,
+          head,
+          commit,
+          journalUnchanged: () => true,
+          currentRef: () => head,
+          advanceRef: () => calls.push("advance"),
+          installIndex: () => calls.push("index"),
+        }),
+      /Invalid stopped commit repair/,
+    );
+    assert.deepEqual(calls, []);
+  } finally {
+    rmSync(stateDirectory, { recursive: true, force: true });
+  }
+});
+
+test("after-stop recovery repairs only the index for a validated pre-stop ref CAS", () => {
+  const stateDirectory = mkdtempSync(join(tmpdir(), "issue-partial-install-"));
+  const calls: string[] = [];
+  let ref = head;
+  let first = true;
+  try {
+    const marker = stopFencePath(stateDirectory, itemId);
+    assert.throws(
+      () =>
+        installCommitUnderStopFence({
+          stateDirectory,
+          itemId,
+          markerPath: marker,
+          head,
+          commit,
+          journalUnchanged: () => true,
+          currentRef: () => ref,
+          advanceRef: (expected, next) => {
+            assert.equal(expected, head);
+            ref = next;
+          },
+          installIndex: () => {
+            if (first) {
+              first = false;
+              throw new Error("simulated index failure after ref CAS");
+            }
+          },
+        }),
+      /simulated index failure/,
+    );
+    writeFileSync(marker, "stop");
+    installCommitUnderStopFence({
+      stateDirectory,
+      itemId,
+      markerPath: marker,
+      head,
+      commit,
+      journalUnchanged: () => true,
+      currentRef: () => ref,
+      advanceRef: () => calls.push("must-not-advance"),
+      installIndex: () => calls.push("repair-index"),
+    });
+    assert.equal(ref, commit);
+    assert.deepEqual(calls, ["repair-index"]);
+    assert.throws(
+      () =>
+        installCommitUnderStopFence({
+          stateDirectory,
+          itemId,
+          markerPath: marker,
+          head,
+          commit,
+          journalUnchanged: () => false,
+          currentRef: () => ref,
+          advanceRef: () => calls.push("must-not-advance"),
+          installIndex: () => calls.push("must-not-repair"),
+        }),
+      /Invalid stopped commit repair/,
+    );
+    assert.deepEqual(calls, ["repair-index"]);
+  } finally {
+    rmSync(stateDirectory, { recursive: true, force: true });
+  }
+});
