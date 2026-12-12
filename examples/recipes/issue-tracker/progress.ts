@@ -115,8 +115,13 @@ export function publishRealignmentProgress(
 export function retryPendingRealignmentProgress(
   stateDir: string,
   id: string,
+  occurrenceId: string,
   publish: (request: Request) => void,
 ): void {
+  const occurrence = createHash("sha256").update(occurrenceId).digest("hex");
+  const expectedKey = `issue-progress-${createHash("sha256")
+    .update(JSON.stringify([id, `realignment:${occurrence}`]))
+    .digest("hex")}`;
   const directory = join(stateDir, "progress");
   if (!existsSync(directory)) return;
   for (const name of readdirSync(directory)) {
@@ -127,7 +132,7 @@ export function retryPendingRealignmentProgress(
       state.checkpointKind !== "realignment" ||
       state.acknowledged !== false ||
       state.request?.id !== id ||
-      !/^issue-progress-[a-f0-9]{64}$/.test(state.request.key) ||
+      state.request.key !== expectedKey ||
       typeof state.request.content !== "string" ||
       !state.request.content.startsWith("需求已更新\n")
     )

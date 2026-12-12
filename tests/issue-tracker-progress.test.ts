@@ -1,7 +1,8 @@
 // Failure modes: milestone retries publish duplicate progress, target the wrong work item, acknowledge an error, or publish unconfirmed/no-op realignments.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { test } from "node:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { trackerFromEvents } from "../examples/recipes/issue-tracker/adapter.ts";
@@ -214,13 +215,49 @@ test("changed verified design retries only the persisted accepted realignment re
         acknowledged: false,
       }),
     );
-    retryPendingRealignmentProgress(dir, "child-1", acceptedRequest);
+    retryPendingRealignmentProgress(dir, "child-1", "card-accepted-A", acceptedRequest);
     assert.equal(calls.length, 2);
     assert.deepEqual(calls[1], original);
     assert.equal(writes.size, 1);
     assert.equal(writes.get(original.key), original.content);
     assert.doesNotMatch(original.content, /https:/);
     assert.match(original.content, /设计资料引用发生变化/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("realignment retry ignores another accepted card for the same item", () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-progress-"));
+  const calls: { id: string; key: string; content: string }[] = [];
+  try {
+    const occurrence = "card:accepted-A";
+    const key = `issue-progress-${createHash("sha256")
+      .update(JSON.stringify(["child-1", `realignment:${createHash("sha256").update(occurrence).digest("hex")}`]))
+      .digest("hex")}`;
+    mkdirSync(join(dir, "progress"), { recursive: true });
+    writeFileSync(
+      join(dir, "progress", `${"a".repeat(64)}.json`),
+      JSON.stringify({
+        request: { id: "child-1", key, content: "需求已更新\naccepted A" },
+        acknowledged: false,
+        checkpointKind: "realignment",
+      }),
+    );
+    const otherOccurrence = "card:unrelated";
+    const otherKey = `issue-progress-${createHash("sha256")
+      .update(JSON.stringify(["child-1", `realignment:${createHash("sha256").update(otherOccurrence).digest("hex")}`]))
+      .digest("hex")}`;
+    writeFileSync(
+      join(dir, "progress", `${"b".repeat(64)}.json`),
+      JSON.stringify({
+        request: { id: "child-1", key: otherKey, content: "需求已更新\nunrelated" },
+        acknowledged: false,
+        checkpointKind: "realignment",
+      }),
+    );
+    retryPendingRealignmentProgress(dir, "child-1", occurrence, (request) => calls.push(request));
+    assert.deepEqual(calls, [{ id: "child-1", key, content: "需求已更新\naccepted A" }]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

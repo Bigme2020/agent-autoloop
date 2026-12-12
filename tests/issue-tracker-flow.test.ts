@@ -396,6 +396,8 @@ for (const variant of ["normal", "snapshotless", "unbound", "child-owner", "chil
     const next = { ...item, id, rootId: id, ...(childVariant ? { children: [child] } : {}) };
     const title = "确认变更前的需求";
     const originalPi = readFileSync(pi, "utf8");
+    const originalConfig = readFileSync(configPath);
+    const originalItem = readFileSync(itemPath);
     writeFileSync(
       pi,
       originalPi.replace(
@@ -719,8 +721,10 @@ for (const variant of ["normal", "snapshotless", "unbound", "child-owner", "chil
       }
     } finally {
       writeFileSync(pi, originalPi);
-      writeFileSync(itemPath, JSON.stringify(item));
-      for (const path of [alignmentOutput, cmuxState, piLog, launchLog]) rmSync(path, { force: true });
+      writeFileSync(configPath, originalConfig);
+      writeFileSync(itemPath, originalItem);
+      for (const path of [alignmentOutput, cmuxState, piLog, launchLog, join(home, "lose-progress")])
+        rmSync(path, { force: true });
     }
   });
 

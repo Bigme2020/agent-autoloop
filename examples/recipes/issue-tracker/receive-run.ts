@@ -1070,7 +1070,16 @@ try {
       createHash("sha256").update(JSON.stringify(route.materials)).digest("hex") === routeAgreement.materialSnapshot
         ? routeAgreement.text
         : undefined;
-    if (route) retryPendingRealignmentProgress(stateDir, itemId, publish);
+    const acceptedAgreementCard =
+      route?.kind === "agreement" && authenticatedAgreement
+        ? recovered.context.answers.find(
+            (answer: { card?: unknown; about?: unknown }) =>
+              Number.isSafeInteger(answer.card) && JSON.stringify(routeFor(answer, itemId)) === JSON.stringify(route),
+          )
+        : undefined;
+    if (acceptedAgreementCard) {
+      retryPendingRealignmentProgress(stateDir, itemId, `card:${acceptedAgreementCard.card}`, publish);
+    }
     if (
       route &&
       !restoredIntentKey &&
