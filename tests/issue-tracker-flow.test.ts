@@ -10,6 +10,8 @@ import { setup } from "./helpers.ts";
 import { hubClient } from "../protocol/client.ts";
 import { readMessage, resultFrom } from "../worker/contract.ts";
 import { alignmentSession } from "../examples/recipes/issue-tracker/cmux.ts";
+import { publishRealignmentProgress } from "../examples/recipes/issue-tracker/progress.ts";
+import { resumeDispatch } from "../examples/recipes/issue-tracker/resume.ts";
 
 const home = setup("issue-receiver-flow");
 const repo = join(home, "hasaki");
@@ -3322,6 +3324,139 @@ test("design revision drift during partial installation holds Git state and asks
 
 test("frontend progress waits for exact screenshot approval and local installation, then replays only writeback", () =>
   screenshotRecovery("writeback"));
+
+test("distinct accepted agreements retry only their exact pending progress checkpoints before rejecting development", () => {
+  const next = { ...item, id: "ABC-211", rootId: "ABC-211" };
+  const stateDir = join(repo, ".git", "issue-tracker-workspaces");
+  const digest = createHash("sha256").update(next.id).digest("hex");
+  const materials = { id: next.id, treeVersion: 1, description: next.description };
+  const materialSnapshot = createHash("sha256").update(JSON.stringify(materials)).digest("hex");
+  const dispatch = resumeDispatch(
+    {
+      events: [
+        {
+          id: "two-accepted-agreements",
+          source: "issue-tracker",
+          type: "issue.ready",
+          detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
+        },
+      ],
+      answers: [],
+    },
+    join(stateDir, "dispatches"),
+  );
+  const agreementDir = join(stateDir, "agreements");
+  const routesDir = join(stateDir, "agreement-routes");
+  mkdirSync(agreementDir, { recursive: true });
+  mkdirSync(routesDir, { recursive: true });
+  const answers = ["A", "B"].map((label, index) => {
+    const agreement = {
+      title: `确认${label}方案`,
+      text: `范围：${label}\n验收项：${label} 验收\n待验项：无`,
+      materialSnapshot,
+    };
+    const hash = createHash("sha256").update(JSON.stringify(agreement)).digest("hex");
+    writeFileSync(join(agreementDir, `${digest}.${hash}.json`), JSON.stringify(agreement));
+    const token = createHash("sha256").update(`route-${label}`).digest("hex");
+    writeFileSync(
+      join(routesDir, `${token}.json`),
+      JSON.stringify({
+        kind: "agreement",
+        hash,
+        reference: dispatch.reference,
+        itemId: next.id,
+        session: alignmentSession(`development:${next.id}:${hash}`),
+        title: agreement.title,
+        options: [`确认${label}方案`, "继续讨论"],
+        materials,
+        baseAgreement: null,
+      }),
+    );
+    return {
+      card: 210 + index,
+      title: agreement.title,
+      options: [`确认${label}方案`, "继续讨论"],
+      choice: 0,
+      about: `${dispatch.reference}\nissue-route:${token}`,
+    };
+  });
+  const contextPath = join(home, "two-accepted-agreements-context.json");
+  const receiver = join(dirname(fileURLToPath(import.meta.url)), "../examples/recipes/issue-tracker/receive-run.ts");
+  const occurrences = ["card:210", "card:211", "card:unrelated"];
+  const confirmed = occurrences.map((occurrence) => ({
+    occurrence,
+    text: `范围：新${occurrence}\n验收项：新${occurrence}\n待验项：无`,
+  }));
+  const checkpointPath = (occurrence: string) => {
+    const occurrenceHash = createHash("sha256").update(occurrence).digest("hex");
+    const progressHash = createHash("sha256")
+      .update(JSON.stringify([next.id, `realignment:${occurrenceHash}`]))
+      .digest("hex");
+    return join(stateDir, "progress", `${progressHash}.json`);
+  };
+  const seedPendingCheckpoint = (entry: (typeof confirmed)[number]) => {
+    let attempted;
+    assert.throws(
+      () =>
+        publishRealignmentProgress(
+          stateDir,
+          next.id,
+          entry.occurrence,
+          "范围：旧\n验收项：旧\n待验项：无",
+          entry.text,
+          undefined,
+          undefined,
+          (request) => {
+            attempted = request;
+            throw new Error("fake Tracker recorded write but lost ACK");
+          },
+        ),
+      /lost ACK/,
+    );
+    const saved = JSON.parse(readFileSync(checkpointPath(entry.occurrence), "utf8"));
+    assert.deepEqual(saved, { request: attempted, acknowledged: false, checkpointKind: "realignment" });
+    return saved;
+  };
+  const [pendingA, pendingB, unrelatedBefore] = confirmed.map(seedPendingCheckpoint);
+  writeFileSync(itemPath, JSON.stringify(next));
+  writeFileSync(contextPath, JSON.stringify({ ...dispatch.context, answers, timers: [] }));
+  try {
+    const child = spawnSync(process.execPath, [receiver], {
+      cwd: repo,
+      env: { ...process.env, AGENT_AUTOLOOP_CONTEXT: contextPath, AGENT_AUTOLOOP_RUN: "921100" },
+      encoding: "utf8",
+    });
+    assert.equal(child.status, 0, child.stderr);
+    assert.match(
+      child.stderr,
+      /Multiple development agreements/,
+      "both authenticated routes must reach ambiguity rejection",
+    );
+    const writes = readFileSync(progressLog, "utf8")
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => {
+        const { metadata, data } = JSON.parse(line);
+        return { id: data.target.id, key: metadata.idempotencyKey, content: data.activity.content };
+      });
+    assert.deepEqual(writes, [pendingA.request, pendingB.request]);
+    for (const [entry, expected] of [
+      [confirmed[0], pendingA],
+      [confirmed[1], pendingB],
+    ] as const) {
+      assert.equal(writes.filter((write: { key: string }) => write.key === expected.request.key).length, 1);
+      assert.deepEqual(JSON.parse(readFileSync(checkpointPath(entry.occurrence), "utf8")), {
+        ...expected,
+        acknowledged: true,
+      });
+    }
+    assert.equal(readFileSync(checkpointPath("card:unrelated"), "utf8"), JSON.stringify(unrelatedBefore));
+  } finally {
+    writeFileSync(itemPath, JSON.stringify(item));
+    for (const path of [progressLog, cmuxState, piLog, launchLog]) rmSync(path, { force: true });
+  }
+});
 
 test("confirmation of the complete agreement starts an independent development session", async () => {
   const next = { ...item, id: "ABC-2", rootId: "ABC-2" };
