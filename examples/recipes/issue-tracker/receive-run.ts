@@ -824,6 +824,12 @@ try {
       previousMaterialConflicts.some((key: unknown) => typeof key !== "string")
     )
       throw new Error("Invalid unresolved material conflicts");
+    const conflictGenerationPath = join(stateDir, `${digest}.conflict-generation`);
+    const conflictGeneration = existsSync(conflictGenerationPath)
+      ? Number(readFileSync(conflictGenerationPath, "utf8"))
+      : 0;
+    if (!Number.isSafeInteger(conflictGeneration) || conflictGeneration < 0)
+      throw new Error("Invalid material conflict generation");
     const currentAgreementPath = join(stateDir, `${digest}.agreement-current.json`);
     const currentAgreement = existsSync(currentAgreementPath) ? readFileSync(currentAgreementPath, "utf8") : undefined;
     const replay = restoredIntentKey || existsSync(join(stateDir, "commit-intents", `${turnKey}.json`));
@@ -836,6 +842,8 @@ try {
           const route = routeFor(answer, itemId, true);
           if (!route) return true;
           return !(
+            ((route.kind === "design" || route.kind === "agreement") &&
+              (route.conflictGeneration ?? 0) !== conflictGeneration) ||
             previousMaterialConflicts.length > 0 ||
             ((route.kind === "development" || route.kind === "screenshot") &&
               currentAgreement &&
@@ -1058,6 +1066,9 @@ try {
           options,
           materials: kind === "design" ? result.materials : (route?.materials ?? result.materials),
           ...(kind === "design" ? { baseAgreement: currentAgreement ?? null } : {}),
+          ...(kind === "design" || kind === "agreement"
+            ? { conflictGeneration: route?.conflictGeneration ?? conflictGeneration }
+            : {}),
           ...(kind === "agreement" ? { baseAgreement: route?.baseAgreement ?? null } : {}),
           ...(kind === "agreement" && typeof config.frontendSkill === "string" && config.frontendSkill
             ? { frontendSkill: config.frontendSkill }
@@ -1215,6 +1226,13 @@ try {
               skill: selectedAnswer?.choice === 1 ? route.frontendSkill : config.developmentSkill,
             })
           : (route.binding ?? { mode: "logic", skill: config.developmentSkill });
+      if (previousMaterialConflicts.length > 0)
+        throw new Error("Material conflicts require adjudication before development");
+      if (
+        (route.conflictGeneration ?? 0) !== conflictGeneration &&
+        (route.kind === "design" || route.kind === "agreement")
+      )
+        throw new Error("Agreement predates material conflict adjudication");
       if (
         !selected ||
         !["logic", "frontend"].includes(selected.mode) ||
@@ -2190,7 +2208,7 @@ try {
           recovered.context.answers.flatMap(
             (answer: { about?: unknown; choice?: unknown; options?: unknown; text?: unknown }) => {
               if (typeof answer.about !== "string") return [];
-              const match = /\n(issue-material-conflict:[A-Za-z0-9._-]+)$/.exec(answer.about);
+              const match = /\n(issue-material-conflict:[^\n]+)$/.exec(answer.about);
               if (!match) return [];
               const discussion =
                 Array.isArray(answer.options) &&
@@ -2252,6 +2270,9 @@ try {
             }
             return {
               ...entry,
+              ...(typeof entry.key === "string" && entry.key.startsWith("issue-material-conflict:")
+                ? { once: false }
+                : {}),
               ...(entry.key === undefined ||
               (wakeKeys.length > 0 &&
                 entry.key !== "issue-material" &&
@@ -2274,6 +2295,11 @@ try {
           });
         mkdirSync(materialConflictsDir, { recursive: true, mode: 0o700 });
         if (unresolvedMaterialConflicts.length) {
+          if (unresolvedMaterialConflicts.some((key) => !previousMaterialConflicts.includes(key))) {
+            const generationTemp = `${conflictGenerationPath}.${process.pid}.tmp`;
+            writeFileSync(generationTemp, String(conflictGeneration + 1), { mode: 0o600 });
+            renameSync(generationTemp, conflictGenerationPath);
+          }
           const temporary = `${materialConflictsPath}.${process.pid}.tmp`;
           writeFileSync(temporary, JSON.stringify(unresolvedMaterialConflicts), { mode: 0o600 });
           renameSync(temporary, materialConflictsPath);
