@@ -1070,6 +1070,7 @@ try {
       createHash("sha256").update(JSON.stringify(route.materials)).digest("hex") === routeAgreement.materialSnapshot
         ? routeAgreement.text
         : undefined;
+    if (route) retryPendingRealignmentProgress(stateDir, itemId, publish);
     if (
       route &&
       !restoredIntentKey &&
@@ -1094,7 +1095,6 @@ try {
       verificationIntent &&
       typeof verificationIntent.commit === "string" &&
       verificationIntent.installed === verificationIntent.commit;
-    let designChangedRoute = false;
     if (route?.binding?.mode === "frontend") {
       const pending = verificationIntent;
       if (!pending || pending.installed !== pending.commit) {
@@ -1105,7 +1105,6 @@ try {
             throw new Error("Design changed during commit installation");
           if (!(error instanceof Error) || error.message !== "Design changed") throw error;
           rmSync(join(stateDir, `${digest}.screenshot-current.json`), { force: true });
-          designChangedRoute = route.kind === "agreement" && Boolean(route.baseAgreement);
           route = undefined;
         }
       }
@@ -1120,7 +1119,6 @@ try {
       result.path,
       protectedPaths,
     );
-    if (designChangedRoute) retryPendingRealignmentProgress(stateDir, itemId, publish);
     if (restoredIntentKey && !route) throw new Error("Missing commit intent agreement");
     if (route?.kind === "design") {
       const answer = recovered.context.answers.find(

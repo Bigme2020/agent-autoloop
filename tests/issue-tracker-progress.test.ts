@@ -210,7 +210,7 @@ test("changed verified design retries only the persisted accepted realignment re
     writeFileSync(
       join(dir, "progress", `${"f".repeat(64)}.json`),
       JSON.stringify({
-        request: { id: "child-1", key: `issue-progress-${"f".repeat(64)}`, content: "需求已更新\\nlegacy B" },
+        request: { id: "child-1", key: `issue-progress-${"f".repeat(64)}`, content: "需求已更新\nlegacy B" },
         acknowledged: false,
       }),
     );

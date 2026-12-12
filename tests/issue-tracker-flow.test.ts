@@ -546,7 +546,11 @@ for (const variant of ["normal", "snapshotless", "unbound", "child-owner", "chil
       }
       const updated = (await owner.state()).cards.find((c: { title: string }) => c.title === "确认变更后的需求");
       assert.ok(updated);
-      if (variant === "normal") writeFileSync(join(home, "lose-progress"), "realignment");
+      if (variant === "normal") {
+        const currentConfig = JSON.parse(readFileSync(configPath, "utf8"));
+        writeFileSync(configPath, JSON.stringify({ ...currentConfig, frontendSkill: "/ship-logic-frontend" }));
+        writeFileSync(join(home, "lose-progress"), "realignment");
+      }
       if (variant === "unbound") {
         const confirmation = await chooseDesign(updated);
         const routes = join(repo, ".git", "issue-tracker-workspaces", "agreement-routes");
@@ -583,7 +587,8 @@ for (const variant of ["normal", "snapshotless", "unbound", "child-owner", "chil
         assert.equal(readFileSync(join(worktree, "file"), "utf8"), "unfinished edit");
         await approveAgreement(fresh);
       } else {
-        await approveAgreement(updated);
+        if (variant === "normal") await approveAgreement(updated, true, undefined, "revision-1");
+        else await approveAgreement(updated);
       }
       if (variant === "normal") {
         let recovery;
@@ -603,7 +608,63 @@ for (const variant of ["normal", "snapshotless", "unbound", "child-owner", "chil
           .filter((entry) => entry.data.target.id === id && entry.data.activity.content.startsWith("需求已更新"));
         assert.equal(attempts.length, 1);
         assert.match(attempts[0].data.activity.content, /范围变化：头像 → 头像和购买按钮/);
+        writeFileSync(itemPath, JSON.stringify({ ...next, description: "requirements: recovery drift" }));
+        const currentConfig = JSON.parse(readFileSync(configPath, "utf8"));
+        writeFileSync(
+          configPath,
+          JSON.stringify({
+            ...currentConfig,
+            designVerifier: [process.execPath, "-e", "process.stdout.write('revision-2')", "--"],
+          }),
+        );
+        const beforeRetryLaunches = readFileSync(launchLog, "utf8");
+        const beforeRetryHead = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
         await owner.answer(recovery.id, { choice: 0 });
+        for (let i = 0; i < 150; i++) {
+          await worker.tick();
+          if (
+            (await owner.state()).cards.some(
+              (c: { title: string; state: string }) => c.title === "请核对工作项和访问权限" && c.state === "open",
+            ) &&
+            worker.entries().length === 0
+          )
+            break;
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        const replayAttempts = readFileSync(progressLog, "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line))
+          .filter((entry) => entry.data.target.id === id && entry.data.activity.content.startsWith("需求已更新"));
+        assert.equal(replayAttempts.length, 2);
+        assert.deepEqual(
+          replayAttempts[1],
+          replayAttempts[0],
+          "receiver must retry identical request after both material and design drift",
+        );
+        const ledger: Record<string, unknown> = JSON.parse(readFileSync(join(home, "progress-ledger.json"), "utf8"));
+        assert.equal(
+          Object.values(ledger).filter(
+            (entry: any) => entry.data.target.id === id && entry.data.activity.content.startsWith("需求已更新"),
+          ).length,
+          1,
+        );
+        assert.equal(
+          readFileSync(launchLog, "utf8")
+            .split("\n")
+            .filter((phase) => phase === "development").length,
+          beforeRetryLaunches.split("\n").filter((phase) => phase === "development").length,
+          "recovery drift must not launch stale B",
+        );
+        assert.equal(
+          execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(),
+          beforeRetryHead,
+        );
+        assert.equal(
+          execFileSync("git", ["status", "--porcelain"], { cwd: worktree, encoding: "utf8" }).trim(),
+          "M file",
+        );
+        return;
       }
       for (let i = 0; i < 150; i++) {
         await worker.tick();
