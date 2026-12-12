@@ -2458,6 +2458,45 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
       }),
     );
     writeFileSync(itemPath, JSON.stringify(next));
+    writeFileSync(
+      alignmentOutput,
+      `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({
+        ask: [
+          {
+            key: "issue-confirm",
+            title: "冲突前确认",
+            text: "范围：头像预览\n验收项：按工单要求显示头像\n待验项：无",
+            options: ["确认整份约定", "继续讨论"],
+          },
+        ],
+      })}\n\`\`\``,
+    );
+    await source.event({
+      id: "pre-conflict-agreement",
+      type: "issue.ready",
+      subject: id,
+      summary: "ready",
+      detail: JSON.stringify({ id, title: next.title, excluded: [], unassigned: [] }),
+    });
+    let preConflictConfirmation;
+    for (let i = 0; i < 150; i++) {
+      await worker.tick();
+      const card = (await owner.state()).cards.find(
+        (entry: { title: string; state: string }) => entry.title === "冲突前确认" && entry.state === "open",
+      );
+      if (card && worker.entries().length === 0) {
+        preConflictConfirmation = card;
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok(preConflictConfirmation);
+    preConflictConfirmation = await chooseDesign(preConflictConfirmation, true);
+    rmSync(launchLog, { force: true });
+    rmSync(piLog, { force: true });
+    const digest = createHash("sha256").update(id).digest("hex");
+    const agreementsDir = join(repo, ".git", "issue-tracker-workspaces", "agreements");
+    const preConflictAgreements = readdirSync(agreementsDir).filter((name: string) => name.startsWith(`${digest}.`));
     writeFileSync(alignmentOutput, `发现资料分歧\n\n\`\`\`agent-autoloop\n${JSON.stringify(conflict)}\n\`\`\``);
     await source.event({
       id: "material-conflict",
@@ -2477,10 +2516,8 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
     );
     assert.ok(!cardsAfterConflict.some((card: { title: string }) => card.title === "过早的完整约定"));
     assert.deepEqual(
-      readdirSync(join(repo, ".git", "issue-tracker-workspaces", "agreements")).filter((name: string) =>
-        name.startsWith(`${createHash("sha256").update(id).digest("hex")}.`),
-      ),
-      [],
+      readdirSync(agreementsDir).filter((name: string) => name.startsWith(`${digest}.`)),
+      preConflictAgreements,
     );
     assert.ok(conflictCard);
     assert.deepEqual(conflictCard.options, conflict.ask[0].options);
@@ -2567,10 +2604,8 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
     );
     assert.deepEqual(readFileSync(launchLog, "utf8").trim().split("\n"), ["alignment", "alignment", "alignment"]);
     assert.deepEqual(
-      readdirSync(join(repo, ".git", "issue-tracker-workspaces", "agreements")).filter((name: string) =>
-        name.startsWith(`${createHash("sha256").update(id).digest("hex")}.`),
-      ),
-      [],
+      readdirSync(agreementsDir).filter((name: string) => name.startsWith(`${digest}.`)),
+      preConflictAgreements,
     );
     await owner.answer(scopeConflict.id, { choice: 0 });
     writeFileSync(alignmentOutput, agreementOutput);
@@ -2585,7 +2620,6 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
     }
     assert.ok(agreement);
     assert.deepEqual(agreement.options, ["有设计稿", "没有设计稿", "继续讨论"]);
-    const digest = createHash("sha256").update(id).digest("hex");
     const materials = JSON.parse(
       readFileSync(join(repo, ".git", "issue-tracker-workspaces", `${digest}.materials.json`), "utf8"),
     );
@@ -2616,6 +2650,26 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
       "alignment",
       "alignment",
     ]);
+    const staleAgreementPath = join(repo, ".git", "issue-tracker-workspaces", `${digest}.agreement-current.json`);
+    const agreementBeforeStaleAnswer = existsSync(staleAgreementPath)
+      ? readFileSync(staleAgreementPath, "utf8")
+      : undefined;
+    await owner.answer(preConflictConfirmation.id, { choice: 0 });
+    for (let i = 0; i < 150; i++) {
+      await worker.tick();
+      if (worker.entries().length === 0) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.deepEqual(readFileSync(launchLog, "utf8").trim().split("\n"), [
+      "alignment",
+      "alignment",
+      "alignment",
+      "alignment",
+    ]);
+    assert.equal(
+      existsSync(staleAgreementPath) ? readFileSync(staleAgreementPath, "utf8") : undefined,
+      agreementBeforeStaleAnswer,
+    );
     await owner.answer(confirmation.id, { choice: 0 });
     for (let i = 0; i < 150; i++) {
       await worker.tick();
@@ -5470,7 +5524,7 @@ test("tracker recovery resumes development with the original answer and session"
   rmSync(alignmentOutput);
 });
 
-test("an old development answer cannot reopen work after a newer agreement is accepted", async () => {
+test("an old development continuation cannot resume after material-conflict generation advances", async () => {
   const next = { ...item, id: "STALE-ANSWER-199", rootId: "STALE-ANSWER-199" };
   const developments = () =>
     readFileSync(itemLaunchLog, "utf8")
@@ -5512,21 +5566,16 @@ test("an old development answer cannot reopen work after a newer agreement is ac
     await send("stale-first");
     await approveAgreement(await waitCard("旧约定"));
     const oldQuestion = await waitCard("旧开发问题");
-    writeFileSync(alignmentOutput, proposal("新约定", "范围：新\n验收项：新\n待验项：无"));
-    await send("stale-second");
-    await approveAgreement(await waitCard("新约定"));
-    await waitCard("旧开发问题");
-    for (let i = 0; i < 150; i++) {
-      await worker.tick();
-      if (developments().length === 2 && worker.entries().length === 0) break;
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    }
-    const before = developments().length;
     const stateDir = join(repo, ".git", "issue-tracker-workspaces");
     const digest = createHash("sha256").update(next.id).digest("hex");
+    const generation = join(stateDir, `${digest}.conflict-generation`);
+    const agreement = join(stateDir, `${digest}.agreement-current.json`);
     const binding = join(stateDir, `${digest}.development-current.json`);
-    assert.equal(before, 2);
-    const currentBinding = readFileSync(binding, "utf8");
+    const oldAgreement = readFileSync(agreement, "utf8");
+    const oldBinding = readFileSync(binding, "utf8");
+    const before = developments().length;
+    assert.equal(before, 1);
+    writeFileSync(generation, "1");
     await owner.answer(oldQuestion.id, { choice: 0 });
     for (let i = 0; i < 150; i++) {
       await worker.tick();
@@ -5540,7 +5589,8 @@ test("an old development answer cannot reopen work after a newer agreement is ac
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
     assert.equal(developments().length, before);
-    assert.equal(readFileSync(binding, "utf8"), currentBinding);
+    assert.equal(readFileSync(binding, "utf8"), oldBinding);
+    assert.equal(readFileSync(agreement, "utf8"), oldAgreement);
   } finally {
     writeFileSync(itemPath, JSON.stringify(item));
     for (const path of [alignmentOutput, developmentOutput, cmuxState, piLog, launchLog]) rmSync(path, { force: true });

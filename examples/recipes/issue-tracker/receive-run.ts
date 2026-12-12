@@ -842,8 +842,7 @@ try {
           const route = routeFor(answer, itemId, true);
           if (!route) return true;
           return !(
-            ((route.kind === "design" || route.kind === "agreement") &&
-              (route.conflictGeneration ?? 0) !== conflictGeneration) ||
+            (route.conflictGeneration ?? 0) !== conflictGeneration ||
             previousMaterialConflicts.length > 0 ||
             ((route.kind === "development" || route.kind === "screenshot") &&
               currentAgreement &&
@@ -1066,9 +1065,7 @@ try {
           options,
           materials: kind === "design" ? result.materials : (route?.materials ?? result.materials),
           ...(kind === "design" ? { baseAgreement: currentAgreement ?? null } : {}),
-          ...(kind === "design" || kind === "agreement"
-            ? { conflictGeneration: route?.conflictGeneration ?? conflictGeneration }
-            : {}),
+          conflictGeneration: route?.conflictGeneration ?? conflictGeneration,
           ...(kind === "agreement" ? { baseAgreement: route?.baseAgreement ?? null } : {}),
           ...(kind === "agreement" && typeof config.frontendSkill === "string" && config.frontendSkill
             ? { frontendSkill: config.frontendSkill }
@@ -1228,10 +1225,7 @@ try {
           : (route.binding ?? { mode: "logic", skill: config.developmentSkill });
       if (previousMaterialConflicts.length > 0)
         throw new Error("Material conflicts require adjudication before development");
-      if (
-        (route.conflictGeneration ?? 0) !== conflictGeneration &&
-        (route.kind === "design" || route.kind === "agreement")
-      )
+      if ((route.conflictGeneration ?? 0) !== conflictGeneration && !installedProof)
         throw new Error("Agreement predates material conflict adjudication");
       if (
         !selected ||
@@ -1677,6 +1671,8 @@ try {
           if (intent.installed === intent.commit) {
             if (current !== intent.commit) throw new Error("Task ref changed");
           } else {
+            if ((route?.conflictGeneration ?? 0) !== conflictGeneration)
+              throw new Error("Development agreement is no longer current");
             if (current === intent.head) {
               workspace("read-tree", intent.head);
               workspace("add", "-A");
