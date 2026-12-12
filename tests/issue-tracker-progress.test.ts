@@ -1,11 +1,15 @@
 // Failure modes: milestone retries publish duplicate progress, target the wrong work item, acknowledge an error, or publish unconfirmed/no-op realignments.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { trackerFromEvents } from "../examples/recipes/issue-tracker/adapter.ts";
-import { publishProgress, publishRealignmentProgress } from "../examples/recipes/issue-tracker/progress.ts";
+import {
+  publishProgress,
+  publishRealignmentProgress,
+  retryPendingRealignmentProgress,
+} from "../examples/recipes/issue-tracker/progress.ts";
 
 test("tracker progress uses the supplied item and stable idempotency key", async () => {
   const calls: unknown[] = [];
@@ -122,6 +126,29 @@ test("realignment retry reuses its confirmed request and a later revision has a 
   }
 });
 
+test("reference-only changes are named without publishing references or credentials", () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-progress-"));
+  const calls: { id: string; key: string; content: string }[] = [];
+  try {
+    const text = "范围：头像\n验收项：显示头像\n待验项：真机";
+    publishRealignmentProgress(
+      dir,
+      "child-1",
+      "card-reference",
+      text,
+      text,
+      { reference: "https://old:secret@example.invalid/design", revision: "v1" },
+      { reference: "https://new:credential@example.invalid/design", revision: "v1" },
+      (request) => calls.push(request),
+    );
+    assert.equal(calls.length, 1);
+    assert.match(calls[0].content, /设计资料引用发生变化/);
+    assert.doesNotMatch(calls[0].content, /https:|secret|credential|example\.invalid/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("confirmed design binding changes publish even when scope text is identical", () => {
   const dir = mkdtempSync(join(tmpdir(), "issue-progress-"));
   const calls: { id: string; key: string; content: string }[] = [];
@@ -149,7 +176,51 @@ test("confirmed design binding changes publish even when scope text is identical
       publish,
     );
     assert.equal(calls.length, 1);
-    assert.match(calls[0].content, /设计绑定变化：v1 → v2/);
+    assert.match(calls[0].content, /设计版本变化：v1 → v2/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("changed verified design retries only the persisted accepted realignment request", () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-progress-"));
+  const writes = new Map<string, string>();
+  const calls: { id: string; key: string; content: string }[] = [];
+  try {
+    const text = "范围：头像\n验收项：显示头像\n待验项：真机";
+    const acceptedReference = "https://design.invalid/accepted";
+    const acceptedRequest = (request: { id: string; key: string; content: string }) => {
+      calls.push(request);
+      writes.set(request.key, request.content);
+      if (calls.length === 1) throw new Error("response lost");
+    };
+    assert.throws(() =>
+      publishRealignmentProgress(
+        dir,
+        "child-1",
+        "card-accepted-A",
+        text,
+        text,
+        { reference: acceptedReference, revision: "v1" },
+        { reference: "https://design.invalid/advanced", revision: "v2" },
+        acceptedRequest,
+      ),
+    );
+    const original = calls[0];
+    writeFileSync(
+      join(dir, "progress", `${"f".repeat(64)}.json`),
+      JSON.stringify({
+        request: { id: "child-1", key: `issue-progress-${"f".repeat(64)}`, content: "需求已更新\\nlegacy B" },
+        acknowledged: false,
+      }),
+    );
+    retryPendingRealignmentProgress(dir, "child-1", acceptedRequest);
+    assert.equal(calls.length, 2);
+    assert.deepEqual(calls[1], original);
+    assert.equal(writes.size, 1);
+    assert.equal(writes.get(original.key), original.content);
+    assert.doesNotMatch(original.content, /https:/);
+    assert.match(original.content, /设计资料引用发生变化/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

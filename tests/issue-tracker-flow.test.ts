@@ -2955,7 +2955,10 @@ async function screenshotRecovery(
       assert.notEqual(fresh.id, replacement.id);
       assert.equal(localGit("rev-parse", "HEAD"), before);
       assert.equal(localGit("write-tree"), index);
-      assertAgreementOnly();
+      const writes = activities();
+      assert.equal(writes.length, 2);
+      assert.match(writes[1].data.activity.content, /设计版本变化：fixture-revision → fixture-revision-2/);
+      assert.notEqual(writes[0].metadata.idempotencyKey, writes[1].metadata.idempotencyKey);
       return;
     }
     writeFileSync(checkAction, JSON.stringify({ path: trackerDown, value: "down" }));
@@ -3045,7 +3048,10 @@ async function screenshotRecovery(
         await approveAgreement(renewed, true, undefined, "fixture-revision-2");
         const fresh = await waitCard("验收截图");
         assert.notEqual(fresh.id, replacement.id);
-        assertAgreementOnly();
+        const writes = activities();
+        assert.equal(writes.length, 2);
+        assert.match(writes[1].data.activity.content, /设计版本变化：fixture-revision → fixture-revision-2/);
+        assert.notEqual(writes[0].metadata.idempotencyKey, writes[1].metadata.idempotencyKey);
         return;
       }
       if (installState === "legacy-partial") {

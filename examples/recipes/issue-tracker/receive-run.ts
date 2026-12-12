@@ -32,7 +32,7 @@ import { resumeDispatch } from "./resume.ts";
 import { workspaceStateDir } from "./workspace.ts";
 import { lockWorkspace } from "./workspace-lock.ts";
 import { preflight, protectedWorkspace } from "./launcher-preflight.ts";
-import { publishProgress, publishRealignmentProgress } from "./progress.ts";
+import { publishProgress, publishRealignmentProgress, retryPendingRealignmentProgress } from "./progress.ts";
 import { readableScreenshot } from "./screenshot.ts";
 import { materialsChanged } from "./material-comparison.ts";
 import { designEvidence, verifyDesign } from "./design-evidence.ts";
@@ -1094,6 +1094,7 @@ try {
       verificationIntent &&
       typeof verificationIntent.commit === "string" &&
       verificationIntent.installed === verificationIntent.commit;
+    let designChangedRoute = false;
     if (route?.binding?.mode === "frontend") {
       const pending = verificationIntent;
       if (!pending || pending.installed !== pending.commit) {
@@ -1104,6 +1105,7 @@ try {
             throw new Error("Design changed during commit installation");
           if (!(error instanceof Error) || error.message !== "Design changed") throw error;
           rmSync(join(stateDir, `${digest}.screenshot-current.json`), { force: true });
+          designChangedRoute = route.kind === "agreement" && Boolean(route.baseAgreement);
           route = undefined;
         }
       }
@@ -1118,6 +1120,7 @@ try {
       result.path,
       protectedPaths,
     );
+    if (designChangedRoute) retryPendingRealignmentProgress(stateDir, itemId, publish);
     if (restoredIntentKey && !route) throw new Error("Missing commit intent agreement");
     if (route?.kind === "design") {
       const answer = recovered.context.answers.find(
