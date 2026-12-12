@@ -31,6 +31,7 @@ import {
 import { resumeDispatch } from "./resume.ts";
 import { workspaceStateDir } from "./workspace.ts";
 import { lockWorkspace } from "./workspace-lock.ts";
+import { withStopFence } from "./stop-fence.ts";
 import { preflight, protectedWorkspace } from "./launcher-preflight.ts";
 import { publishProgress, publishRealignmentProgress } from "./progress.ts";
 import { readableScreenshot } from "./screenshot.ts";
@@ -1980,10 +1981,12 @@ try {
                   mode: 0o600,
                 });
                 renameSync(installingTemp, intentPath);
-                refTransaction(head, commit);
-                realIndex("read-tree", commit);
-                refTransaction(commit);
-                markInstalled();
+                withStopFence(stateDir, itemId, () => {
+                  refTransaction(head, commit);
+                  realIndex("read-tree", commit);
+                  refTransaction(commit);
+                  markInstalled();
+                });
                 publishCommit(commit);
                 refTransaction(commit);
                 completeWorkspace(cmux, entry, `${itemId} · ${result.item.title}`);
