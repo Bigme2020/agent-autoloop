@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { writeStopFence } from "./stop-fence.ts";
 
 type Entry = { workspace: string; surface: string; session: string; window: string };
 export function alignmentSession(itemId: string): string {
@@ -278,10 +279,15 @@ export function developmentEntry(
   return result;
 }
 
-export function stopWorkspace(command: string, stateDir: string, itemId: string, title: string): void {
+export function stopWorkspace(
+  command: string,
+  stateDir: string,
+  itemId: string,
+  title: string,
+  verified = false,
+): void {
   const hash = createHash("sha256").update(itemId).digest("hex");
-  const stopped = join(stateDir, `${hash}.stopped.json`);
-  if (!existsSync(stopped)) writeFileSync(stopped, JSON.stringify({ title }), { mode: 0o600, flag: "wx" });
+  const stopped = writeStopFence(stateDir, { id: itemId, title, ...(verified ? { verified: true as const } : {}) });
   const sessionPath = join(stateDir, `${hash}.alignment.json`);
   if (!existsSync(sessionPath)) return;
   const entry = JSON.parse(readFileSync(sessionPath, "utf8")).entry;

@@ -31,7 +31,7 @@ import {
 import { resumeDispatch } from "./resume.ts";
 import { workspaceStateDir } from "./workspace.ts";
 import { lockWorkspace } from "./workspace-lock.ts";
-import { withStopFence } from "./stop-fence.ts";
+import { withStopFence, writeStopFence } from "./stop-fence.ts";
 import { installCommitUnderStopFence } from "./commit-install-fence.ts";
 import { preflight, protectedWorkspace } from "./launcher-preflight.ts";
 import { publishProgress, publishRealignmentProgress } from "./progress.ts";
@@ -957,8 +957,7 @@ try {
       if (fresh?.ineligible === true && fresh.item?.id === itemId && typeof fresh.item?.title === "string") {
         stoppedTitle = fresh.item.title;
         if (!unlock) unlock = lockWorkspace(stateDir, `alignment:${itemId}`);
-        if (!existsSync(stoppedPath))
-          writeFileSync(stoppedPath, JSON.stringify({ title: stoppedTitle }), { mode: 0o600, flag: "wx" });
+        writeStopFence(stateDir, { id: itemId, title: stoppedTitle, verified: true });
         throw new Error("Work item no longer eligible");
       }
       return fresh;

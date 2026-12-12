@@ -1,17 +1,7 @@
-import { createHash } from "node:crypto";
-import {
-  closeSync,
-  existsSync,
-  fsyncSync,
-  mkdirSync,
-  openSync,
-  readFileSync,
-  renameSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { WorkItem } from "./eligibility.ts";
-import { withStopFence } from "./stop-fence.ts";
+import { writeStopFence } from "./stop-fence.ts";
 
 type RunEvent = { id: string | number; source: string; type: string; detail: string };
 type ActiveRun = { id: number; state: string; rule: string; events: RunEvent[] };
@@ -28,7 +18,6 @@ export type StopActiveDependencies = {
   memberId: string;
 };
 
-const digest = (id: string) => createHash("sha256").update(id).digest("hex");
 const object = (value: unknown): Record<string, unknown> | null =>
   value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
 function claimedItem(run: ActiveRun): { id: string; event: RunEvent } | null {
@@ -127,24 +116,6 @@ async function eligibility(
     return { status: "unknown" };
   }
 }
-function persistFence(path: string, marker: { id: string; title: string; run: number }) {
-  const target = join(path, `${digest(marker.id)}.stopped.json`);
-  if (!existsSync(target)) {
-    const temporary = `${target}.${process.pid}.tmp`;
-    const fd = openSync(temporary, "wx", 0o600);
-    try {
-      writeFileSync(fd, JSON.stringify(marker));
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
-    }
-    renameSync(temporary, target);
-  } else {
-    const existing = JSON.parse(readFileSync(target, "utf8"));
-    if (existing.id !== marker.id || existing.run !== marker.run) throw new Error("Conflicting stop fence");
-  }
-}
-
 export async function stopActiveRuns(deps: StopActiveDependencies): Promise<{ stopped: string[]; paused: string[] }> {
   const state = await deps.state();
   if (!state || !Array.isArray(state.runs)) throw new Error("Invalid owner state");
@@ -182,15 +153,12 @@ export async function stopActiveRuns(deps: StopActiveDependencies): Promise<{ st
     }
     const item = rechecked.item;
     if (rechecked.status === "eligible" || !item) continue;
-    const fence = withStopFence(
-      deps.stateDirectory,
-      candidate.id,
-      (markerPath) => {
-        persistFence(deps.stateDirectory, { id: candidate.id, title: item.title, run: candidate.run.id });
-        return markerPath;
-      },
-      true,
-    );
+    const fence = writeStopFence(deps.stateDirectory, {
+      id: candidate.id,
+      title: item.title,
+      run: candidate.run.id,
+      verified: true,
+    });
     const cancelReceipt = `${fence}.cancelled`;
     if (!existsSync(cancelReceipt)) {
       await deps.cancel(candidate.run.id);

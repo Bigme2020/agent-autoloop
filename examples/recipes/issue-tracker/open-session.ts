@@ -43,8 +43,13 @@ try {
   const digest = createHash("sha256").update(itemId).digest("hex");
   const stopped = join(stateDir, `${digest}.stopped.json`);
   if (existsSync(stopped)) {
-    const saved = JSON.parse(readFileSync(stopped, "utf8"));
-    stopWorkspace(process.env.ISSUE_TRACKER_CMUX ?? "cmux", stateDir, itemId, saved.title);
+    const value: unknown = JSON.parse(readFileSync(stopped, "utf8"));
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid stop fence");
+    const saved = value as Record<string, unknown>;
+    if (typeof saved.title !== "string") throw new Error("Invalid stop fence");
+    if (saved.id !== undefined && saved.id !== itemId) throw new Error("Conflicting stop fence");
+    if (saved.run !== undefined && !Number.isSafeInteger(saved.run)) throw new Error("Invalid stop fence");
+    if (saved.id === itemId) stopWorkspace(process.env.ISSUE_TRACKER_CMUX ?? "cmux", stateDir, itemId, saved.title);
     throw new Error("工作项已停止，已有改动和会话已保留。");
   }
   let agreementPath: string | undefined;
@@ -173,7 +178,7 @@ try {
     }
     const result = JSON.parse(readFileSync(output, "utf8"));
     if (result?.ineligible === true && result.item?.id === itemId && typeof result.item?.title === "string") {
-      stopWorkspace(process.env.ISSUE_TRACKER_CMUX ?? "cmux", stateDir, itemId, result.item.title);
+      stopWorkspace(process.env.ISSUE_TRACKER_CMUX ?? "cmux", stateDir, itemId, result.item.title, true);
       throw new Error("工作项已停止，已有改动和会话已保留。");
     }
     if (
