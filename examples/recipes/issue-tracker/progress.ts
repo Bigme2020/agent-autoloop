@@ -77,8 +77,11 @@ function confirmedSections(text: string): Map<string, string> {
 export function publishRealignmentProgress(
   stateDir: string,
   id: string,
+  occurrenceId: string,
   previousText: string,
   confirmedText: string,
+  previousDesign: { reference: string; revision: string } | undefined,
+  confirmedDesign: { reference: string; revision: string } | undefined,
   publish: (request: Request) => void,
 ): void {
   const previous = confirmedSections(previousText);
@@ -88,9 +91,39 @@ export function publishRealignmentProgress(
     const after = confirmed.get(label) ?? "未列明";
     return before === after ? [] : [`${label}变化：${before} → ${after}`];
   });
+  const designChanged = JSON.stringify(previousDesign ?? null) !== JSON.stringify(confirmedDesign ?? null);
+  if (designChanged)
+    changes.push(`已确认的设计绑定变化：${previousDesign?.revision ?? "无"} → ${confirmedDesign?.revision ?? "无"}`);
   if (!changes.length) return;
+  if (!occurrenceId) throw new Error("Missing confirmation occurrence");
   const revision = createHash("sha256")
     .update(JSON.stringify([previousText, confirmedText]))
     .digest("hex");
-  publishProgress(stateDir, id, `realignment:${revision}`, `需求已更新\n${changes.join("\n")}`, publish);
+  const legacyDigest = createHash("sha256")
+    .update(JSON.stringify([id, `realignment:${revision}`]))
+    .digest("hex");
+  const occurrence = createHash("sha256").update(occurrenceId).digest("hex");
+  const directory = join(stateDir, "progress");
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const occurrenceDigest = createHash("sha256")
+    .update(JSON.stringify([id, `realignment:${occurrence}`]))
+    .digest("hex");
+  const occurrencePath = join(directory, `${occurrenceDigest}.json`);
+  const legacyPath = join(directory, `${legacyDigest}.json`);
+  const consumedPath = join(directory, `${legacyDigest}.consumed`);
+  if (existsSync(legacyPath) && !existsSync(consumedPath) && !existsSync(occurrencePath)) {
+    writeFileSync(consumedPath, occurrenceId, { mode: 0o600, flag: "wx" });
+    const legacy = JSON.parse(readFileSync(legacyPath, "utf8"));
+    if (legacy.acknowledged) {
+      writeFileSync(occurrencePath, JSON.stringify(legacy), { mode: 0o600, flag: "wx" });
+      return;
+    }
+    legacy.request = {
+      id,
+      key: `issue-progress-${occurrenceDigest}`,
+      content: `需求已更新\n${changes.join("\n")}`,
+    };
+    writeFileSync(occurrencePath, JSON.stringify(legacy), { mode: 0o600, flag: "wx" });
+  }
+  publishProgress(stateDir, id, `realignment:${occurrence}`, `需求已更新\n${changes.join("\n")}`, publish);
 }

@@ -1243,7 +1243,24 @@ try {
         const previousAgreement = JSON.parse(
           readFileSync(join(agreementDir, `${digest}.${route.baseAgreement}.json`), "utf8"),
         );
-        publishRealignmentProgress(stateDir, itemId, previousAgreement.text, agreement.text, publish);
+        const previousBindingPath = join(agreementDir, `${digest}.${route.baseAgreement}.binding.json`);
+        const previousBinding = existsSync(previousBindingPath)
+          ? JSON.parse(readFileSync(previousBindingPath, "utf8"))
+          : undefined;
+        const confirmation = recovered.context.answers.find(
+          (answer: { about?: unknown }) => JSON.stringify(routeFor(answer, itemId)) === JSON.stringify(route),
+        );
+        if (!Number.isSafeInteger(confirmation?.card)) throw new Error("Missing confirmed agreement card");
+        publishRealignmentProgress(
+          stateDir,
+          itemId,
+          `card:${confirmation.card}`,
+          previousAgreement.text,
+          agreement.text,
+          previousBinding?.design,
+          selected.design,
+          publish,
+        );
       } else {
         publishProgress(stateDir, itemId, "agreement", `需求已确认\n${agreement.text}`, publish);
       }

@@ -55,18 +55,30 @@ test("realignment progress reports only confirmed substantive scope and pending-
   try {
     const publish = (request: { id: string; key: string; content: string }) => calls.push(request);
     const before = "范围：头像\n验收项：显示头像\n待验项：真机检查";
-    publishRealignmentProgress(dir, "child-1", before, "范围：头像\n验收项：显示头像\n待验项：真机检查", publish);
     publishRealignmentProgress(
       dir,
       "child-1",
+      "card-0",
+      before,
+      "范围：头像\n验收项：显示头像\n待验项：真机检查",
+      undefined,
+      undefined,
+      publish,
+    );
+    publishRealignmentProgress(
+      dir,
+      "child-1",
+      "card-0",
       before,
       "范围： 头像  \n验收项：显示头像\n待验项：真机检查\n补充说明：排版",
+      undefined,
+      undefined,
       publish,
     );
     assert.equal(calls.length, 0);
 
     const changed = "范围：头像和购买入口\n验收项：显示头像和购买入口\n待验项：真机检查、回归测试";
-    publishRealignmentProgress(dir, "child-1", before, changed, publish);
+    publishRealignmentProgress(dir, "child-1", "card-1", before, changed, undefined, undefined, publish);
     assert.equal(calls.length, 1);
     assert.match(calls[0].content, /^需求已更新/m);
     assert.match(calls[0].content, /范围变化：头像 → 头像和购买入口/);
@@ -89,20 +101,55 @@ test("realignment retry reuses its confirmed request and a later revision has a 
     };
     const old = "范围：头像\n验收项：显示头像\n待验项：真机";
     const revision1 = "范围：头像和入口\n验收项：显示头像和入口\n待验项：真机";
-    assert.throws(() => publishRealignmentProgress(dir, "child-1", old, revision1, publish));
-    publishRealignmentProgress(dir, "child-1", old, revision1, publish);
-    publishRealignmentProgress(dir, "child-1", old, revision1, publish);
-    const revision2 = "范围：头像和入口\n验收项：显示头像和入口\n待验项：真机、回归";
-    publishRealignmentProgress(dir, "child-1", revision1, revision2, publish);
-    const revision3 = "范围：头像和入口\n验收项：显示头像和入口\n待验项：真机";
-    publishRealignmentProgress(dir, "child-1", revision2, revision3, publish);
+    assert.throws(() =>
+      publishRealignmentProgress(dir, "child-1", "card-1", old, revision1, undefined, undefined, publish),
+    );
+    publishRealignmentProgress(dir, "child-1", "card-1", old, revision1, undefined, undefined, publish);
+    publishRealignmentProgress(dir, "child-1", "card-1", old, revision1, undefined, undefined, publish);
+    const revision2 = old;
+    publishRealignmentProgress(dir, "child-1", "card-2", revision1, revision2, undefined, undefined, publish);
+    const revision3 = revision1;
+    publishRealignmentProgress(dir, "child-1", "card-3", revision2, revision3, undefined, undefined, publish);
     assert.equal(calls.length, 4);
     assert.deepEqual(calls[0], calls[1]);
     assert.equal(ledger.size, 3);
     assert.notEqual(calls[1].key, calls[2].key);
-    assert.notEqual(calls[2].key, calls[3].key);
-    assert.match(calls[2].content, /待验项变化：真机 → 真机、回归/);
-    assert.match(calls[3].content, /待验项变化：真机、回归 → 真机/);
+    assert.notEqual(calls[0].key, calls[3].key);
+    assert.match(calls[2].content, /范围变化：头像和入口 → 头像/);
+    assert.match(calls[3].content, /范围变化：头像 → 头像和入口/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("confirmed design binding changes publish even when scope text is identical", () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-progress-"));
+  const calls: { id: string; key: string; content: string }[] = [];
+  try {
+    const text = "范围：头像\n验收项：显示头像\n待验项：真机";
+    const publish = (request: { id: string; key: string; content: string }) => calls.push(request);
+    publishRealignmentProgress(
+      dir,
+      "child-1",
+      "card-design-2",
+      text,
+      text,
+      { reference: "design", revision: "v1" },
+      { reference: "design", revision: "v2" },
+      publish,
+    );
+    publishRealignmentProgress(
+      dir,
+      "child-1",
+      "card-design-2",
+      text,
+      text,
+      { reference: "design", revision: "v1" },
+      { reference: "design", revision: "v2" },
+      publish,
+    );
+    assert.equal(calls.length, 1);
+    assert.match(calls[0].content, /设计绑定变化：v1 → v2/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
