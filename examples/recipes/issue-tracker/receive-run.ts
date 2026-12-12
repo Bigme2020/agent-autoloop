@@ -982,7 +982,7 @@ try {
     );
     const agreementDir = join(stateDir, "agreements");
     const authenticatedAgreementFor = (candidate: { kind: string; hash: string; materials?: unknown }) => {
-      if (candidate.kind !== "agreement") return undefined;
+      if (candidate.kind === "design") return undefined;
       const path = join(agreementDir, `${digest}.${candidate.hash}.json`);
       if (!existsSync(path)) return undefined;
       const agreement = JSON.parse(readFileSync(path, "utf8"));
@@ -993,21 +993,27 @@ try {
         ? agreement.text
         : undefined;
     };
-    const acceptedAgreementCard = recovered.context.answers.find(
-      (answer: { card?: unknown; about?: unknown; title?: unknown; options?: unknown; choice?: unknown }) => {
-        if (!Number.isSafeInteger(answer.card)) return false;
-        const reference = typeof answer.about === "string" ? answer.about.split("\n", 1)[0] : undefined;
-        const candidate = routeFor(answer, itemId);
-        return (
-          typeof reference === "string" &&
-          recovered.references.includes(reference) &&
-          candidate?.kind === "agreement" &&
-          authenticatedAgreementFor(candidate) !== undefined
-        );
-      },
-    );
-    if (acceptedAgreementCard)
-      retryPendingRealignmentProgress(stateDir, itemId, `card:${acceptedAgreementCard.card}`, publish);
+    const acceptedAgreementCards = new Set<number>();
+    for (const answer of recovered.context.answers as {
+      card?: unknown;
+      about?: unknown;
+      title?: unknown;
+      options?: unknown;
+      choice?: unknown;
+    }[]) {
+      if (typeof answer.card !== "number" || !Number.isSafeInteger(answer.card)) continue;
+      const reference = typeof answer.about === "string" ? answer.about.split("\n", 1)[0] : undefined;
+      const candidate = routeFor(answer, itemId);
+      if (
+        typeof reference === "string" &&
+        recovered.references.includes(reference) &&
+        candidate?.kind === "agreement" &&
+        authenticatedAgreementFor(candidate) !== undefined
+      )
+        acceptedAgreementCards.add(answer.card);
+    }
+    for (const card of acceptedAgreementCards)
+      retryPendingRealignmentProgress(stateDir, itemId, `card:${card}`, publish);
 
     let route = routed[0];
     if (route && routed.some((answerRoute: { hash: string }) => answerRoute.hash !== route.hash)) {
