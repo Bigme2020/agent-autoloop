@@ -62,6 +62,20 @@ test("legacy title marker upgrades only for the validated item and title", () =>
   }
 });
 
+test("verified item/run binding survives display-title changes but rejects conflicting identity", () => {
+  const stateDirectory = mkdtempSync(join(tmpdir(), "issue-stop-title-"));
+  try {
+    writeStopFence(stateDirectory, { id: itemId, title: "Old title", run: 13, verified: true });
+    writeStopFence(stateDirectory, { id: itemId, title: "Renamed title", run: 13, verified: true });
+    assert.throws(
+      () => writeStopFence(stateDirectory, { id: itemId, title: "Renamed title", run: 14, verified: true }),
+      /Conflicting stop fence/,
+    );
+  } finally {
+    rmSync(stateDirectory, { recursive: true, force: true });
+  }
+});
+
 test("invalid or differently bound markers are not authorization", () => {
   const stateDirectory = mkdtempSync(join(tmpdir(), "issue-stop-invalid-"));
   try {

@@ -27,13 +27,21 @@ export function writeStopFence(
             binding.run !== undefined &&
             binding.verified !== true) ||
           typeof marker.title !== "string" ||
-          marker.title !== binding.title ||
+          (legacy && marker.title !== binding.title) ||
           (!legacy && marker.id !== binding.id) ||
           (marker.run !== undefined &&
             (!Number.isSafeInteger(marker.run) || (binding.run !== undefined && marker.run !== binding.run)))
         )
           throw new Error("Conflicting stop fence");
-        if (!legacy && (binding.run === undefined || marker.run === binding.run)) return target;
+        if (!legacy && (binding.run === undefined || marker.run === binding.run)) {
+          const directory = openSync(dirname(target), "r");
+          try {
+            fsyncSync(directory);
+          } finally {
+            closeSync(directory);
+          }
+          return target;
+        }
       }
       const marker = {
         id: binding.id,

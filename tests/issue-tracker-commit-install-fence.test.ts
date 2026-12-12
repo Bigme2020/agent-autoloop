@@ -69,17 +69,20 @@ test("after-stop recovery repairs only the index for a validated pre-stop ref CA
       /simulated index failure/,
     );
     writeFileSync(marker, "stop");
-    installCommitUnderStopFence({
-      stateDirectory,
-      itemId,
-      markerPath: marker,
-      head,
-      commit,
-      journalUnchanged: () => true,
-      currentRef: () => ref,
-      advanceRef: () => calls.push("must-not-advance"),
-      installIndex: () => calls.push("repair-index"),
-    });
+    assert.equal(
+      installCommitUnderStopFence({
+        stateDirectory,
+        itemId,
+        markerPath: marker,
+        head,
+        commit,
+        journalUnchanged: () => true,
+        currentRef: () => ref,
+        advanceRef: () => calls.push("must-not-advance"),
+        installIndex: () => calls.push("repair-index"),
+      }),
+      true,
+    );
     assert.equal(ref, commit);
     assert.deepEqual(calls, ["repair-index"]);
     assert.throws(

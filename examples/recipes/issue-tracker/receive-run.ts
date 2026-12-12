@@ -717,6 +717,8 @@ try {
   stoppedPath = join(stateDir, `${createHash("sha256").update(stoppedItem).digest("hex")}.stopped.json`);
   if (existsSync(stoppedPath)) {
     const saved = JSON.parse(readFileSync(stoppedPath, "utf8"));
+    if (!saved || typeof saved !== "object" || saved.id !== stoppedItem || typeof saved.title !== "string")
+      throw new Error("Invalid stop fence");
     stoppedTitle = saved.title;
     throw new Error("Work item no longer eligible");
   }
@@ -1555,7 +1557,7 @@ try {
           }
         }
         if (existsSync(intentPath)) {
-          const intentJournal = readFileSync(intentPath, "utf8");
+          let intentJournal = readFileSync(intentPath, "utf8");
           const intent = JSON.parse(intentJournal);
           if (selected.mode === "frontend") {
             if (!approvedScreenshot || JSON.stringify(intent.screenshot) !== JSON.stringify(approvedScreenshot))
@@ -1664,10 +1666,11 @@ try {
             verifyDesignBeforeInstall(current === intent.head);
             if (current === intent.head && intent.installState === "unattempted") {
               const temporary = `${intentPath}.${process.pid}.tmp`;
-              writeFileSync(temporary, JSON.stringify({ ...intent, installState: "attempted" }), { mode: 0o600 });
+              intentJournal = JSON.stringify({ ...intent, installState: "attempted" });
+              writeFileSync(temporary, intentJournal, { mode: 0o600 });
               renameSync(temporary, intentPath);
             }
-            installCommitUnderStopFence({
+            const stoppedRepair = installCommitUnderStopFence({
               stateDirectory: stateDir,
               itemId,
               head: intent.head,
@@ -1675,12 +1678,15 @@ try {
               journalUnchanged: () => readFileSync(intentPath, "utf8") === intentJournal,
               currentRef: directRef,
               advanceRef: (expected, next) => refTransaction(expected, next),
-              installIndex: () => {
+              installIndex: (stopped) => {
                 git("read-tree", intent.commit);
-                refTransaction(intent.commit);
-                markInstalled();
+                if (!stopped) {
+                  refTransaction(intent.commit);
+                  markInstalled();
+                }
               },
             });
+            if (stoppedRepair) throw new Error("Stopped commit index repaired");
           }
           publishCommit(intent.commit);
           refTransaction(intent.commit);
@@ -1991,7 +1997,7 @@ try {
                 const installingJournal = JSON.stringify({ ...installing, installState: "attempted" });
                 writeFileSync(installingTemp, installingJournal, { mode: 0o600 });
                 renameSync(installingTemp, intentPath);
-                installCommitUnderStopFence({
+                const stoppedRepair = installCommitUnderStopFence({
                   stateDirectory: stateDir,
                   itemId,
                   head,
@@ -1999,12 +2005,15 @@ try {
                   journalUnchanged: () => readFileSync(intentPath, "utf8") === installingJournal,
                   currentRef: directRef,
                   advanceRef: (expected, next) => refTransaction(expected, next),
-                  installIndex: () => {
+                  installIndex: (stopped) => {
                     realIndex("read-tree", commit);
-                    refTransaction(commit);
-                    markInstalled();
+                    if (!stopped) {
+                      refTransaction(commit);
+                      markInstalled();
+                    }
                   },
                 });
+                if (stoppedRepair) throw new Error("Stopped commit index repaired");
                 publishCommit(commit);
                 refTransaction(commit);
                 completeWorkspace(cmux, entry, `${itemId} · ${result.item.title}`);
@@ -2295,7 +2304,9 @@ try {
     }
   }
 } catch (error) {
-  if (error instanceof Error && error.message === "Development agreement is no longer current") {
+  if (error instanceof Error && error.message === "Stopped commit index repaired") {
+    // The stopped journal is repaired locally; publishing remains forbidden.
+  } else if (error instanceof Error && error.message === "Development agreement is no longer current") {
     process.stdout.write(withPendingTimer("旧卡片已失效，当前工作保持不变。\n"));
   } else if (error instanceof Error && error.message === "Work item no longer eligible" && stoppedPath) {
     if (!unlock) unlock = lockWorkspace(dirname(stoppedPath), `alignment:${stoppedItem}`);

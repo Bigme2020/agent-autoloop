@@ -10,25 +10,26 @@ export function installCommitUnderStopFence(input: {
   journalUnchanged: () => boolean;
   currentRef: () => string;
   advanceRef: (expected: string, next: string) => void;
-  installIndex: () => void;
-}): void {
+  installIndex: (stopped: boolean) => void;
+}): boolean {
   const markerPath = input.markerPath ?? stopFencePath(input.stateDirectory, input.itemId);
   const repairAfterStop = existsSync(markerPath);
-  withStopFence(
+  return withStopFence(
     input.stateDirectory,
     input.itemId,
     () => {
       const current = input.currentRef();
       if (existsSync(markerPath)) {
         if (!input.journalUnchanged() || current !== input.commit) throw new Error("Invalid stopped commit repair");
-        input.installIndex();
-        return;
+        input.installIndex(true);
+        return true;
       }
       if (!input.journalUnchanged() || (current !== input.head && current !== input.commit))
         throw new Error("Invalid commit installation state");
       if (current === input.head) input.advanceRef(input.head, input.commit);
       if (input.currentRef() !== input.commit) throw new Error("Task ref changed");
-      input.installIndex();
+      input.installIndex(false);
+      return false;
     },
     repairAfterStop,
   );
