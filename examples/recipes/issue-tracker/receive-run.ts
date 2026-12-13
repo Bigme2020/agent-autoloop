@@ -1693,6 +1693,7 @@ try {
               itemId,
               head: intent.head,
               commit: intent.commit,
+              mode: installedProof ? "installed-writeback" : "install",
               journalUnchanged: () => readFileSync(intentPath, "utf8") === intentJournal,
               currentRef: directRef,
               advanceRef: (expected, next) => refTransaction(expected, next),

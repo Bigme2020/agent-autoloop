@@ -1,6 +1,6 @@
-// Failure modes: stop wins after recovery's last eligibility read but before ref CAS; after a pre-stop CAS, stop blocks repair of the already-advanced ref's index.
+// Failure modes: stop wins after recovery's last eligibility read but before ref CAS; after a pre-stop CAS, stop blocks repair of the already-advanced ref's index; a ref rewind after installed proof must not trigger a new install.
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -10,6 +10,37 @@ import { stopFencePath } from "../examples/recipes/issue-tracker/stop-fence.ts";
 const itemId = "A-13";
 const head = "a".repeat(40);
 const commit = "b".repeat(40);
+
+test("an installed writeback proof rejects a ref rewind without moving ref, index, or marker", () => {
+  const stateDirectory = mkdtempSync(join(tmpdir(), "issue-rewound-install-"));
+  const calls: string[] = [];
+  let ref = head;
+  try {
+    assert.throws(
+      () =>
+        installCommitUnderStopFence({
+          stateDirectory,
+          itemId,
+          head,
+          commit,
+          mode: "installed-writeback",
+          journalUnchanged: () => true,
+          currentRef: () => ref,
+          advanceRef: () => calls.push("advance"),
+          validateRecoveryIndex: () => calls.push("validate"),
+          proveInstalled: () => true,
+          markInstalled: () => calls.push("mark"),
+          installIndex: () => calls.push("index"),
+        }),
+      /Invalid installed commit writeback/,
+    );
+    assert.equal(ref, head, "the ref drift is not repaired");
+    assert.equal(existsSync(stopFencePath(stateDirectory, itemId)), false, "no installed marker is written");
+    assert.deepEqual(calls, []);
+  } finally {
+    rmSync(stateDirectory, { recursive: true, force: true });
+  }
+});
 
 test("a stop marker written after recovery eligibility read prevents a new ref move", () => {
   const stateDirectory = mkdtempSync(join(tmpdir(), "issue-recovery-stop-"));

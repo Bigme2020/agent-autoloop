@@ -7,6 +7,7 @@ export function installCommitUnderStopFence(input: {
   markerPath?: string;
   head: string;
   commit: string;
+  mode?: "install" | "installed-writeback";
   journalUnchanged: () => boolean;
   currentRef: () => string;
   advanceRef: (expected: string, next: string) => void;
@@ -27,8 +28,13 @@ export function installCommitUnderStopFence(input: {
         input.validateRecoveryIndex();
         throw new Error("Unsafe stopped commit index repair");
       }
-      if (!input.journalUnchanged() || (current !== input.head && current !== input.commit))
-        throw new Error("Invalid commit installation state");
+      if (!input.journalUnchanged()) throw new Error("Invalid commit installation state");
+      if (input.mode === "installed-writeback") {
+        if (current !== input.commit) throw new Error("Invalid installed commit writeback");
+        input.markInstalled();
+        return false;
+      }
+      if (current !== input.head && current !== input.commit) throw new Error("Invalid commit installation state");
       if (current === input.commit) {
         if (input.proveInstalled()) {
           input.markInstalled();
