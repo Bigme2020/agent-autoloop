@@ -7,8 +7,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
+  classifyCommitInstallOperation,
   proveLocalCommitInstall,
-  requireMarkerlessWriteback,
 } from "../examples/recipes/issue-tracker/local-install-proof.ts";
 
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
@@ -54,21 +54,55 @@ test("local install proof distinguishes complete and index-only installation wit
     git("update-ref", ref, head, commit);
     const latestProof = proveLocalCommitInstall(input);
     assert.deepEqual(latestProof, { kind: "none" });
+    const callbacks: string[] = [];
     assert.throws(
-      () => requireMarkerlessWriteback({ current: head, commit, latestProof }),
+      () => {
+        const mode = classifyCommitInstallOperation({
+          markerlessIntentJournal: JSON.stringify(input.intent),
+          currentIntentJournal: JSON.stringify(input.intent),
+          current: head,
+          commit,
+          journalInstalled: false,
+          latestProof,
+        });
+        callbacks.push(mode);
+      },
       /Commit installation is ambiguous/,
       "a rewind between initial classification and final read must reject instead of installing",
     );
+    assert.deepEqual(callbacks, [], "rejection must happen before any selected-mode callbacks");
     assert.deepEqual(
       state(),
       { ref: head, index: beforeInstalled.index },
       "rewind rejection must not change ref or index",
+    );
+    assert.throws(
+      () =>
+        classifyCommitInstallOperation({
+          markerlessIntentJournal: JSON.stringify(input.intent),
+          currentIntentJournal: JSON.stringify({ ...input.intent, commit: head }),
+          current: commit,
+          commit,
+          journalInstalled: false,
+          latestProof: { kind: "installed" },
+        }),
+      /Commit installation is ambiguous/,
+      "an early markerless proof cannot authorize a different intent journal",
     );
     git("update-ref", ref, commit, head);
 
     writeFileSync(join(repo, "unrelated"), "staged");
     git("add", "unrelated");
     assert.deepEqual(proveLocalCommitInstall(input), { kind: "none" }, "unrelated staged content fails closed");
+    assert.equal(
+      classifyCommitInstallOperation({
+        current: commit,
+        commit,
+        journalInstalled: true,
+      }),
+      "installed-writeback",
+      "a trusted journal marker keeps writeback compatible with later staged content",
+    );
 
     git("read-tree", commit);
     const wrongRef = "refs/heads/feature/jy/other";
@@ -78,6 +112,45 @@ test("local install proof distinguishes complete and index-only installation wit
   } finally {
     rmSync(repo, { recursive: true, force: true });
   }
+});
+
+test("markerless writeback mode cannot downgrade after later repairable proof or ref rewind", () => {
+  const callbacks: string[] = [];
+  for (const { current, latestProof } of [
+    { current: "commit", latestProof: { kind: "repairable" as const } },
+    { current: "head", latestProof: { kind: "none" as const } },
+  ]) {
+    assert.throws(() => {
+      const mode = classifyCommitInstallOperation({
+        markerlessIntentJournal: "same-intent",
+        currentIntentJournal: "same-intent",
+        current,
+        commit: "commit",
+        journalInstalled: false,
+        latestProof,
+      });
+      callbacks.push(mode);
+    }, /Commit installation is ambiguous/);
+  }
+  assert.deepEqual(callbacks, []);
+  assert.equal(
+    classifyCommitInstallOperation({
+      current: "head",
+      commit: "commit",
+      journalInstalled: false,
+    }),
+    "install",
+    "fresh installation remains available",
+  );
+  assert.equal(
+    classifyCommitInstallOperation({
+      current: "commit",
+      commit: "commit",
+      journalInstalled: false,
+      latestProof: { kind: "repairable" },
+    }),
+    "install",
+  );
 });
 
 test("local install proof requires the exact ref transition and rejects ignored staged gitlinks", () => {

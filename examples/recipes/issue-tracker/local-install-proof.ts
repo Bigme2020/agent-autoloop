@@ -15,13 +15,28 @@ type CommitIntent = {
 
 export type LocalInstallProof = { kind: "installed" | "repairable" | "none" };
 
-export function requireMarkerlessWriteback(input: {
+export type CommitInstallOperation = "installed-writeback" | "install";
+
+export function classifyCommitInstallOperation(input: {
+  markerlessIntentJournal?: string;
+  currentIntentJournal?: string;
   current: string;
   commit: string;
-  latestProof: LocalInstallProof;
-}): void {
-  if (input.current !== input.commit || input.latestProof.kind !== "installed")
+  journalInstalled: boolean;
+  latestProof?: LocalInstallProof;
+}): CommitInstallOperation {
+  const markerlessInstalled = input.markerlessIntentJournal !== undefined;
+  if (
+    markerlessInstalled &&
+    (input.markerlessIntentJournal !== input.currentIntentJournal ||
+      input.current !== input.commit ||
+      input.latestProof?.kind !== "installed")
+  )
     throw new Error("Commit installation is ambiguous");
+  if (input.journalInstalled || input.latestProof?.kind === "installed") return "installed-writeback";
+  if (input.current === input.commit && input.latestProof?.kind !== "repairable")
+    throw new Error("Workspace index changed");
+  return "install";
 }
 
 export function proveLocalCommitInstall(input: {

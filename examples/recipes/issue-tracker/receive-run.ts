@@ -33,7 +33,7 @@ import { workspaceStateDir } from "./workspace.ts";
 import { lockWorkspace } from "./workspace-lock.ts";
 import { withStopFence, writeStopFence } from "./stop-fence.ts";
 import { installCommitUnderStopFence } from "./commit-install-fence.ts";
-import { proveLocalCommitInstall, requireMarkerlessWriteback } from "./local-install-proof.ts";
+import { classifyCommitInstallOperation, proveLocalCommitInstall } from "./local-install-proof.ts";
 import { preflight, protectedWorkspace } from "./launcher-preflight.ts";
 import { publishProgress, publishRealignmentProgress } from "./progress.ts";
 import { readableScreenshot } from "./screenshot.ts";
@@ -1091,14 +1091,20 @@ try {
       route = undefined;
     }
     const verificationIntentPath = join(stateDir, "commit-intents", `${restoredIntentKey ?? turnKey}.json`);
-    const verificationIntent = existsSync(verificationIntentPath)
-      ? JSON.parse(readFileSync(verificationIntentPath, "utf8"))
+    const verificationIntentJournal = existsSync(verificationIntentPath)
+      ? readFileSync(verificationIntentPath, "utf8")
       : undefined;
+    const verificationIntent = verificationIntentJournal ? JSON.parse(verificationIntentJournal) : undefined;
+    const markerlessInstallJournal =
+      verificationIntent &&
+      verificationIntent.installed !== verificationIntent.commit &&
+      proveLocalCommitInstall({ cwd: result.path, stateDirectory: stateDir, intent: verificationIntent }).kind ===
+        "installed"
+        ? verificationIntentJournal
+        : undefined;
     const installedProof =
       !!verificationIntent &&
-      (verificationIntent.installed === verificationIntent.commit ||
-        proveLocalCommitInstall({ cwd: result.path, stateDirectory: stateDir, intent: verificationIntent }).kind ===
-          "installed");
+      (verificationIntent.installed === verificationIntent.commit || markerlessInstallJournal !== undefined);
     if (route?.binding?.mode === "frontend") {
       const pending = verificationIntent;
       if (!installedProof) {
@@ -1487,9 +1493,11 @@ try {
             approvedScreenshot = undefined;
           }
         }
-        let markerlessInstalled = false;
         if (existsSync(intentPath)) {
-          const pending = JSON.parse(readFileSync(intentPath, "utf8"));
+          const pendingJournal = readFileSync(intentPath, "utf8");
+          const pending = JSON.parse(pendingJournal);
+          if (markerlessInstallJournal !== undefined && markerlessInstallJournal !== pendingJournal)
+            throw new Error("Commit installation is ambiguous");
           if (selected.mode === "frontend" && approvedScreenshot) {
             if (
               pending.reference !== reference ||
@@ -1529,13 +1537,10 @@ try {
               throw new Error("Invalid commit intent");
             if (pending.installed === pending.commit && pinnedHead !== pending.commit)
               throw new Error("Commit installation is ambiguous");
-            if (pending.installed !== pending.commit)
-              markerlessInstalled =
-                proveLocalCommitInstall({ cwd: result.path, stateDirectory: stateDir, intent: pending }).kind ===
-                "installed";
             try {
               // Installed intents retry tracker writeback without inspecting later edits.
-              if (pending.installed !== pending.commit && !markerlessInstalled) checkScreenshot(approvedScreenshot);
+              if (pending.installed !== pending.commit && markerlessInstallJournal !== pendingJournal)
+                checkScreenshot(approvedScreenshot);
             } catch (error) {
               if (
                 !existsSync(screenshotCurrentPath) ||
@@ -1573,7 +1578,8 @@ try {
           if (selected.mode === "frontend") {
             if (!approvedScreenshot || JSON.stringify(intent.screenshot) !== JSON.stringify(approvedScreenshot))
               throw new Error("Frontend screenshot approval required");
-            if (intent.installed !== intent.commit && !markerlessInstalled) checkScreenshot(approvedScreenshot);
+            if (intent.installed !== intent.commit && markerlessInstallJournal !== intentJournal)
+              checkScreenshot(approvedScreenshot);
           }
           const intentMessage = typeof intent.receipt === "string" ? readMessage(intent.receipt) : undefined;
           if (
@@ -1608,12 +1614,6 @@ try {
           if (git("symbolic-ref", "--no-recurse", "HEAD") !== intent.ref) throw new Error("Task ref changed");
           const current = directRef();
           if (current !== intent.head && current !== intent.commit) throw new Error("Task ref changed");
-          if (markerlessInstalled)
-            requireMarkerlessWriteback({
-              current,
-              commit: intent.commit,
-              latestProof: proveLocalCommitInstall({ cwd: result.path, stateDirectory: stateDir, intent }),
-            });
           rmSync(output, { force: true });
           const recheck = verify();
           if (recheck.error || recheck.status !== 0 || !existsSync(output))
@@ -1666,68 +1666,67 @@ try {
           refTransaction(current);
           if (intent.installed !== undefined && intent.installed !== intent.commit)
             throw new Error("Invalid commit intent");
-          if (intent.installed === intent.commit) {
-            if (current !== intent.commit) throw new Error("Task ref changed");
-          } else {
-            if (current === intent.head) {
-              workspace("read-tree", intent.head);
-              workspace("add", "-A");
-              if (workspace("write-tree") !== intent.tree) throw new Error("Checked content changed");
-              if (readFileSync(currentAgreementPath, "utf8") !== intent.agreement)
-                throw new Error("Development agreement is no longer current");
-              if (approvedScreenshot) checkScreenshot(approvedScreenshot);
-            }
-            if (markerlessInstalled)
-              requireMarkerlessWriteback({
-                current: directRef(),
-                commit: intent.commit,
-                latestProof: proveLocalCommitInstall({ cwd: result.path, stateDirectory: stateDir, intent }),
-              });
-            let installedProof = intent.installed === intent.commit;
-            if (current === intent.commit && !installedProof) {
-              const proof = proveLocalCommitInstall({ cwd: result.path, stateDirectory: stateDir, intent });
-              if (proof.kind === "none") throw new Error("Workspace index changed");
-              installedProof = proof.kind === "installed";
-            } else if (current !== intent.commit) {
-              const indexTree = git("write-tree");
-              if (indexTree !== git("rev-parse", `${intent.head}^{tree}`) && indexTree !== intent.tree)
-                throw new Error("Workspace index changed");
-            }
-            if (!installedProof) verifyDesignBeforeInstall(current === intent.head);
-            if (current === intent.head && intent.installState === "unattempted") {
-              const temporary = `${intentPath}.${process.pid}.tmp`;
-              intentJournal = JSON.stringify({ ...intent, installState: "attempted" });
-              writeFileSync(temporary, intentJournal, { mode: 0o600 });
-              renameSync(temporary, intentPath);
-            }
-            const stoppedRepair = installCommitUnderStopFence({
-              stateDirectory: stateDir,
-              itemId,
-              head: intent.head,
-              commit: intent.commit,
-              mode: installedProof ? "installed-writeback" : "install",
-              journalUnchanged: () => readFileSync(intentPath, "utf8") === intentJournal,
-              currentRef: directRef,
-              advanceRef: (expected, next) => refTransaction(expected, next),
-              validateRecoveryIndex: () => {
-                if (
-                  proveLocalCommitInstall({ cwd: result.path, stateDirectory: stateDir, intent }).kind !== "repairable"
-                )
-                  throw new Error("Workspace index changed during recovery");
-              },
-              proveInstalled: () =>
-                proveLocalCommitInstall({ cwd: result.path, stateDirectory: stateDir, intent }).kind === "installed",
-              markInstalled,
-              installIndex: (stopped) => {
-                git("read-tree", intent.commit);
-                if (!stopped) {
-                  refTransaction(intent.commit);
-                  markInstalled();
-                }
-              },
-            });
-            if (stoppedRepair) throw new Error("Stopped commit index repaired");
+          if (intent.installed === intent.commit && current !== intent.commit) throw new Error("Task ref changed");
+          const operationCurrent = directRef();
+          const latestProof =
+            markerlessInstallJournal !== undefined ||
+            (intent.installed !== intent.commit && operationCurrent === intent.commit)
+              ? proveLocalCommitInstall({ cwd: result.path, stateDirectory: stateDir, intent })
+              : undefined;
+          const operation = classifyCommitInstallOperation({
+            markerlessIntentJournal: markerlessInstallJournal,
+            currentIntentJournal: intentJournal,
+            current: operationCurrent,
+            commit: intent.commit,
+            journalInstalled: intent.installed === intent.commit,
+            latestProof,
+          });
+          if (operation === "install" && operationCurrent === intent.head) {
+            workspace("read-tree", intent.head);
+            workspace("add", "-A");
+            if (workspace("write-tree") !== intent.tree) throw new Error("Checked content changed");
+            if (readFileSync(currentAgreementPath, "utf8") !== intent.agreement)
+              throw new Error("Development agreement is no longer current");
+            if (approvedScreenshot) checkScreenshot(approvedScreenshot);
           }
+          if (operation === "install" && operationCurrent !== intent.commit) {
+            const indexTree = git("write-tree");
+            if (indexTree !== git("rev-parse", `${intent.head}^{tree}`) && indexTree !== intent.tree)
+              throw new Error("Workspace index changed");
+          }
+          if (operation === "install") verifyDesignBeforeInstall(operationCurrent === intent.head);
+          if (operation === "install" && operationCurrent === intent.head && intent.installState === "unattempted") {
+            const temporary = `${intentPath}.${process.pid}.tmp`;
+            intentJournal = JSON.stringify({ ...intent, installState: "attempted" });
+            writeFileSync(temporary, intentJournal, { mode: 0o600 });
+            renameSync(temporary, intentPath);
+          }
+          const stoppedRepair = installCommitUnderStopFence({
+            stateDirectory: stateDir,
+            itemId,
+            head: intent.head,
+            commit: intent.commit,
+            mode: operation,
+            journalUnchanged: () => readFileSync(intentPath, "utf8") === intentJournal,
+            currentRef: directRef,
+            advanceRef: (expected, next) => refTransaction(expected, next),
+            validateRecoveryIndex: () => {
+              if (proveLocalCommitInstall({ cwd: result.path, stateDirectory: stateDir, intent }).kind !== "repairable")
+                throw new Error("Workspace index changed during recovery");
+            },
+            proveInstalled: () =>
+              intent.installed === intent.commit ||
+              proveLocalCommitInstall({ cwd: result.path, stateDirectory: stateDir, intent }).kind === "installed",
+            markInstalled,
+            installIndex: (stopped) => {
+              git("read-tree", intent.commit);
+              if (!stopped) {
+                refTransaction(intent.commit);
+                markInstalled();
+              }
+            },
+          });
+          if (stoppedRepair) throw new Error("Stopped commit index repaired");
           publishCommit(intent.commit);
           refTransaction(intent.commit);
           completeWorkspace(cmux, entry, `${itemId} · ${result.item.title}`);
