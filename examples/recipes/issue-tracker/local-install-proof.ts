@@ -1,0 +1,94 @@
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { realpathSync } from "node:fs";
+import { resolve } from "node:path";
+
+type CommitIntent = {
+  itemId: string;
+  path: string;
+  ref: string;
+  head: string;
+  commit: string;
+  tree: string;
+  receipt: string;
+};
+
+export type LocalInstallProof = { kind: "installed" | "repairable" | "none" };
+
+export function proveLocalCommitInstall(input: {
+  cwd: string;
+  stateDirectory: string;
+  intent: CommitIntent;
+}): LocalInstallProof {
+  try {
+    const { cwd, stateDirectory, intent } = input;
+    if (
+      !intent ||
+      typeof intent.itemId !== "string" ||
+      !intent.itemId ||
+      typeof intent.receipt !== "string" ||
+      realpathSync(cwd) !== realpathSync(intent.path) ||
+      !/^refs\/heads\/feature\/jy\/[A-Za-z0-9._/-]+$/.test(intent.ref) ||
+      ![intent.head, intent.commit, intent.tree].every((value) => /^[a-f0-9]{40,64}$/.test(value))
+    )
+      return { kind: "none" };
+    const env = {
+      PATH: process.env.PATH,
+      HOME: "/",
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_OPTIONAL_LOCKS: "0",
+    };
+    const command = (...args: string[]) =>
+      spawnSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", ...args], {
+        cwd,
+        env,
+        encoding: "utf8",
+      });
+    const output = (...args: string[]) => {
+      const result = command(...args);
+      if (result.error || result.status !== 0) throw new Error("Git proof failed");
+      return result.stdout.trim();
+    };
+    if (
+      realpathSync(resolve(cwd, output("rev-parse", "--git-common-dir"))) !==
+      realpathSync(resolve(stateDirectory, ".."))
+    )
+      return { kind: "none" };
+    const validRef = command("check-ref-format", intent.ref);
+    const refSymbolic = command("symbolic-ref", "-q", intent.ref);
+    if (
+      validRef.error ||
+      validRef.status !== 0 ||
+      refSymbolic.error ||
+      refSymbolic.status !== 1 ||
+      output("symbolic-ref", "--no-recurse", "HEAD") !== intent.ref ||
+      output("rev-parse", "--verify", intent.ref) !== intent.commit ||
+      output("rev-parse", "--verify", `${intent.commit}^{tree}`) !== intent.tree ||
+      output("rev-list", "--parents", "-n", "1", intent.commit) !== `${intent.commit} ${intent.head}`
+    )
+      return { kind: "none" };
+    const receiptHash = hashReceipt(intent.receipt);
+    if (
+      output("show", "-s", "--format=%B", intent.commit) !==
+      `Complete ${intent.itemId}\n\nReceipt-SHA256: ${receiptHash}`
+    )
+      return { kind: "none" };
+    const reflog = output("reflog", "show", "--format=%H", intent.ref).split(/\s+/);
+    if (!reflog.includes(intent.commit)) return { kind: "none" };
+    const unmerged = command("ls-files", "--unmerged");
+    if (unmerged.error || unmerged.status !== 0 || unmerged.stdout.trim()) return { kind: "none" };
+    const matchesTree = (tree: string) => {
+      const result = command("diff-index", "--cached", "--quiet", "--ita-visible-in-index", tree, "--");
+      if (result.error || ![0, 1].includes(result.status ?? -1)) throw new Error("Index proof failed");
+      return result.status === 0;
+    };
+    if (matchesTree(intent.commit)) return { kind: "installed" };
+    if (matchesTree(intent.head)) return { kind: "repairable" };
+  } catch {
+    // Missing or ambiguous local evidence is not proof.
+  }
+  return { kind: "none" };
+}
+
+const hashReceipt = (value: string) => createHash("sha256").update(value).digest("hex");

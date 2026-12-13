@@ -1,0 +1,93 @@
+// Failure modes: a moved ref or a matching tree from another worktree must not masquerade as an installed commit; unrelated staged entries must never be treated as repairable.
+import { strict as assert } from "node:assert";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { proveLocalCommitInstall } from "../examples/recipes/issue-tracker/local-install-proof.ts";
+
+const hash = (value: string) => createHash("sha256").update(value).digest("hex");
+
+test("local install proof distinguishes complete and index-only installation without changing Git state", () => {
+  const repo = mkdtempSync(join(tmpdir(), "local-install-proof-"));
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+  try {
+    git("init", "-q", "-b", "feature/jy/proof");
+    git("config", "user.name", "Test");
+    git("config", "user.email", "test@example.com");
+    writeFileSync(join(repo, "file"), "base");
+    git("add", "file");
+    git("commit", "-qm", "base");
+    const head = git("rev-parse", "HEAD");
+    writeFileSync(join(repo, "file"), "candidate");
+    git("add", "file");
+    const tree = git("write-tree");
+    const receipt = "completed";
+    const commit = git("commit-tree", tree, "-p", head, "-m", `Complete item\n\nReceipt-SHA256: ${hash(receipt)}`);
+    const ref = git("symbolic-ref", "HEAD");
+    git("update-ref", ref, commit, head);
+    const stateDirectory = join(repo, ".git", "issue-tracker-workspaces");
+    mkdirSync(stateDirectory, { recursive: true });
+    const input = {
+      cwd: repo,
+      stateDirectory,
+      intent: { itemId: "item", path: repo, ref, head, commit, tree, receipt },
+    };
+    const state = () => ({ ref: git("rev-parse", ref), index: git("ls-files", "--stage") });
+
+    git("read-tree", head);
+    const beforeRepair = state();
+    assert.deepEqual(proveLocalCommitInstall(input), { kind: "repairable" });
+    assert.deepEqual(state(), beforeRepair, "proof must not change ref or index");
+
+    git("read-tree", commit);
+    const beforeInstalled = state();
+    assert.deepEqual(proveLocalCommitInstall(input), { kind: "installed" });
+    assert.deepEqual(state(), beforeInstalled);
+
+    writeFileSync(join(repo, "unrelated"), "staged");
+    git("add", "unrelated");
+    assert.deepEqual(proveLocalCommitInstall(input), { kind: "none" }, "unrelated staged content fails closed");
+
+    git("read-tree", commit);
+    const wrongRef = "refs/heads/feature/jy/other";
+    git("branch", "other", head);
+    git("symbolic-ref", "HEAD", wrongRef);
+    assert.deepEqual(proveLocalCommitInstall(input), { kind: "none" }, "another direct worktree ref fails closed");
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("local install proof rejects a different worktree and a mismatched journal path", () => {
+  const root = mkdtempSync(join(tmpdir(), "local-install-worktree-proof-"));
+  const repo = join(root, "repo");
+  const other = join(root, "other");
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  try {
+    mkdirSync(repo);
+    git(repo, "init", "-q", "-b", "feature/jy/proof");
+    git(repo, "config", "user.name", "Test");
+    git(repo, "config", "user.email", "test@example.com");
+    writeFileSync(join(repo, "file"), "base");
+    git(repo, "add", "file");
+    git(repo, "commit", "-qm", "base");
+    git(repo, "worktree", "add", "--detach", other, "HEAD");
+    const head = git(other, "rev-parse", "HEAD");
+    const tree = git(other, "rev-parse", "HEAD^{tree}");
+    const ref = "refs/heads/feature/jy/proof";
+    const stateDirectory = join(repo, ".git", "issue-tracker-workspaces");
+    mkdirSync(stateDirectory, { recursive: true });
+    const intent = { itemId: "item", path: other, ref, head, commit: head, tree, receipt: "" };
+    assert.deepEqual(proveLocalCommitInstall({ cwd: other, stateDirectory, intent }), { kind: "none" });
+    assert.deepEqual(
+      proveLocalCommitInstall({ cwd: other, stateDirectory, intent: { ...intent, path: repo } }),
+      { kind: "none" },
+      "an intent bound to a different worktree fails closed",
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

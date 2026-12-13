@@ -33,6 +33,7 @@ import { workspaceStateDir } from "./workspace.ts";
 import { lockWorkspace } from "./workspace-lock.ts";
 import { withStopFence, writeStopFence } from "./stop-fence.ts";
 import { installCommitUnderStopFence } from "./commit-install-fence.ts";
+import { proveLocalCommitInstall } from "./local-install-proof.ts";
 import { preflight, protectedWorkspace } from "./launcher-preflight.ts";
 import { publishProgress, publishRealignmentProgress } from "./progress.ts";
 import { readableScreenshot } from "./screenshot.ts";
@@ -1660,9 +1661,14 @@ try {
                 throw new Error("Development agreement is no longer current");
               if (approvedScreenshot) checkScreenshot(approvedScreenshot);
             }
-            const indexTree = git("write-tree");
-            if (indexTree !== git("rev-parse", `${intent.head}^{tree}`) && indexTree !== intent.tree)
-              throw new Error("Workspace index changed");
+            if (current === intent.commit) {
+              if (proveLocalCommitInstall({ cwd: result.path, stateDirectory: stateDir, intent }).kind === "none")
+                throw new Error("Workspace index changed");
+            } else {
+              const indexTree = git("write-tree");
+              if (indexTree !== git("rev-parse", `${intent.head}^{tree}`) && indexTree !== intent.tree)
+                throw new Error("Workspace index changed");
+            }
             verifyDesignBeforeInstall(current === intent.head);
             if (current === intent.head && intent.installState === "unattempted") {
               const temporary = `${intentPath}.${process.pid}.tmp`;
