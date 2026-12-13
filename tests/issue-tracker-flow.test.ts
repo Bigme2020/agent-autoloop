@@ -311,6 +311,7 @@ test("closed workspace rebuilds B with its original session and invalidates the 
     }
     throw new Error(`Missing card ${title}`);
   };
+  let receiverSettled = false;
   try {
     await source.event({
       id: "closed-workspace-198",
@@ -329,12 +330,28 @@ test("closed workspace rebuilds B with its original session and invalidates the 
     fake.workspaces = [];
     writeFileSync(cmuxState, JSON.stringify(fake));
     await owner.answer(question.id, { choice: 0 });
+    let replaced = false;
     for (let i = 0; i < 200; i++) {
       await worker.tick();
-      const current = JSON.parse(readFileSync(currentPath, "utf8"));
-      if (current.entry.workspace !== old.entry.workspace && worker.entries().length === 0) break;
+      let current;
+      try {
+        current = JSON.parse(readFileSync(currentPath, "utf8"));
+      } catch (error) {
+        if (error instanceof Error && "code" in error && error.code === "ENOENT") {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          continue;
+        }
+        throw error;
+      }
+      if (current.entry.workspace !== old.entry.workspace) {
+        replaced = true;
+        break;
+      }
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
+    assert.ok(replaced, "development route was not replaced");
+    await drain();
+    receiverSettled = true;
     const current = JSON.parse(readFileSync(currentPath, "utf8"));
     assert.notEqual(current.entry.workspace, old.entry.workspace);
     assert.equal(current.entry.session, old.entry.session);
@@ -364,6 +381,7 @@ test("closed workspace rebuilds B with its original session and invalidates the 
     assert.notEqual(stale.status, 0);
     assert.match(stale.stderr, /Development route changed/);
   } finally {
+    if (!receiverSettled) await drain();
     writeFileSync(cmux, originalCmux);
     writeFileSync(itemPath, JSON.stringify(item));
     for (const path of [alignmentOutput, cmuxState, piLog, launchLog]) rmSync(path, { force: true });
