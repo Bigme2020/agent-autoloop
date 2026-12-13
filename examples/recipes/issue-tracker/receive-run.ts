@@ -1395,11 +1395,15 @@ try {
           };
           check(expected);
           if (next) {
-            const command = spawnSync("git", [...hardenGit, "update-ref", "--no-deref", pinnedRef, next, expected], {
-              cwd: result.path,
-              env: gitEnv,
-              encoding: "utf8",
-            });
+            const command = spawnSync(
+              "git",
+              [...hardenGit, "update-ref", "--create-reflog", "--no-deref", pinnedRef, next, expected],
+              {
+                cwd: result.path,
+                env: gitEnv,
+                encoding: "utf8",
+              },
+            );
             if (command.error || command.status !== 0) throw new Error("Task ref changed");
           }
           check(next ?? expected);
@@ -1684,6 +1688,12 @@ try {
               journalUnchanged: () => readFileSync(intentPath, "utf8") === intentJournal,
               currentRef: directRef,
               advanceRef: (expected, next) => refTransaction(expected, next),
+              validateRecoveryIndex: () => {
+                if (
+                  proveLocalCommitInstall({ cwd: result.path, stateDirectory: stateDir, intent }).kind !== "repairable"
+                )
+                  throw new Error("Workspace index changed during recovery");
+              },
               installIndex: (stopped) => {
                 git("read-tree", intent.commit);
                 if (!stopped) {
@@ -2011,6 +2021,7 @@ try {
                   journalUnchanged: () => readFileSync(intentPath, "utf8") === installingJournal,
                   currentRef: directRef,
                   advanceRef: (expected, next) => refTransaction(expected, next),
+                  validateRecoveryIndex: () => {},
                   installIndex: (stopped) => {
                     realIndex("read-tree", commit);
                     if (!stopped) {

@@ -2,7 +2,7 @@
 import { strict as assert } from "node:assert";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -56,6 +56,50 @@ test("local install proof distinguishes complete and index-only installation wit
     git("branch", "other", head);
     git("symbolic-ref", "HEAD", wrongRef);
     assert.deepEqual(proveLocalCommitInstall(input), { kind: "none" }, "another direct worktree ref fails closed");
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("local install proof requires the exact ref transition and rejects ignored staged gitlinks", () => {
+  const repo = mkdtempSync(join(tmpdir(), "local-install-proof-edge-"));
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+  try {
+    git("init", "-q", "-b", "feature/jy/proof");
+    git("config", "user.name", "Test");
+    git("config", "user.email", "test@example.com");
+    writeFileSync(join(repo, "file"), "base");
+    git("add", "file");
+    git("commit", "-qm", "base");
+    const head = git("rev-parse", "HEAD");
+    const tree = git("rev-parse", "HEAD^{tree}");
+    const receipt = "completed";
+    const commit = git("commit-tree", tree, "-p", head, "-m", `Complete item\n\nReceipt-SHA256: ${hash(receipt)}`);
+    const ref = git("symbolic-ref", "HEAD");
+    const stateDirectory = join(repo, ".git", "issue-tracker-workspaces");
+    mkdirSync(stateDirectory, { recursive: true });
+    const input = {
+      cwd: repo,
+      stateDirectory,
+      intent: { itemId: "item", path: repo, ref, head, commit, tree, receipt },
+    };
+
+    git("update-ref", "--create-reflog", ref, commit, head);
+    assert.deepEqual(proveLocalCommitInstall(input), { kind: "installed" });
+    const reflog = git("rev-parse", "--git-path", `logs/${ref}`);
+    unlinkSync(join(repo, reflog));
+    assert.deepEqual(proveLocalCommitInstall(input), { kind: "none" }, "missing transition evidence fails closed");
+    git("update-ref", "--create-reflog", ref, head, commit);
+    git("update-ref", "--create-reflog", ref, commit, head);
+    assert.deepEqual(proveLocalCommitInstall(input), { kind: "installed" });
+
+    git("config", "submodule.ignore", "all");
+    git("update-index", "--add", "--cacheinfo", `160000,${head},gitlink`);
+    assert.deepEqual(
+      proveLocalCommitInstall(input),
+      { kind: "none" },
+      "ignored staged gitlinks must count as staged changes",
+    );
   } finally {
     rmSync(repo, { recursive: true, force: true });
   }

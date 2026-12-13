@@ -28,6 +28,7 @@ test("a stop marker written after recovery eligibility read prevents a new ref m
           journalUnchanged: () => true,
           currentRef: () => head,
           advanceRef: () => calls.push("advance"),
+          validateRecoveryIndex: () => calls.push("validate"),
           installIndex: () => calls.push("index"),
         }),
       /Invalid stopped commit repair/,
@@ -38,7 +39,7 @@ test("a stop marker written after recovery eligibility read prevents a new ref m
   }
 });
 
-test("after-stop recovery repairs only the index for a validated pre-stop ref CAS", () => {
+test("after-stop recovery proves the index under fences but rejects an unsafe overwrite", () => {
   const stateDirectory = mkdtempSync(join(tmpdir(), "issue-partial-install-"));
   const calls: string[] = [];
   let ref = head;
@@ -59,6 +60,7 @@ test("after-stop recovery repairs only the index for a validated pre-stop ref CA
             assert.equal(expected, head);
             ref = next;
           },
+          validateRecoveryIndex: () => calls.push("validate"),
           installIndex: () => {
             if (first) {
               first = false;
@@ -69,22 +71,24 @@ test("after-stop recovery repairs only the index for a validated pre-stop ref CA
       /simulated index failure/,
     );
     writeFileSync(marker, "stop");
-    assert.equal(
-      installCommitUnderStopFence({
-        stateDirectory,
-        itemId,
-        markerPath: marker,
-        head,
-        commit,
-        journalUnchanged: () => true,
-        currentRef: () => ref,
-        advanceRef: () => calls.push("must-not-advance"),
-        installIndex: () => calls.push("repair-index"),
-      }),
-      true,
+    assert.throws(
+      () =>
+        installCommitUnderStopFence({
+          stateDirectory,
+          itemId,
+          markerPath: marker,
+          head,
+          commit,
+          journalUnchanged: () => true,
+          currentRef: () => ref,
+          advanceRef: () => calls.push("must-not-advance"),
+          validateRecoveryIndex: () => calls.push("validate-repair"),
+          installIndex: () => calls.push("must-not-repair"),
+        }),
+      /Unsafe stopped commit index repair/,
     );
     assert.equal(ref, commit);
-    assert.deepEqual(calls, ["repair-index"]);
+    assert.deepEqual(calls, ["validate-repair"]);
     assert.throws(
       () =>
         installCommitUnderStopFence({
@@ -96,11 +100,12 @@ test("after-stop recovery repairs only the index for a validated pre-stop ref CA
           journalUnchanged: () => false,
           currentRef: () => ref,
           advanceRef: () => calls.push("must-not-advance"),
+          validateRecoveryIndex: () => calls.push("must-not-validate"),
           installIndex: () => calls.push("must-not-repair"),
         }),
       /Invalid stopped commit repair/,
     );
-    assert.deepEqual(calls, ["repair-index"]);
+    assert.deepEqual(calls, ["validate-repair"]);
   } finally {
     rmSync(stateDirectory, { recursive: true, force: true });
   }

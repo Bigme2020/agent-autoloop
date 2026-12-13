@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { realpathSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
 
 type CommitIntent = {
@@ -38,6 +38,26 @@ export function proveLocalCommitInstall(input: {
       GIT_CONFIG_NOSYSTEM: "1",
       GIT_CONFIG_GLOBAL: "/dev/null",
       GIT_OPTIONAL_LOCKS: "0",
+      GIT_NO_LAZY_FETCH: "1",
+      GIT_NO_REPLACE_OBJECTS: "1",
+      GIT_ALLOW_PROTOCOL: "",
+      GIT_DIR: undefined,
+      GIT_WORK_TREE: undefined,
+      GIT_INDEX_FILE: undefined,
+      GIT_COMMON_DIR: undefined,
+      GIT_OBJECT_DIRECTORY: undefined,
+      GIT_ALTERNATE_OBJECT_DIRECTORIES: undefined,
+      GIT_CEILING_DIRECTORIES: undefined,
+      GIT_DISCOVERY_ACROSS_FILESYSTEM: undefined,
+      GIT_NAMESPACE: undefined,
+      GIT_SHALLOW_FILE: undefined,
+      GIT_GRAFT_FILE: undefined,
+      GIT_REPLACE_REF_BASE: undefined,
+      GIT_CONFIG: undefined,
+      GIT_CONFIG_COUNT: undefined,
+      GIT_CONFIG_PARAMETERS: undefined,
+      GIT_CONFIG_KEY_0: undefined,
+      GIT_CONFIG_VALUE_0: undefined,
     };
     const command = (...args: string[]) =>
       spawnSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", ...args], {
@@ -74,12 +94,21 @@ export function proveLocalCommitInstall(input: {
       `Complete ${intent.itemId}\n\nReceipt-SHA256: ${receiptHash}`
     )
       return { kind: "none" };
-    const reflog = output("reflog", "show", "--format=%H", intent.ref).split(/\s+/);
-    if (!reflog.includes(intent.commit)) return { kind: "none" };
+    const reflogPath = resolve(cwd, output("rev-parse", "--git-path", `logs/${intent.ref}`));
+    const latestTransition = readFileSync(reflogPath, "utf8").trimEnd().split("\n").at(-1)?.split(" ", 3);
+    if (latestTransition?.[0] !== intent.head || latestTransition?.[1] !== intent.commit) return { kind: "none" };
     const unmerged = command("ls-files", "--unmerged");
     if (unmerged.error || unmerged.status !== 0 || unmerged.stdout.trim()) return { kind: "none" };
     const matchesTree = (tree: string) => {
-      const result = command("diff-index", "--cached", "--quiet", "--ita-visible-in-index", tree, "--");
+      const result = command(
+        "diff-index",
+        "--cached",
+        "--quiet",
+        "--ita-visible-in-index",
+        "--ignore-submodules=none",
+        tree,
+        "--",
+      );
       if (result.error || ![0, 1].includes(result.status ?? -1)) throw new Error("Index proof failed");
       return result.status === 0;
     };
