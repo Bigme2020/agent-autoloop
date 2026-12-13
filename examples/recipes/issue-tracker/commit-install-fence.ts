@@ -30,7 +30,7 @@ export function installCommitUnderStopFence(input: {
       }
       if (!input.journalUnchanged()) throw new Error("Invalid commit installation state");
       if (input.mode === "installed-writeback") {
-        if (current !== input.commit) throw new Error("Invalid installed commit writeback");
+        if (current !== input.commit || !input.proveInstalled()) throw new Error("Invalid installed commit writeback");
         input.markInstalled();
         return false;
       }

@@ -15,6 +15,15 @@ type CommitIntent = {
 
 export type LocalInstallProof = { kind: "installed" | "repairable" | "none" };
 
+export function requireMarkerlessWriteback(input: {
+  current: string;
+  commit: string;
+  latestProof: LocalInstallProof;
+}): void {
+  if (input.current !== input.commit || input.latestProof.kind !== "installed")
+    throw new Error("Commit installation is ambiguous");
+}
+
 export function proveLocalCommitInstall(input: {
   cwd: string;
   stateDirectory: string;

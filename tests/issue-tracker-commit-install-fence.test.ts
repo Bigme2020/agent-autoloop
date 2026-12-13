@@ -1,4 +1,4 @@
-// Failure modes: stop wins after recovery's last eligibility read but before ref CAS; after a pre-stop CAS, stop blocks repair of the already-advanced ref's index; a ref rewind after installed proof must not trigger a new install.
+// Failure modes: stop wins after recovery's last eligibility read but before ref CAS; after a pre-stop CAS, stop blocks repair of the already-advanced ref's index; rewound refs and missing latest install proof must not trigger install or marking.
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -36,6 +36,35 @@ test("an installed writeback proof rejects a ref rewind without moving ref, inde
     );
     assert.equal(ref, head, "the ref drift is not repaired");
     assert.equal(existsSync(stopFencePath(stateDirectory, itemId)), false, "no installed marker is written");
+    assert.deepEqual(calls, []);
+  } finally {
+    rmSync(stateDirectory, { recursive: true, force: true });
+  }
+});
+
+test("installed writeback rejects a missing latest proof without marking or changing Git state", () => {
+  const stateDirectory = mkdtempSync(join(tmpdir(), "issue-missing-install-proof-"));
+  const calls: string[] = [];
+  try {
+    assert.throws(
+      () =>
+        installCommitUnderStopFence({
+          stateDirectory,
+          itemId,
+          head,
+          commit,
+          mode: "installed-writeback",
+          journalUnchanged: () => true,
+          currentRef: () => commit,
+          advanceRef: () => calls.push("advance"),
+          validateRecoveryIndex: () => calls.push("validate"),
+          proveInstalled: () => false,
+          markInstalled: () => calls.push("mark"),
+          installIndex: () => calls.push("index"),
+        }),
+      /Invalid installed commit writeback/,
+    );
+    assert.equal(existsSync(stopFencePath(stateDirectory, itemId)), false);
     assert.deepEqual(calls, []);
   } finally {
     rmSync(stateDirectory, { recursive: true, force: true });

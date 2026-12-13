@@ -33,7 +33,7 @@ import { workspaceStateDir } from "./workspace.ts";
 import { lockWorkspace } from "./workspace-lock.ts";
 import { withStopFence, writeStopFence } from "./stop-fence.ts";
 import { installCommitUnderStopFence } from "./commit-install-fence.ts";
-import { proveLocalCommitInstall } from "./local-install-proof.ts";
+import { proveLocalCommitInstall, requireMarkerlessWriteback } from "./local-install-proof.ts";
 import { preflight, protectedWorkspace } from "./launcher-preflight.ts";
 import { publishProgress, publishRealignmentProgress } from "./progress.ts";
 import { readableScreenshot } from "./screenshot.ts";
@@ -1608,6 +1608,12 @@ try {
           if (git("symbolic-ref", "--no-recurse", "HEAD") !== intent.ref) throw new Error("Task ref changed");
           const current = directRef();
           if (current !== intent.head && current !== intent.commit) throw new Error("Task ref changed");
+          if (markerlessInstalled)
+            requireMarkerlessWriteback({
+              current,
+              commit: intent.commit,
+              latestProof: proveLocalCommitInstall({ cwd: result.path, stateDirectory: stateDir, intent }),
+            });
           rmSync(output, { force: true });
           const recheck = verify();
           if (recheck.error || recheck.status !== 0 || !existsSync(output))
@@ -1671,6 +1677,12 @@ try {
                 throw new Error("Development agreement is no longer current");
               if (approvedScreenshot) checkScreenshot(approvedScreenshot);
             }
+            if (markerlessInstalled)
+              requireMarkerlessWriteback({
+                current: directRef(),
+                commit: intent.commit,
+                latestProof: proveLocalCommitInstall({ cwd: result.path, stateDirectory: stateDir, intent }),
+              });
             let installedProof = intent.installed === intent.commit;
             if (current === intent.commit && !installedProof) {
               const proof = proveLocalCommitInstall({ cwd: result.path, stateDirectory: stateDir, intent });

@@ -1,4 +1,4 @@
-// Failure modes: a moved ref or a matching tree from another worktree must not masquerade as an installed commit; unrelated staged entries must never be treated as repairable.
+// Failure modes: a moved ref or a matching tree from another worktree must not masquerade as an installed commit; unrelated staged entries must never be treated as repairable; an initially proven markerless install must not become an install after a ref rewind.
 import { strict as assert } from "node:assert";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -6,7 +6,10 @@ import { mkdtempSync, mkdirSync, rmSync, unlinkSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { proveLocalCommitInstall } from "../examples/recipes/issue-tracker/local-install-proof.ts";
+import {
+  proveLocalCommitInstall,
+  requireMarkerlessWriteback,
+} from "../examples/recipes/issue-tracker/local-install-proof.ts";
 
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 
@@ -44,8 +47,24 @@ test("local install proof distinguishes complete and index-only installation wit
 
     git("read-tree", commit);
     const beforeInstalled = state();
-    assert.deepEqual(proveLocalCommitInstall(input), { kind: "installed" });
+    const initialProof = proveLocalCommitInstall(input);
+    assert.deepEqual(initialProof, { kind: "installed" });
     assert.deepEqual(state(), beforeInstalled);
+
+    git("update-ref", ref, head, commit);
+    const latestProof = proveLocalCommitInstall(input);
+    assert.deepEqual(latestProof, { kind: "none" });
+    assert.throws(
+      () => requireMarkerlessWriteback({ current: head, commit, latestProof }),
+      /Commit installation is ambiguous/,
+      "a rewind between initial classification and final read must reject instead of installing",
+    );
+    assert.deepEqual(
+      state(),
+      { ref: head, index: beforeInstalled.index },
+      "rewind rejection must not change ref or index",
+    );
+    git("update-ref", ref, commit, head);
 
     writeFileSync(join(repo, "unrelated"), "staged");
     git("add", "unrelated");
