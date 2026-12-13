@@ -3354,8 +3354,21 @@ test("distinct accepted agreements retry only their exact pending progress check
   const fixtureProgressLog = join(fixtureHome, "progress.log");
   const fixtureLedger = join(fixtureHome, "progress-ledger.json");
   const fixtureLaunchLog = join(fixtureHome, "launch.log");
+  const fixtureLauncher = join(fixtureHome, "launcher.mjs");
+  writeFileSync(
+    fixtureLauncher,
+    `#!${process.execPath}\nimport {appendFileSync} from 'node:fs'; appendFileSync(${JSON.stringify(fixtureLaunchLog)}, process.argv[2]+'\\n');\n`,
+    { mode: 0o700 },
+  );
   const fixtureConfig = join(fixtureHome, "receiver.json");
-  writeFileSync(fixtureConfig, JSON.stringify({ ...JSON.parse(readFileSync(configPath, "utf8")), repo: fixtureRepo }));
+  writeFileSync(
+    fixtureConfig,
+    JSON.stringify({
+      ...JSON.parse(readFileSync(configPath, "utf8")),
+      repo: fixtureRepo,
+      developmentLauncher: fixtureLauncher,
+    }),
+  );
   const next = { ...item, id: "ABC-211", rootId: "ABC-211" };
   const stateDir = join(fixtureRepo, ".git", "issue-tracker-workspaces");
   const digest = createHash("sha256").update(next.id).digest("hex");
@@ -3451,6 +3464,12 @@ test("distinct accepted agreements retry only their exact pending progress check
   const [pendingA, pendingB, unrelatedBefore] = confirmed.map(seedPendingCheckpoint);
   writeFileSync(fixtureItemPath, JSON.stringify(next));
   writeFileSync(contextPath, JSON.stringify({ ...dispatch.context, answers, timers: [] }));
+  const launcherSelfCheck = spawnSync(fixtureLauncher, ["development"], {
+    env: { PATH: process.env.PATH, SHELL: "/bin/sh" },
+    encoding: "utf8",
+  });
+  assert.equal(launcherSelfCheck.status, 0, launcherSelfCheck.stderr);
+  assert.equal(readFileSync(fixtureLaunchLog, "utf8"), "development\n");
   const child = spawnSync(process.execPath, [receiver], {
     cwd: fixtureRepo,
     env: {
@@ -3461,7 +3480,6 @@ test("distinct accepted agreements retry only their exact pending progress check
       FAKE_ITEM: fixtureItemPath,
       FAKE_PROGRESS_LOG: fixtureProgressLog,
       FAKE_PROGRESS_LEDGER: fixtureLedger,
-      FAKE_LAUNCH_LOG: fixtureLaunchLog,
     },
     encoding: "utf8",
   });
@@ -3472,9 +3490,9 @@ test("distinct accepted agreements retry only their exact pending progress check
     "both authenticated routes must reach ambiguity rejection",
   );
   assert.equal(
-    existsSync(fixtureLaunchLog) ? readFileSync(fixtureLaunchLog, "utf8") : "",
-    "",
-    "ambiguous agreements must not launch agent B",
+    readFileSync(fixtureLaunchLog, "utf8"),
+    "development\n",
+    "ambiguous agreements must not launch agent B after the sanitized launcher self-check",
   );
   const writes = readFileSync(fixtureProgressLog, "utf8")
     .trim()
