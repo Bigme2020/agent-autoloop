@@ -1095,12 +1095,13 @@ try {
       ? JSON.parse(readFileSync(verificationIntentPath, "utf8"))
       : undefined;
     const installedProof =
-      verificationIntent &&
-      typeof verificationIntent.commit === "string" &&
-      verificationIntent.installed === verificationIntent.commit;
+      !!verificationIntent &&
+      (verificationIntent.installed === verificationIntent.commit ||
+        proveLocalCommitInstall({ cwd: result.path, stateDirectory: stateDir, intent: verificationIntent }).kind ===
+          "installed");
     if (route?.binding?.mode === "frontend") {
       const pending = verificationIntent;
-      if (!pending || pending.installed !== pending.commit) {
+      if (!installedProof) {
         try {
           verifyDesign(config, itemId, route.binding.design);
         } catch (error) {
@@ -1486,6 +1487,7 @@ try {
             approvedScreenshot = undefined;
           }
         }
+        let markerlessInstalled = false;
         if (existsSync(intentPath)) {
           const pending = JSON.parse(readFileSync(intentPath, "utf8"));
           if (selected.mode === "frontend" && approvedScreenshot) {
@@ -1527,9 +1529,13 @@ try {
               throw new Error("Invalid commit intent");
             if (pending.installed === pending.commit && pinnedHead !== pending.commit)
               throw new Error("Commit installation is ambiguous");
+            if (pending.installed !== pending.commit)
+              markerlessInstalled =
+                proveLocalCommitInstall({ cwd: result.path, stateDirectory: stateDir, intent: pending }).kind ===
+                "installed";
             try {
               // Installed intents retry tracker writeback without inspecting later edits.
-              if (pending.installed !== pending.commit) checkScreenshot(approvedScreenshot);
+              if (pending.installed !== pending.commit && !markerlessInstalled) checkScreenshot(approvedScreenshot);
             } catch (error) {
               if (
                 !existsSync(screenshotCurrentPath) ||
@@ -1567,7 +1573,7 @@ try {
           if (selected.mode === "frontend") {
             if (!approvedScreenshot || JSON.stringify(intent.screenshot) !== JSON.stringify(approvedScreenshot))
               throw new Error("Frontend screenshot approval required");
-            if (intent.installed !== intent.commit) checkScreenshot(approvedScreenshot);
+            if (intent.installed !== intent.commit && !markerlessInstalled) checkScreenshot(approvedScreenshot);
           }
           const intentMessage = typeof intent.receipt === "string" ? readMessage(intent.receipt) : undefined;
           if (
@@ -1665,15 +1671,17 @@ try {
                 throw new Error("Development agreement is no longer current");
               if (approvedScreenshot) checkScreenshot(approvedScreenshot);
             }
-            if (current === intent.commit) {
-              if (proveLocalCommitInstall({ cwd: result.path, stateDirectory: stateDir, intent }).kind === "none")
-                throw new Error("Workspace index changed");
-            } else {
+            let installedProof = intent.installed === intent.commit;
+            if (current === intent.commit && !installedProof) {
+              const proof = proveLocalCommitInstall({ cwd: result.path, stateDirectory: stateDir, intent });
+              if (proof.kind === "none") throw new Error("Workspace index changed");
+              installedProof = proof.kind === "installed";
+            } else if (current !== intent.commit) {
               const indexTree = git("write-tree");
               if (indexTree !== git("rev-parse", `${intent.head}^{tree}`) && indexTree !== intent.tree)
                 throw new Error("Workspace index changed");
             }
-            verifyDesignBeforeInstall(current === intent.head);
+            if (!installedProof) verifyDesignBeforeInstall(current === intent.head);
             if (current === intent.head && intent.installState === "unattempted") {
               const temporary = `${intentPath}.${process.pid}.tmp`;
               intentJournal = JSON.stringify({ ...intent, installState: "attempted" });
@@ -1694,6 +1702,9 @@ try {
                 )
                   throw new Error("Workspace index changed during recovery");
               },
+              proveInstalled: () =>
+                proveLocalCommitInstall({ cwd: result.path, stateDirectory: stateDir, intent }).kind === "installed",
+              markInstalled,
               installIndex: (stopped) => {
                 git("read-tree", intent.commit);
                 if (!stopped) {
@@ -2022,6 +2033,8 @@ try {
                   currentRef: directRef,
                   advanceRef: (expected, next) => refTransaction(expected, next),
                   validateRecoveryIndex: () => {},
+                  proveInstalled: () => false,
+                  markInstalled,
                   installIndex: (stopped) => {
                     realIndex("read-tree", commit);
                     if (!stopped) {

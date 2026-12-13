@@ -10,6 +10,7 @@ import { setup } from "./helpers.ts";
 import { hubClient } from "../protocol/client.ts";
 import { readMessage, resultFrom } from "../worker/contract.ts";
 import { alignmentSession } from "../examples/recipes/issue-tracker/cmux.ts";
+import { proveLocalCommitInstall } from "../examples/recipes/issue-tracker/local-install-proof.ts";
 
 const home = setup("issue-receiver-flow");
 const repo = join(home, "hasaki");
@@ -2731,6 +2732,7 @@ async function screenshotRecovery(
     | "attempted"
     | "ambiguous"
     | "writeback"
+    | "installed-writeback"
     | "legacy-material"
     | "legacy-partial"
     | "design-partial"
@@ -2752,13 +2754,15 @@ async function screenshotRecovery(
               ? "SHOT-6"
               : installState === "legacy-material"
                 ? "SHOT-5"
-                : installState === "writeback"
-                  ? "SHOT-4"
-                  : installState === "ambiguous"
-                    ? "SHOT-3"
-                    : installState
-                      ? "SHOT-1"
-                      : "SHOT-2";
+                : installState === "installed-writeback"
+                  ? "SHOT-11"
+                  : installState === "writeback"
+                    ? "SHOT-4"
+                    : installState === "ambiguous"
+                      ? "SHOT-3"
+                      : installState
+                        ? "SHOT-1"
+                        : "SHOT-2";
   const title = `确认截图需求 ${id}`;
   const next = { ...item, id, rootId: id };
   const originalPi = readFileSync(pi, "utf8");
@@ -2835,7 +2839,7 @@ async function screenshotRecovery(
     await owner.answer(invalidImage.id, { choice: 0 });
     const screenshot = await waitCard("验收截图");
     const revisionFile = join(home, `design-revision-${id}`);
-    if (installState === "design-partial" || installState === "writeback") {
+    if (installState === "design-partial" || installState === "writeback" || installState === "installed-writeback") {
       writeFileSync(revisionFile, "fixture-revision");
       const currentConfig = JSON.parse(readFileSync(configPath, "utf8"));
       currentConfig.designVerifier = [
@@ -2972,7 +2976,12 @@ async function screenshotRecovery(
     const pending = JSON.parse(readFileSync(pendingPath, "utf8"));
     assertAgreementOnly();
     assert.equal(pending.installed, undefined);
-    if (installState === "writeback" || installState === "legacy-partial" || installState === "design-partial") {
+    if (
+      installState === "writeback" ||
+      installState === "installed-writeback" ||
+      installState === "legacy-partial" ||
+      installState === "design-partial"
+    ) {
       const localGit = (...args: string[]) => execFileSync(realGit, args, { cwd: worktree, encoding: "utf8" }).trim();
       const commit = pending.commit;
       writeFileSync(recoveryMarker, "1");
@@ -2983,6 +2992,47 @@ async function screenshotRecovery(
       assert.equal(localGit("write-tree"), localGit("rev-parse", `${before}^{tree}`));
       assert.equal(JSON.parse(readFileSync(pendingPath, "utf8")).installed, undefined);
       assertAgreementOnly();
+      if (installState === "installed-writeback") {
+        localGit("read-tree", commit);
+        writeFileSync(revisionFile, "fixture-revision-2");
+        const installedIndex = localGit("write-tree");
+        const installedRef = localGit("rev-parse", "HEAD");
+        const installedObjects = localGit(
+          "cat-file",
+          "--batch-all-objects",
+          "--batch-check=%(objectname) %(objecttype)",
+        );
+        const journal = JSON.parse(readFileSync(pendingPath, "utf8"));
+        assert.equal(journal.installed, undefined);
+        assert.deepEqual(
+          proveLocalCommitInstall({
+            cwd: worktree,
+            stateDirectory: join(repo, ".git", "issue-tracker-workspaces"),
+            intent: journal,
+          }),
+          { kind: "installed" },
+        );
+        const progressBefore = readFileSync(progressLog, "utf8");
+        const launches = readFileSync(launchLog, "utf8");
+        await owner.answer(partial.id, { choice: 0 });
+        for (let i = 0; i < 250; i++) {
+          await worker.tick();
+          if (activities().length === 2 && worker.entries().length === 0) break;
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        assert.equal(activities().length, 2, "an already-installed commit retries the tracker writeback exactly once");
+        assert.ok(readFileSync(progressLog, "utf8").startsWith(progressBefore));
+        assert.equal(localGit("rev-parse", "HEAD"), installedRef);
+        assert.equal(localGit("write-tree"), installedIndex);
+        assert.equal(
+          localGit("cat-file", "--batch-all-objects", "--batch-check=%(objectname) %(objecttype)"),
+          installedObjects,
+          "replaying installed writeback must not create Git objects",
+        );
+        assert.equal(JSON.parse(readFileSync(pendingPath, "utf8")).installed, commit);
+        assert.equal(readFileSync(launchLog, "utf8"), launches);
+        return;
+      }
       if (installState === "design-partial") {
         const intentBefore = readFileSync(pendingPath, "utf8");
         const index = localGit("write-tree");
@@ -3251,6 +3301,9 @@ test("design revision drift during partial installation holds Git state and asks
 
 test("frontend progress waits for exact screenshot approval and local installation, then replays only writeback", () =>
   screenshotRecovery("writeback"));
+
+test("fully installed markerless recovery skips stale design checks and retries only tracker writeback", () =>
+  screenshotRecovery("installed-writeback"));
 
 test("confirmation of the complete agreement starts an independent development session", async () => {
   const next = { ...item, id: "ABC-2", rootId: "ABC-2" };

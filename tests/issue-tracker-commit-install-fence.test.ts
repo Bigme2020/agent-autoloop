@@ -29,6 +29,8 @@ test("a stop marker written after recovery eligibility read prevents a new ref m
           currentRef: () => head,
           advanceRef: () => calls.push("advance"),
           validateRecoveryIndex: () => calls.push("validate"),
+          proveInstalled: () => false,
+          markInstalled: () => calls.push("mark"),
           installIndex: () => calls.push("index"),
         }),
       /Invalid stopped commit repair/,
@@ -61,6 +63,8 @@ test("after-stop recovery proves the index under fences but rejects an unsafe ov
             ref = next;
           },
           validateRecoveryIndex: () => calls.push("validate"),
+          proveInstalled: () => false,
+          markInstalled: () => calls.push("mark"),
           installIndex: () => {
             if (first) {
               first = false;
@@ -83,6 +87,8 @@ test("after-stop recovery proves the index under fences but rejects an unsafe ov
           currentRef: () => ref,
           advanceRef: () => calls.push("must-not-advance"),
           validateRecoveryIndex: () => calls.push("validate-repair"),
+          proveInstalled: () => false,
+          markInstalled: () => calls.push("must-not-mark"),
           installIndex: () => calls.push("must-not-repair"),
         }),
       /Unsafe stopped commit index repair/,
@@ -101,11 +107,32 @@ test("after-stop recovery proves the index under fences but rejects an unsafe ov
           currentRef: () => ref,
           advanceRef: () => calls.push("must-not-advance"),
           validateRecoveryIndex: () => calls.push("must-not-validate"),
+          proveInstalled: () => false,
+          markInstalled: () => calls.push("must-not-mark"),
           installIndex: () => calls.push("must-not-repair"),
         }),
       /Invalid stopped commit repair/,
     );
     assert.deepEqual(calls, ["validate-repair"]);
+    assert.throws(
+      () =>
+        installCommitUnderStopFence({
+          stateDirectory,
+          itemId,
+          markerPath: marker,
+          head,
+          commit,
+          journalUnchanged: () => true,
+          currentRef: () => ref,
+          advanceRef: () => calls.push("must-not-advance"),
+          validateRecoveryIndex: () => calls.push("validate-installed-stop"),
+          proveInstalled: () => true,
+          markInstalled: () => calls.push("must-not-mark"),
+          installIndex: () => calls.push("must-not-repair"),
+        }),
+      /Unsafe stopped commit index repair/,
+    );
+    assert.deepEqual(calls, ["validate-repair", "validate-installed-stop"]);
   } finally {
     rmSync(stateDirectory, { recursive: true, force: true });
   }
