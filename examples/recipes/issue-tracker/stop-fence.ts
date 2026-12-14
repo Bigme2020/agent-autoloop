@@ -122,13 +122,14 @@ function existingRun(target: string): { run?: number } {
 export function beginStopAttempt(
   stateDirectory: string,
   binding: { id: string; title: string; run: number },
-): { path: string; attempt: string | null } | null {
+): { path: string; attempt: { contents: string; previous: string | null } } | null {
   return withStopFence(
     stateDirectory,
     binding.id,
     (path) => {
-      if (existsSync(path)) {
-        const marker = JSON.parse(readFileSync(path, "utf8"));
+      const previous = existsSync(path) ? readFileSync(path, "utf8") : null;
+      if (previous !== null) {
+        const marker = JSON.parse(previous);
         if (marker.attempt) return null;
         if (
           (marker.id !== undefined && marker.id !== binding.id) ||
@@ -136,18 +137,25 @@ export function beginStopAttempt(
           typeof marker.title !== "string"
         )
           throw new Error("Conflicting stop fence");
-        return { path, attempt: null };
       }
-      const attempt = JSON.stringify({ ...binding, attempt: randomUUID() });
-      durableMarker(path, JSON.parse(attempt));
-      return { path, attempt };
+      const contents = JSON.stringify({
+        ...(previous === null ? binding : JSON.parse(previous)),
+        attempt: randomUUID(),
+        ...(previous === null ? {} : { confirmed: true }),
+      });
+      durableMarker(path, JSON.parse(contents));
+      return { path, attempt: { contents, previous } };
     },
     true,
   );
 }
 
-export function finishStopAttempt(stateDirectory: string, id: string, attempt: string | null, accepted: boolean): void {
-  if (!attempt) return;
+export function finishStopAttempt(
+  stateDirectory: string,
+  id: string,
+  attempt: { contents: string; previous: string | null },
+  accepted: boolean,
+): void {
   withStopFence(
     stateDirectory,
     id,
@@ -155,12 +163,14 @@ export function finishStopAttempt(stateDirectory: string, id: string, attempt: s
       if (!existsSync(path)) return;
       const contents = readFileSync(path, "utf8");
       const marker = JSON.parse(contents);
-      const original = JSON.parse(attempt);
-      if (contents !== attempt && !(accepted && marker.confirmed === true && marker.attempt === original.attempt))
-        return;
-      if (accepted) {
+      const original = JSON.parse(attempt.contents);
+      if (marker.attempt !== original.attempt) return;
+      if (!accepted && contents !== attempt.contents && marker.confirmed !== true) return;
+      if (!accepted && contents === attempt.contents && attempt.previous !== null) {
+        durableMarker(path, JSON.parse(attempt.previous));
+      } else if (accepted || marker.confirmed === true) {
         delete marker.attempt;
-        delete marker.confirmed;
+        if (attempt.previous === null || JSON.parse(attempt.previous).confirmed !== true) delete marker.confirmed;
         durableMarker(path, marker);
       } else {
         unlinkSync(path);

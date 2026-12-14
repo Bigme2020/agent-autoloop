@@ -201,6 +201,95 @@ test("ambiguous transport retains its fence and a second controller cannot cance
   }
 });
 
+test("existing confirmed and legacy fences admit only one controller through cancellation and notification", async () => {
+  for (const legacy of [false, true]) {
+    const dir = mkdtempSync(join(tmpdir(), "issue-stop-existing-race-"));
+    try {
+      const fence = stopFencePath(dir, item.id);
+      if (legacy) writeFileSync(fence, JSON.stringify({ title: item.title }));
+      else writeStopFence(dir, { id: item.id, title: item.title, run: 41, verified: true });
+      let entered!: () => void;
+      let release!: () => void;
+      const waiting = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      const response = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const first = deps(
+        dir,
+        async () => ({ ...item, status: "COMPLETED" }),
+        async () => {
+          entered();
+          await response;
+        },
+      );
+      const pending = stopActiveRuns(first.dependencies);
+      await waiting;
+      assert.equal(readStopFencePending(fence), false);
+      const second = deps(dir, async () => ({ ...item, status: "COMPLETED" }));
+      assert.deepEqual(await stopActiveRuns(second.dependencies), { stopped: [], paused: [item.id] });
+      assert.deepEqual(second.calls, []);
+      release();
+      assert.deepEqual(await pending, { stopped: [item.id], paused: [] });
+      assert.deepEqual(first.calls, ["cancel:41", "notice:A-13:Avatar"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("controllers cannot overlap notification after cancellation acceptance", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-stop-notice-race-"));
+  try {
+    writeStopFence(dir, { id: item.id, title: item.title, run: 41, verified: true });
+    let entered!: () => void;
+    let release!: () => void;
+    const waiting = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const response = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const first = deps(dir, async () => ({ ...item, status: "COMPLETED" }));
+    first.dependencies.notify = async () => {
+      entered();
+      await response;
+    };
+    const pending = stopActiveRuns(first.dependencies);
+    await waiting;
+    const second = deps(dir, async () => ({ ...item, status: "COMPLETED" }));
+    assert.deepEqual(await stopActiveRuns(second.dependencies), { stopped: [], paused: [item.id] });
+    assert.deepEqual(second.calls, []);
+    release();
+    assert.deepEqual(await pending, { stopped: [item.id], paused: [] });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a legacy fence survives a rejected cancellation and can be retried", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-stop-legacy-409-"));
+  try {
+    const fence = stopFencePath(dir, item.id);
+    const before = JSON.stringify({ title: item.title });
+    writeFileSync(fence, before);
+    const first = deps(
+      dir,
+      async () => ({ ...item, status: "COMPLETED" }),
+      async () => {
+        throw new HubError(409, "stale");
+      },
+    );
+    assert.deepEqual(await stopActiveRuns(first.dependencies), { stopped: [], paused: [item.id] });
+    assert.equal(readFileSync(fence, "utf8"), before);
+    const second = deps(dir, async () => ({ ...item, status: "COMPLETED" }));
+    assert.deepEqual(await stopActiveRuns(second.dependencies), { stopped: [item.id], paused: [] });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("a concurrent controller pauses while the first cancellation is pending", async () => {
   const dir = mkdtempSync(join(tmpdir(), "issue-stop-concurrent-"));
   try {

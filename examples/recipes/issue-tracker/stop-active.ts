@@ -1,4 +1,4 @@
-import { existsSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, openSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { WorkItem } from "./eligibility.ts";
 import { HubError } from "../../../protocol/client.ts";
@@ -216,8 +216,19 @@ export async function stopActiveRuns(deps: StopActiveDependencies): Promise<{ st
         }
         throw error;
       }
-      finishStopAttempt(deps.stateDirectory, candidate.id, reservation.attempt, true);
-      writeFileSync(cancelReceipt, `${candidate.run.id}\n`, { flag: "wx", mode: 0o600 });
+      const receipt = openSync(cancelReceipt, "wx", 0o600);
+      try {
+        writeFileSync(receipt, `${candidate.run.id}\n`);
+        fsyncSync(receipt);
+      } finally {
+        closeSync(receipt);
+      }
+      const directory = openSync(deps.stateDirectory, "r");
+      try {
+        fsyncSync(directory);
+      } finally {
+        closeSync(directory);
+      }
     }
     const notified = `${fence}.notified`;
     if (!existsSync(notified)) {
@@ -228,6 +239,7 @@ export async function stopActiveRuns(deps: StopActiveDependencies): Promise<{ st
       writeFileSync(`${fence}.reported`, "reported\n", { flag: "wx", mode: 0o600 });
       stopped.push(candidate.id);
     }
+    finishStopAttempt(deps.stateDirectory, candidate.id, reservation.attempt, true);
   }
   return { stopped, paused };
 }
