@@ -1,4 +1,4 @@
-// Failure modes: a stop controller accepts unavailable or malformed tracker details; it cancels a run not bound by owner why; it cancels before the durable fence; or owner cancellation does not stop the live worker process and its child.
+// Failure modes: a stop controller accepts unavailable or malformed tracker details; it cancels a run not bound by owner why; it cancels before the durable fence; a real reissued claim is stopped by an old condition; or owner cancellation does not stop the live worker process and its child.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -9,7 +9,7 @@ import { setup } from "./helpers.ts";
 import { stopActiveRuns } from "../examples/recipes/issue-tracker/stop-active.ts";
 import type { WorkItem } from "../examples/recipes/issue-tracker/eligibility.ts";
 import { stopFencePath } from "../examples/recipes/issue-tracker/stop-fence.ts";
-import { hubClient } from "../protocol/client.ts";
+import { HubError, hubClient } from "../protocol/client.ts";
 
 const home = setup("issue-stop-loopback");
 const folder = join(home, "work");
@@ -68,6 +68,87 @@ async function until<T>(read: () => Promise<T>, condition: (value: T) => boolean
   }
   assert.fail("timed out waiting for loopback state");
 }
+
+test("owner stop controller preserves a reissued claim when its original condition becomes stale", async (t) => {
+  const runtime = await import("../host/runtime.ts");
+  const { serve } = await import("../host/http.ts");
+  const sourceKey = runtime.addKey("source", "issue-tracker");
+  const workerKey = runtime.addKey("worker", "receiver");
+  const ownerKey = runtime.addKey("owner", "owner");
+  const server = serve(0);
+  const stateDirectory = mkdtempSync(join(tmpdir(), "issue-stop-stale-fence-"));
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+    rmSync(stateDirectory, { recursive: true, force: true });
+  });
+  await new Promise<void>((resolve) => server.once("listening", resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const url = `http://127.0.0.1:${address.port}`;
+  const owner = hubClient(url, ownerKey);
+  const source = hubClient(url, sourceKey);
+  const worker = hubClient(url, workerKey);
+  await source.event({
+    id: "stop-reissued-13",
+    type: "issue.ready",
+    subject: item.id,
+    detail: JSON.stringify({ id: item.id, excluded: [], unassigned: [] }),
+  });
+  const claim = { claim: "stale-controller-claim", wait: 0, running: [], capacity: true };
+  const first = (await worker.work(claim)).job;
+  assert.ok(first);
+  const initial = (await owner.state()).runs.find((run: any) => run.id === first.run);
+  assert.ok(initial?.cancelCondition);
+  const facts = await owner.why(first.run);
+  assert.ok(
+    facts.some((fact: any) =>
+      fact.changes.some(
+        (change: any) => change.table === "run_events" && change.row.event_id === initial.cancelCondition.events[0],
+      ),
+    ),
+  );
+  const fence = stopFencePath(stateDirectory, item.id);
+  let status = 0;
+  let notices = 0;
+  let reissued: typeof first;
+  const outcome = await stopActiveRuns({
+    state: () => owner.state(),
+    why: (id) => owner.why(id),
+    detail: async () => ({ ...item, status: "COMPLETED" }),
+    cancel: async (id, condition) => {
+      assert.equal(id, first.run);
+      assert.deepEqual(condition, initial.cancelCondition);
+      assert.ok(existsSync(fence));
+      reissued = (await worker.work(claim)).job;
+      assert.equal(reissued.run, first.run);
+      const current = (await owner.state()).runs.find((run: any) => run.id === id);
+      assert.notEqual(current.cancelCondition.issued, condition.issued);
+      try {
+        return await owner.cancel(id, condition);
+      } catch (error) {
+        if (error instanceof HubError) status = error.status;
+        throw error;
+      }
+    },
+    notify: async () => {
+      notices++;
+    },
+    stateDirectory,
+    rule: "issue-tracker-receive",
+    categoryId: "avatar-market",
+    memberId: "me",
+  });
+  assert.deepEqual(outcome, { stopped: [], paused: [item.id] });
+  assert.equal(status, 409);
+  assert.equal(notices, 0);
+  for (const suffix of ["", ".cancelled", ".notified", ".reported"]) assert.equal(existsSync(fence + suffix), false);
+  const current = (await owner.state()).runs.find((run: any) => run.id === first.run);
+  assert.equal(current.state, "claimed");
+  assert.equal(current.stopping, false);
+  await worker.result(reissued.run, reissued.token, { outcome: "done", summary: "new claim completed" });
+  assert.equal((await owner.state()).runs.find((run: any) => run.id === first.run).state, "done");
+});
 
 test("owner stop controller pauses on bad detail, then fences and cancels the exact live run", async (t) => {
   const runtime = await import("../host/runtime.ts");
