@@ -6285,43 +6285,77 @@ for (const legacy of [false, true])
   test(`lost commit progress response preserves the ${legacy ? "legacy " : ""}installed commit and resumes after authorization returns`, async () => {
     const id = legacy ? "ABC-1700" : "ABC-700";
     const next = { ...item, id, rootId: id };
-    writeFileSync(itemPath, JSON.stringify(next));
-    writeFileSync(
-      alignmentOutput,
-      `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-confirm", title: "确认回写恢复", text: "范围：头像\n验收项：检查通过\n待验项：真机", options: ["确认整份约定", "继续讨论"] }] })}\n\`\`\``,
-    );
-    writeFileSync(developmentOutput, "已完成开发");
-    writeFileSync(developmentEdit, "recovery edit");
-    await source.event({
-      id: `progress-recovery-${id}`,
-      type: "issue.ready",
-      subject: next.id,
-      summary: "ready",
-      detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
-    });
-    const waitCard = async (title: string) => {
-      for (let i = 0; i < 250; i++) {
-        await worker.tick();
-        const card = (await owner.state()).cards.find(
-          (c: { title: string; state: string }) => c.title === title && c.state === "open",
-        );
-        if (card && worker.entries().length === 0) return card;
-        await new Promise((resolve) => setTimeout(resolve, 20));
-      }
-      throw new Error(`missing card ${title}`);
-    };
+    let foreignCardId: number | undefined;
     try {
+      await source.event({ id: `foreign-${id}`, type: "issue.ready", subject: `FOREIGN-${id}`, summary: "ready" });
+      const foreignJob = hub.claimNext("receiver", `foreign-${id}`, Date.now());
+      assert.ok(foreignJob);
+      assert.deepEqual(
+        foreignJob.context.events.map((event) => event.subject),
+        [`FOREIGN-${id}`],
+      );
+      hub.finish(foreignJob.run, foreignJob.token, {
+        outcome: "done",
+        ask: [{ title: "请核对工作项和访问权限", text: `foreign ${id}`, options: ["已恢复，继续", "稍后再说"] }],
+      });
+      const foreignCard = hub.all<{ id: number }>("SELECT id FROM cards WHERE run_id=?", [foreignJob.run])[0];
+      assert.ok(foreignCard);
+      foreignCardId = foreignCard.id;
+      assert.equal(
+        (await owner.state()).cards.find(
+          (card: { title: string; state: string }) => card.title === "请核对工作项和访问权限" && card.state === "open",
+        )?.id,
+        foreignCard.id,
+      );
+      writeFileSync(itemPath, JSON.stringify(next));
+      writeFileSync(
+        alignmentOutput,
+        `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-confirm", title: "确认回写恢复", text: "范围：头像\n验收项：检查通过\n待验项：真机", options: ["确认整份约定", "继续讨论"] }] })}\n\`\`\``,
+      );
+      writeFileSync(developmentOutput, "已完成开发");
+      writeFileSync(developmentEdit, "recovery edit");
+      await source.event({
+        id: `progress-recovery-${id}`,
+        type: "issue.ready",
+        subject: next.id,
+        summary: "ready",
+        detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
+      });
+      const waitCard = async (title: string, previousId?: number) => {
+        for (let i = 0; i < 250; i++) {
+          await worker.tick();
+          const matching = hub.all<{ id: number }>("SELECT id FROM cards WHERE lane=? AND title=? AND state=?", [
+            id,
+            title,
+            "open",
+          ]);
+          const card = (await owner.state()).cards.find(
+            (c: { id: number }) => c.id !== previousId && matching.some((entry) => entry.id === c.id),
+          );
+          if (card && worker.entries().length === 0) return card;
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        throw new Error(`missing card ${title} for ${id}`);
+      };
       const card = await waitCard("确认回写恢复");
       writeFileSync(join(home, "lose-progress"), "commit");
       await approveAgreement(card);
       const recovery = await waitCard("请核对工作项和访问权限");
+      assert.notEqual(recovery.id, foreignCard.id);
       const worktree = join(home, `hasaki-worktree-${id}-avatar`);
       if (legacy) makeLegacyApproval(id);
       const commit = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
       assert.equal(execFileSync("git", ["show", "HEAD:file"], { cwd: worktree, encoding: "utf8" }), "recovery edit");
+      const recorded = JSON.parse(readFileSync(join(home, "progress-ledger.json"), "utf8"));
+      assert.ok(
+        Object.values(recorded).some(
+          (entry: any) => entry.data.target.id === id && entry.data.activity.content.startsWith(`本地提交：${commit}`),
+        ),
+      );
+      assert.equal(existsSync(join(home, "lose-progress")), false);
       writeFileSync(trackerDown, "denied");
       await owner.answer(recovery.id, { choice: 0 });
-      const retry = await waitCard("请核对工作项和访问权限");
+      const retry = await waitCard("请核对工作项和访问权限", recovery.id);
       assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), commit);
       rmSync(trackerDown);
       writeFileSync(
@@ -6376,5 +6410,6 @@ for (const legacy of [false, true])
       ])
         rmSync(path, { force: true });
       writeFileSync(itemPath, JSON.stringify(item));
+      if (foreignCardId !== undefined) await owner.resolve(foreignCardId, "测试结束");
     }
   });
