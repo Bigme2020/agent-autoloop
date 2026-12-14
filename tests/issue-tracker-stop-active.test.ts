@@ -1,12 +1,14 @@
 // Failure modes: unknown tracker identity or ancestry cancels work; an event-text identity stops a different run; cancellation precedes the durable fence; replay sends duplicate notice; a concurrent commit crosses a confirmed stop.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { stopActiveRuns, type StopActiveDependencies } from "../examples/recipes/issue-tracker/stop-active.ts";
 import type { WorkItem } from "../examples/recipes/issue-tracker/eligibility.ts";
+import { HubError } from "../protocol/client.ts";
+import { stopFencePath, writeStopFence } from "../examples/recipes/issue-tracker/stop-fence.ts";
 
 const item: WorkItem = {
   id: "A-13",
@@ -25,12 +27,11 @@ const run = {
   id: 41,
   state: "claimed",
   rule: "issue-tracker-receive",
+  cancelCondition: { issued: 101, events: [78] },
   events: [
     {
       source: "issue-tracker",
       type: "issue.ready",
-      id: 78,
-      detail: JSON.stringify({ id: item.id, excluded: [], unassigned: [] }),
     },
   ],
 };
@@ -46,14 +47,20 @@ function deps(directory: string, detail: (id: string) => Promise<WorkItem | null
       return [
         {
           changes: [
-            { table: "events", key: "78", row: run.events[0] },
-            { table: "runs", key: "41", row: run },
+            {
+              table: "events",
+              key: "78",
+              row: { ...run.events[0], id: 78, detail: JSON.stringify({ id: item.id, excluded: [], unassigned: [] }) },
+            },
+            { table: "run_events", key: "41:78", row: { run_id: 41, event_id: 78 } },
+            { table: "runs", key: "41", row: { id: 41 } },
           ],
         },
       ];
     },
     detail,
-    async cancel(id) {
+    async cancel(id, condition) {
+      assert.deepEqual(condition, { issued: 101, events: [78] });
       assert.doesNotThrow(() => readFileSync(fence), "fence must be durable before cancellation");
       calls.push(`cancel:${id}`);
       await cancel();
@@ -79,6 +86,125 @@ test("confirmed ineligibility fences the exact run before cancellation and sends
     assert.deepEqual(calls, ["cancel:41", "notice:A-13:Avatar"]);
     assert.deepEqual(await stopActiveRuns(dependencies), { stopped: [], paused: [] });
     assert.deepEqual(calls, ["cancel:41", "notice:A-13:Avatar"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("409 removes only its own pending fence, preserving independent confirmation", async () => {
+  for (const confirm of [false, true]) {
+    const dir = mkdtempSync(join(tmpdir(), "issue-stop-rejected-"));
+    try {
+      const fence = stopFencePath(dir, item.id);
+      const attempt = deps(
+        dir,
+        async () => ({ ...item, status: "COMPLETED" }),
+        async () => {
+          if (confirm) writeStopFence(dir, { id: item.id, title: item.title, verified: true });
+          throw new HubError(409, "stale");
+        },
+      );
+      assert.deepEqual(await stopActiveRuns(attempt.dependencies), { stopped: [], paused: [item.id] });
+      assert.equal(existsSync(fence), confirm);
+      assert.deepEqual(attempt.calls, ["cancel:41"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("409 preserves a pending marker changed during the request", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-stop-changed-"));
+  try {
+    const fence = stopFencePath(dir, item.id);
+    const attempt = deps(
+      dir,
+      async () => ({ ...item, status: "COMPLETED" }),
+      async () => {
+        const marker = JSON.parse(readFileSync(fence, "utf8"));
+        writeFileSync(fence, JSON.stringify({ ...marker, title: "changed" }));
+        throw new HubError(409, "stale");
+      },
+    );
+    assert.deepEqual(await stopActiveRuns(attempt.dependencies), { stopped: [], paused: [item.id] });
+    assert.equal(JSON.parse(readFileSync(fence, "utf8")).title, "changed");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a preexisting confirmed fence survives a 409", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-stop-confirmed-"));
+  try {
+    const fence = writeStopFence(dir, { id: item.id, title: item.title, run: 41, verified: true });
+    const before = readFileSync(fence, "utf8");
+    const attempt = deps(
+      dir,
+      async () => ({ ...item, status: "COMPLETED" }),
+      async () => {
+        throw new HubError(409, "stale");
+      },
+    );
+    assert.deepEqual(await stopActiveRuns(attempt.dependencies), { stopped: [], paused: [item.id] });
+    assert.equal(readFileSync(fence, "utf8"), before);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("ambiguous transport retains its fence and a second controller cannot cancel", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-stop-pending-"));
+  try {
+    const attempt = deps(
+      dir,
+      async () => ({ ...item, status: "COMPLETED" }),
+      async () => {
+        throw new Error("offline");
+      },
+    );
+    await assert.rejects(stopActiveRuns(attempt.dependencies), /offline/);
+    const fence = stopFencePath(dir, item.id);
+    const before = readFileSync(fence, "utf8");
+    const second = deps(dir, async () => ({ ...item, status: "COMPLETED" }));
+    assert.deepEqual(await stopActiveRuns(second.dependencies), { stopped: [], paused: [item.id] });
+    assert.equal(readFileSync(fence, "utf8"), before);
+    assert.deepEqual(second.calls, []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a concurrent controller pauses while the first cancellation is pending", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-stop-concurrent-"));
+  try {
+    let entered!: () => void;
+    let release!: () => void;
+    const waiting = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const response = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const first = deps(
+      dir,
+      async () => ({ ...item, status: "COMPLETED" }),
+      async () => {
+        entered();
+        await response;
+        throw new HubError(409, "stale");
+      },
+    );
+    const pending = stopActiveRuns(first.dependencies);
+    await waiting;
+    const second = deps(dir, async () => ({ ...item, status: "COMPLETED" }));
+    assert.deepEqual(await stopActiveRuns(second.dependencies), { stopped: [], paused: [item.id] });
+    assert.deepEqual(second.calls, []);
+    writeStopFence(dir, { id: item.id, title: item.title, verified: true });
+    assert.deepEqual(await stopActiveRuns(second.dependencies), { stopped: [], paused: [item.id] });
+    assert.deepEqual(second.calls, []);
+    release();
+    assert.deepEqual(await pending, { stopped: [], paused: [item.id] });
+    assert.equal(existsSync(stopFencePath(dir, item.id)), true);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -131,6 +257,25 @@ test("an authenticated root category change remains confirmed ineligibility", as
   }
 });
 
+test("missing or mismatched cancel conditions pause without cancellation", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-stop-condition-"));
+  try {
+    for (const cancelCondition of [
+      undefined,
+      { issued: 0, events: [78] },
+      { issued: 101, events: [79] },
+      { issued: 101, events: [78, 79] },
+    ]) {
+      const attempt = deps(dir, async () => ({ ...item, status: "COMPLETED" }));
+      attempt.dependencies.state = async () => ({ runs: [{ ...run, cancelCondition }] });
+      assert.deepEqual(await stopActiveRuns(attempt.dependencies), { stopped: [], paused: ["41"] });
+      assert.deepEqual(attempt.calls, []);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("ambiguous binding and owner API failure cannot stop a different run", async () => {
   const dir = mkdtempSync(join(tmpdir(), "issue-stop-ambiguous-"));
   try {
@@ -138,16 +283,13 @@ test("ambiguous binding and owner API failure cannot stop a different run", asyn
     ambiguous.dependencies.why = async () => [
       {
         changes: [
-          {
-            table: "events",
-            key: "78",
-            row: { ...run.events[0], detail: JSON.stringify({ id: "A-OTHER", excluded: [], unassigned: [] }) },
-          },
-          { table: "runs", key: "41", row: run },
+          { table: "events", key: "78", row: { ...run.events[0], id: 78 } },
+          { table: "run_events", key: "42:78", row: { run_id: 42, event_id: 78 } },
+          { table: "runs", key: "41", row: { id: 41 } },
         ],
       },
     ];
-    assert.deepEqual(await stopActiveRuns(ambiguous.dependencies), { stopped: [], paused: ["A-13"] });
+    assert.deepEqual(await stopActiveRuns(ambiguous.dependencies), { stopped: [], paused: ["41"] });
     assert.deepEqual(ambiguous.calls, []);
     const failure = deps(dir, async () => ({ ...item, status: "COMPLETED" }));
     failure.dependencies.cancel = async () => {

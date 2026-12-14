@@ -1,5 +1,14 @@
 import { randomUUID, createHash } from "node:crypto";
-import { closeSync, existsSync, fsyncSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  fsyncSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import { lockWorkspace } from "./workspace-lock.ts";
 
@@ -33,7 +42,11 @@ export function writeStopFence(
             (!Number.isSafeInteger(marker.run) || (binding.run !== undefined && marker.run !== binding.run)))
         )
           throw new Error("Conflicting stop fence");
-        if (!legacy && (binding.run === undefined || marker.run === binding.run)) {
+        if (
+          !legacy &&
+          (binding.run === undefined || marker.run === binding.run) &&
+          !(marker.attempt && binding.verified)
+        ) {
           const directory = openSync(dirname(target), "r");
           try {
             fsyncSync(directory);
@@ -46,24 +59,97 @@ export function writeStopFence(
       const marker = {
         id: binding.id,
         title: binding.title,
-        ...(binding.run === undefined ? {} : { run: binding.run }),
+        ...(binding.run === undefined ? existingRun(target) : { run: binding.run }),
+        ...pendingConfirmation(target, binding.verified === true),
       };
-      const temporary = `${target}.${process.pid}.${randomUUID()}.tmp`;
-      const fd = openSync(temporary, "wx", 0o600);
-      try {
-        writeFileSync(fd, JSON.stringify(marker));
-        fsyncSync(fd);
-      } finally {
-        closeSync(fd);
-      }
-      renameSync(temporary, target);
-      const directory = openSync(dirname(target), "r");
-      try {
-        fsyncSync(directory);
-      } finally {
-        closeSync(directory);
-      }
+      durableMarker(target, marker);
       return target;
+    },
+    true,
+  );
+}
+
+function syncDirectory(target: string): void {
+  const directory = openSync(dirname(target), "r");
+  try {
+    fsyncSync(directory);
+  } finally {
+    closeSync(directory);
+  }
+}
+
+function durableMarker(target: string, marker: object): void {
+  const temporary = `${target}.${process.pid}.${randomUUID()}.tmp`;
+  const fd = openSync(temporary, "wx", 0o600);
+  try {
+    writeFileSync(fd, JSON.stringify(marker));
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  renameSync(temporary, target);
+  syncDirectory(target);
+}
+
+function pendingConfirmation(target: string, verified: boolean): { attempt?: string; confirmed?: true } {
+  if (!verified || !existsSync(target)) return {};
+  const marker = JSON.parse(readFileSync(target, "utf8"));
+  return typeof marker.attempt === "string" ? { attempt: marker.attempt, confirmed: true } : {};
+}
+
+function existingRun(target: string): { run?: number } {
+  if (!existsSync(target)) return {};
+  const marker = JSON.parse(readFileSync(target, "utf8"));
+  return Number.isSafeInteger(marker.run) ? { run: marker.run } : {};
+}
+
+export function beginStopAttempt(
+  stateDirectory: string,
+  binding: { id: string; title: string; run: number },
+): { path: string; attempt: string | null } | null {
+  return withStopFence(
+    stateDirectory,
+    binding.id,
+    (path) => {
+      if (existsSync(path)) {
+        const marker = JSON.parse(readFileSync(path, "utf8"));
+        if (marker.attempt) return null;
+        if (
+          (marker.id !== undefined && marker.id !== binding.id) ||
+          (marker.run !== undefined && marker.run !== binding.run) ||
+          typeof marker.title !== "string"
+        )
+          throw new Error("Conflicting stop fence");
+        return { path, attempt: null };
+      }
+      const attempt = JSON.stringify({ ...binding, attempt: randomUUID() });
+      durableMarker(path, JSON.parse(attempt));
+      return { path, attempt };
+    },
+    true,
+  );
+}
+
+export function finishStopAttempt(stateDirectory: string, id: string, attempt: string | null, accepted: boolean): void {
+  if (!attempt) return;
+  withStopFence(
+    stateDirectory,
+    id,
+    (path) => {
+      if (!existsSync(path)) return;
+      const contents = readFileSync(path, "utf8");
+      const marker = JSON.parse(contents);
+      const original = JSON.parse(attempt);
+      if (contents !== attempt && !(accepted && marker.confirmed === true && marker.attempt === original.attempt))
+        return;
+      if (accepted) {
+        delete marker.attempt;
+        delete marker.confirmed;
+        durableMarker(path, marker);
+      } else {
+        unlinkSync(path);
+        syncDirectory(path);
+      }
     },
     true,
   );

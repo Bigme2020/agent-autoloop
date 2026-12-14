@@ -1,16 +1,18 @@
 import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { WorkItem } from "./eligibility.ts";
-import { writeStopFence } from "./stop-fence.ts";
+import { HubError } from "../../../protocol/client.ts";
+import { beginStopAttempt, finishStopAttempt } from "./stop-fence.ts";
 
-type RunEvent = { id: string | number; source: string; type: string; detail: string };
-type ActiveRun = { id: number; state: string; rule: string; events: RunEvent[] };
+type RunEvent = { source: string; type: string };
+type CancelCondition = { issued: number; events: number[] };
+type ActiveRun = { id: number; state: string; rule: string; events: RunEvent[]; cancelCondition?: unknown };
 type Fact = { changes: { table: string; key: string; row: unknown }[] };
 export type StopActiveDependencies = {
   state(): Promise<{ runs: ActiveRun[] }>;
   why(run: number): Promise<Fact[]>;
   detail(id: string): Promise<WorkItem | null>;
-  cancel(run: number): Promise<unknown>;
+  cancel(run: number, condition: CancelCondition): Promise<unknown>;
   notify(id: string, title: string): void | Promise<void>;
   stateDirectory: string;
   rule: string;
@@ -20,7 +22,7 @@ export type StopActiveDependencies = {
 
 const object = (value: unknown): Record<string, unknown> | null =>
   value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
-function claimedItem(run: ActiveRun): { id: string; event: RunEvent } | null {
+function claimedItem(run: ActiveRun): { event: RunEvent } | null {
   if (
     !Number.isSafeInteger(run.id) ||
     run.id < 1 ||
@@ -30,39 +32,71 @@ function claimedItem(run: ActiveRun): { id: string; event: RunEvent } | null {
   )
     return null;
   const [event] = run.events;
-  if (event.source !== "issue-tracker" || event.type !== "issue.ready" || typeof event.detail !== "string") return null;
-  let detail: unknown;
+  if (event.source !== "issue-tracker" || event.type !== "issue.ready") return null;
+  return { event };
+}
+function runEventId(runId: number, event: RunEvent, facts: Fact[], condition: CancelCondition): string | null {
+  const linked = facts.flatMap((fact) =>
+    fact.changes
+      .filter((change) => change.table === "run_events")
+      .flatMap((change) => {
+        const row = object(change.row);
+        return row?.run_id === runId && typeof row.event_id === "number" && change.key === `${runId}:${row.event_id}`
+          ? [String(row.event_id)]
+          : [];
+      }),
+  );
+  const events = facts.flatMap((fact) =>
+    fact.changes
+      .filter((change) => change.table === "events")
+      .flatMap((change) => {
+        const row = object(change.row);
+        return row &&
+          linked.includes(change.key) &&
+          change.key === String(row.id) &&
+          row.source === event.source &&
+          row.type === event.type
+          ? [row]
+          : [];
+      }),
+  );
+  const hasRun = facts.some((fact) =>
+    fact.changes.some((change) => {
+      const row = object(change.row);
+      return change.table === "runs" && change.key === String(runId) && row?.id === runId;
+    }),
+  );
+  if (!hasRun || linked.length !== 1 || events.length !== 1 || linked[0] !== String(condition.events[0])) return null;
   try {
-    detail = JSON.parse(event.detail);
+    const detail = object(JSON.parse(String(events[0].detail)));
+    if (
+      !detail ||
+      typeof detail.id !== "string" ||
+      !detail.id ||
+      !Array.isArray(detail.excluded) ||
+      !detail.excluded.every((id) => typeof id === "string") ||
+      !Array.isArray(detail.unassigned) ||
+      !detail.unassigned.every((id) => typeof id === "string")
+    )
+      return null;
+    return detail.id;
   } catch {
     return null;
   }
-  const dispatch = object(detail);
+}
+function cancelCondition(value: unknown): CancelCondition | null {
+  const condition = object(value);
   if (
-    !dispatch ||
-    typeof dispatch.id !== "string" ||
-    !dispatch.id ||
-    !Array.isArray(dispatch.excluded) ||
-    !dispatch.excluded.every((id) => typeof id === "string") ||
-    !Array.isArray(dispatch.unassigned) ||
-    !dispatch.unassigned.every((id) => typeof id === "string")
+    !condition ||
+    !Number.isSafeInteger(condition.issued) ||
+    Number(condition.issued) < 1 ||
+    !Array.isArray(condition.events) ||
+    condition.events.length !== 1 ||
+    !Number.isSafeInteger(condition.events[0]) ||
+    condition.events[0] < 1
   )
     return null;
-  return { id: dispatch.id, event };
-}
-function sameEvent(a: RunEvent, b: Record<string, unknown>): boolean {
-  return String(a.id) === String(b.id) && a.source === b.source && a.type === b.type && a.detail === b.detail;
-}
-function runIsBound(runId: number, event: RunEvent, facts: Fact[]): boolean {
-  const rows = facts.flatMap((fact) =>
-    fact.changes.filter((change) => change.table === "events").map((change) => change.row),
-  );
-  return (
-    rows.some((row) => {
-      const value = object(row);
-      return value !== null && sameEvent(event, value);
-    }) && facts.some((fact) => fact.changes.some((change) => change.table === "runs" && change.key === String(runId)))
-  );
+  return { issued: Number(condition.issued), events: [condition.events[0]] };
 }
 function isWorkItem(value: unknown): value is WorkItem {
   const row = object(value);
@@ -120,18 +154,24 @@ async function eligibility(
 export async function stopActiveRuns(deps: StopActiveDependencies): Promise<{ stopped: string[]; paused: string[] }> {
   const state = await deps.state();
   if (!state || !Array.isArray(state.runs)) throw new Error("Invalid owner state");
-  const candidates: { run: ActiveRun; id: string; event: RunEvent }[] = [];
+  const candidates: { run: ActiveRun; id: string; condition: CancelCondition }[] = [];
   const paused: string[] = [];
   for (const run of state.runs) {
     if (run.rule !== deps.rule || run.state !== "claimed") continue;
     const binding = claimedItem(run);
     if (!binding) continue;
-    const facts = await deps.why(run.id);
-    if (!runIsBound(run.id, binding.event, facts)) {
-      paused.push(binding.id);
+    const condition = cancelCondition(run.cancelCondition);
+    if (!condition) {
+      paused.push(String(run.id));
       continue;
     }
-    candidates.push({ run, ...binding });
+    const facts = await deps.why(run.id);
+    const id = runEventId(run.id, binding.event, facts, condition);
+    if (!id) {
+      paused.push(String(run.id));
+      continue;
+    }
+    candidates.push({ run, id, condition });
   }
   const counts = new Map<string, number>();
   for (const candidate of candidates) counts.set(candidate.id, (counts.get(candidate.id) ?? 0) + 1);
@@ -154,15 +194,29 @@ export async function stopActiveRuns(deps: StopActiveDependencies): Promise<{ st
     }
     const item = rechecked.item;
     if (rechecked.status === "eligible" || !item) continue;
-    const fence = writeStopFence(deps.stateDirectory, {
+    const reservation = beginStopAttempt(deps.stateDirectory, {
       id: candidate.id,
       title: item.title,
       run: candidate.run.id,
-      verified: true,
     });
+    if (!reservation) {
+      paused.push(candidate.id);
+      continue;
+    }
+    const fence = reservation.path;
     const cancelReceipt = `${fence}.cancelled`;
     if (!existsSync(cancelReceipt)) {
-      await deps.cancel(candidate.run.id);
+      try {
+        await deps.cancel(candidate.run.id, candidate.condition);
+      } catch (error) {
+        if (error instanceof HubError && error.status === 409) {
+          finishStopAttempt(deps.stateDirectory, candidate.id, reservation.attempt, false);
+          paused.push(candidate.id);
+          continue;
+        }
+        throw error;
+      }
+      finishStopAttempt(deps.stateDirectory, candidate.id, reservation.attempt, true);
       writeFileSync(cancelReceipt, `${candidate.run.id}\n`, { flag: "wx", mode: 0o600 });
     }
     const notified = `${fence}.notified`;
