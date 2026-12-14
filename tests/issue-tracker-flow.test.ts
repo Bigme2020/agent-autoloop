@@ -2733,6 +2733,7 @@ async function screenshotRecovery(
     | "ambiguous"
     | "writeback"
     | "installed-writeback"
+    | "installed-staged-writeback"
     | "legacy-material"
     | "legacy-partial"
     | "design-partial"
@@ -2754,15 +2755,17 @@ async function screenshotRecovery(
               ? "SHOT-6"
               : installState === "legacy-material"
                 ? "SHOT-5"
-                : installState === "installed-writeback"
-                  ? "SHOT-11"
-                  : installState === "writeback"
-                    ? "SHOT-4"
-                    : installState === "ambiguous"
-                      ? "SHOT-3"
-                      : installState
-                        ? "SHOT-1"
-                        : "SHOT-2";
+                : installState === "installed-staged-writeback"
+                  ? "SHOT-12"
+                  : installState === "installed-writeback"
+                    ? "SHOT-11"
+                    : installState === "writeback"
+                      ? "SHOT-4"
+                      : installState === "ambiguous"
+                        ? "SHOT-3"
+                        : installState
+                          ? "SHOT-1"
+                          : "SHOT-2";
   const title = `确认截图需求 ${id}`;
   const next = { ...item, id, rootId: id };
   const originalPi = readFileSync(pi, "utf8");
@@ -2979,6 +2982,7 @@ async function screenshotRecovery(
     if (
       installState === "writeback" ||
       installState === "installed-writeback" ||
+      installState === "installed-staged-writeback" ||
       installState === "legacy-partial" ||
       installState === "design-partial"
     ) {
@@ -2992,7 +2996,7 @@ async function screenshotRecovery(
       assert.equal(localGit("write-tree"), localGit("rev-parse", `${before}^{tree}`));
       assert.equal(JSON.parse(readFileSync(pendingPath, "utf8")).installed, undefined);
       assertAgreementOnly();
-      if (installState === "installed-writeback") {
+      if (installState === "installed-writeback" || installState === "installed-staged-writeback") {
         localGit("read-tree", commit);
         writeFileSync(revisionFile, "fixture-revision-2");
         const installedIndex = localGit("write-tree");
@@ -3014,6 +3018,7 @@ async function screenshotRecovery(
         );
         const progressBefore = readFileSync(progressLog, "utf8");
         const launches = readFileSync(launchLog, "utf8");
+        if (installState === "installed-staged-writeback") writeFileSync(join(home, "lose-progress"), "commit");
         await owner.answer(partial.id, { choice: 0 });
         for (let i = 0; i < 250; i++) {
           await worker.tick();
@@ -3031,6 +3036,46 @@ async function screenshotRecovery(
         );
         assert.equal(JSON.parse(readFileSync(pendingPath, "utf8")).installed, commit);
         assert.equal(readFileSync(launchLog, "utf8"), launches);
+        if (installState === "installed-staged-writeback") {
+          const committed = activities()[1];
+          const committedKey = committed.metadata.idempotencyKey;
+          const committedContent = committed.data.activity.content;
+          const ledgerPath = join(home, "progress-ledger.json");
+          const ledger = JSON.parse(readFileSync(ledgerPath, "utf8"));
+          assert.equal(Object.keys(ledger).filter((key) => key === committedKey).length, 1);
+          assert.match(committedContent, new RegExp(`^本地提交：${commit}\\n`));
+          writeFileSync(join(worktree, "file"), "staged edit after installed checkpoint");
+          localGit("add", "file");
+          const stagedIndex = localGit("write-tree");
+          const stagedIndexPath = execFileSync(
+            realGit,
+            ["rev-parse", "--path-format=absolute", "--git-path", "index"],
+            {
+              cwd: worktree,
+              encoding: "utf8",
+            },
+          ).trim();
+          const stagedIndexBytes = readFileSync(stagedIndexPath);
+          const installedBranch = localGit("rev-parse", pending.ref);
+          const stagedLaunches = readFileSync(launchLog, "utf8");
+          const retry = await waitCard("请核对工作项和访问权限");
+          await owner.answer(retry.id, { choice: 0 });
+          for (let i = 0; i < 250; i++) {
+            await worker.tick();
+            if (activities().length === 3 && worker.entries().length === 0) break;
+            await new Promise((resolve) => setTimeout(resolve, 20));
+          }
+          const writes = activities();
+          assert.equal(writes.length, 3);
+          assert.equal(writes[2].metadata.idempotencyKey, committedKey);
+          assert.equal(writes[2].data.activity.content, committedContent);
+          assert.deepEqual(JSON.parse(readFileSync(ledgerPath, "utf8"))[committedKey], committed);
+          assert.deepEqual(readFileSync(stagedIndexPath), stagedIndexBytes);
+          assert.equal(localGit("write-tree"), stagedIndex);
+          assert.equal(localGit("rev-parse", "HEAD"), installedRef);
+          assert.equal(localGit("rev-parse", pending.ref), installedBranch);
+          assert.equal(readFileSync(launchLog, "utf8"), stagedLaunches);
+        }
         return;
       }
       if (installState === "design-partial") {
@@ -3304,6 +3349,9 @@ test("frontend progress waits for exact screenshot approval and local installati
 
 test("fully installed markerless recovery skips stale design checks and retries only tracker writeback", () =>
   screenshotRecovery("installed-writeback"));
+
+test("installed checkpoint preserves staged edits across lost commit ACK receiver retry", () =>
+  screenshotRecovery("installed-staged-writeback"));
 
 test("confirmation of the complete agreement starts an independent development session", async () => {
   const next = { ...item, id: "ABC-2", rootId: "ABC-2" };
