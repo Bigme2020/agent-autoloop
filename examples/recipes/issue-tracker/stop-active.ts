@@ -2,7 +2,13 @@ import { closeSync, existsSync, fsyncSync, openSync, readFileSync, readdirSync, 
 import { join } from "node:path";
 import type { WorkItem } from "./eligibility.ts";
 import { HubError } from "../../../protocol/client.ts";
-import { beginStopAttempt, finishReceiptedStopAttempt, finishStopAttempt, stopFencePath } from "./stop-fence.ts";
+import {
+  beginStopAttempt,
+  finishReceiptedStopAttempt,
+  finishStopAttempt,
+  stopFencePath,
+  StopFencePausedError,
+} from "./stop-fence.ts";
 import { lockStopNotification } from "./stop-notification.ts";
 
 type RunEvent = { source: string; type: string };
@@ -196,11 +202,18 @@ export async function stopActiveRuns(deps: StopActiveDependencies): Promise<{ st
     }
     const item = rechecked.item;
     if (rechecked.status === "eligible" || !item) continue;
-    const reservation = beginStopAttempt(deps.stateDirectory, {
-      id: candidate.id,
-      title: item.title,
-      run: candidate.run.id,
-    });
+    let reservation: ReturnType<typeof beginStopAttempt>;
+    try {
+      reservation = beginStopAttempt(deps.stateDirectory, {
+        id: candidate.id,
+        title: item.title,
+        run: candidate.run.id,
+      });
+    } catch (error) {
+      if (!(error instanceof StopFencePausedError)) throw error;
+      paused.push(candidate.id);
+      continue;
+    }
     if (!reservation) {
       paused.push(candidate.id);
       continue;

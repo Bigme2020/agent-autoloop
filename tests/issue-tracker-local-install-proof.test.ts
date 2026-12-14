@@ -2,7 +2,7 @@
 import { strict as assert } from "node:assert";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, mkdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -192,6 +192,48 @@ test("local install proof requires the exact ref transition and rejects ignored 
       { kind: "none" },
       "ignored staged gitlinks must count as staged changes",
     );
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("transaction proof requires its unique authorized reflog record, even after ref moves", () => {
+  const repo = mkdtempSync(join(tmpdir(), "local-install-transaction-"));
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+  try {
+    git("init", "-q", "-b", "feature/jy/proof");
+    git("config", "user.name", "Test");
+    git("config", "user.email", "test@example.com");
+    writeFileSync(join(repo, "file"), "base");
+    git("add", "file");
+    git("commit", "-qm", "base");
+    const head = git("rev-parse", "HEAD");
+    const tree = git("rev-parse", "HEAD^{tree}");
+    const receipt = "completed";
+    const commit = git("commit-tree", tree, "-p", head, "-m", `Complete item\n\nReceipt-SHA256: ${hash(receipt)}`);
+    const ref = git("symbolic-ref", "HEAD");
+    const stateDirectory = join(repo, ".git", "issue-tracker-workspaces");
+    mkdirSync(stateDirectory, { recursive: true });
+    const transactionId = "a".repeat(64);
+    const input = {
+      cwd: repo,
+      stateDirectory,
+      intent: { itemId: "item", path: repo, ref, head, commit, tree, receipt, transactionId },
+    };
+    git("update-ref", "-m", "unrelated", ref, commit, head);
+    assert.deepEqual(proveLocalCommitInstall(input), { kind: "none" });
+    git("update-ref", ref, head, commit);
+    git("update-ref", "-m", `issue-tracker install ${transactionId}`, ref, commit, head);
+    git("update-ref", ref, head, commit);
+    assert.deepEqual(proveLocalCommitInstall(input), { kind: "none" }, "a rewound ref must not be advanced");
+    git("update-ref", ref, commit, head);
+    assert.deepEqual(proveLocalCommitInstall(input), { kind: "installed" });
+    const reflog = join(repo, git("rev-parse", "--git-path", `logs/${ref}`));
+    const content = readFileSync(reflog, "utf8");
+    const authorized = content.split("\n").find((line) => line.endsWith(`\tissue-tracker install ${transactionId}`));
+    assert.ok(authorized);
+    writeFileSync(reflog, `${content}${authorized}\n`);
+    assert.deepEqual(proveLocalCommitInstall(input), { kind: "none" }, "duplicate authorization is ambiguous");
   } finally {
     rmSync(repo, { recursive: true, force: true });
   }

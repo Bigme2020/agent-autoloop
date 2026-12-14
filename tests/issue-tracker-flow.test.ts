@@ -2,7 +2,17 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  linkSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { after, test } from "node:test";
@@ -13,6 +23,7 @@ import { alignmentSession } from "../examples/recipes/issue-tracker/cmux.ts";
 import { proveLocalCommitInstall } from "../examples/recipes/issue-tracker/local-install-proof.ts";
 import { publishRealignmentProgress } from "../examples/recipes/issue-tracker/progress.ts";
 import { resumeDispatch } from "../examples/recipes/issue-tracker/resume.ts";
+import { stopFencePath } from "../examples/recipes/issue-tracker/stop-fence.ts";
 
 const home = setup("issue-receiver-flow");
 const repo = join(home, "hasaki");
@@ -125,11 +136,13 @@ for (const command of ["osascript", "notify-send"]) {
 }
 process.env.PATH = `${desktopBin}:${process.env.PATH}`;
 const recoveryMarker = join(home, "fail-after-update-ref");
+const lockMarker = join(home, "lock-at-index-validation");
+const rewindMarker = join(home, "rewind-at-index-validation");
 mkdirSync(recoveryBin, { recursive: true });
 const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
 writeFileSync(
   join(recoveryBin, "git"),
-  `#!${process.execPath}\nimport {spawnSync} from 'node:child_process'; import {existsSync,rmSync} from 'node:fs'; const r=spawnSync(${JSON.stringify(realGit)},process.argv.slice(2),{stdio:'inherit',env:process.env}); if(r.status===0 && process.argv.includes('update-ref') && existsSync(${JSON.stringify(recoveryMarker)})) {rmSync(${JSON.stringify(recoveryMarker)}); process.exit(1);} process.exit(r.status ?? 1);`,
+  `#!${process.execPath}\nimport {spawnSync} from 'node:child_process'; import {existsSync,rmSync,writeFileSync,readFileSync} from 'node:fs'; const r=spawnSync(${JSON.stringify(realGit)},process.argv.slice(2),{stdio:'inherit',env:process.env}); if(r.status===0 && process.argv.includes('diff') && process.env.GIT_INDEX_FILE?.endsWith('/validation-index') && existsSync(${JSON.stringify(lockMarker)})) {writeFileSync(readFileSync(${JSON.stringify(lockMarker)},'utf8'), 'foreign'); rmSync(${JSON.stringify(lockMarker)});} if(r.status===0 && process.argv.includes('diff') && process.env.GIT_INDEX_FILE?.endsWith('/validation-index') && existsSync(${JSON.stringify(rewindMarker)})) {const a=JSON.parse(readFileSync(${JSON.stringify(rewindMarker)},'utf8')); const x=spawnSync(${JSON.stringify(realGit)},['update-ref',a.ref,a.head,a.commit],{env:process.env}); if(x.status!==0) process.exit(11); rmSync(${JSON.stringify(rewindMarker)});} if(r.status===0 && process.argv.includes('update-ref') && existsSync(${JSON.stringify(recoveryMarker)})) {rmSync(${JSON.stringify(recoveryMarker)}); process.exit(1);} process.exit(r.status ?? 1);`,
   { mode: 0o700 },
 );
 const rules = {
@@ -2814,13 +2827,19 @@ test("old screenshot cannot approve identical agreement after material changes",
 
 async function screenshotRecovery(
   installState:
+    | "rewind-drift"
+    | "foreign-lock"
     | "attempted"
+    | "stopped-partial"
+    | "hidden-ita"
+    | "hidden-gitlink"
     | "ambiguous"
     | "writeback"
     | "installed-writeback"
     | "installed-staged-writeback"
     | "legacy-material"
     | "legacy-partial"
+    | "legacy-index"
     | "design-partial"
     | "late-new"
     | "late-recovery"
@@ -2828,29 +2847,41 @@ async function screenshotRecovery(
     | undefined,
 ) {
   const id =
-    installState === "late-ambiguous"
-      ? "SHOT-10"
-      : installState === "late-new"
-        ? "SHOT-8"
-        : installState === "late-recovery"
-          ? "SHOT-9"
-          : installState === "design-partial"
-            ? "SHOT-7"
-            : installState === "legacy-partial"
-              ? "SHOT-6"
-              : installState === "legacy-material"
-                ? "SHOT-5"
-                : installState === "installed-staged-writeback"
-                  ? "SHOT-12"
-                  : installState === "installed-writeback"
-                    ? "SHOT-11"
-                    : installState === "writeback"
-                      ? "SHOT-4"
-                      : installState === "ambiguous"
-                        ? "SHOT-3"
-                        : installState
-                          ? "SHOT-1"
-                          : "SHOT-2";
+    installState === "hidden-ita"
+      ? "SHOT-17"
+      : installState === "hidden-gitlink"
+        ? "SHOT-18"
+        : installState === "rewind-drift"
+          ? "SHOT-16"
+          : installState === "foreign-lock"
+            ? "SHOT-15"
+            : installState === "stopped-partial"
+              ? "SHOT-14"
+              : installState === "legacy-index"
+                ? "SHOT-13"
+                : installState === "late-ambiguous"
+                  ? "SHOT-10"
+                  : installState === "late-new"
+                    ? "SHOT-8"
+                    : installState === "late-recovery"
+                      ? "SHOT-9"
+                      : installState === "design-partial"
+                        ? "SHOT-7"
+                        : installState === "legacy-partial"
+                          ? "SHOT-6"
+                          : installState === "legacy-material"
+                            ? "SHOT-5"
+                            : installState === "installed-staged-writeback"
+                              ? "SHOT-12"
+                              : installState === "installed-writeback"
+                                ? "SHOT-11"
+                                : installState === "writeback"
+                                  ? "SHOT-4"
+                                  : installState === "ambiguous"
+                                    ? "SHOT-3"
+                                    : installState
+                                      ? "SHOT-1"
+                                      : "SHOT-2";
   const title = `确认截图需求 ${id}`;
   const next = { ...item, id, rootId: id };
   const originalPi = readFileSync(pi, "utf8");
@@ -2976,6 +3007,22 @@ async function screenshotRecovery(
     assertAgreementOnly();
     assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), before);
     writeFileSync(developmentOutput, "已完成开发");
+    if (installState === "hidden-ita" || installState === "hidden-gitlink") {
+      const git = (...args: string[]) => execFileSync(realGit, args, { cwd: worktree, encoding: "utf8" }).trim();
+      if (installState === "hidden-ita") git("add", "-N", "screenshot.png");
+      else {
+        git("config", "diff.ignoreSubmodules", "all");
+        git("update-index", "--add", "--cacheinfo", `160000,${before},hidden-submodule`);
+      }
+      const indexPath = git("rev-parse", "--path-format=absolute", "--git-path", "index");
+      const index = readFileSync(indexPath);
+      await owner.answer(replacement.id, { choice: 0 });
+      await waitCard("请核对工作项和访问权限");
+      assert.equal(git("rev-parse", "HEAD"), before);
+      assert.deepEqual(readFileSync(indexPath), index);
+      assertAgreementOnly();
+      return;
+    }
     if (installState === "late-new" || installState === "late-recovery" || installState === "late-ambiguous") {
       const localGit = (...args: string[]) => execFileSync(realGit, args, { cwd: worktree, encoding: "utf8" }).trim();
       const stateDir = join(repo, ".git", "issue-tracker-workspaces");
@@ -3067,11 +3114,34 @@ async function screenshotRecovery(
     const pending = JSON.parse(readFileSync(pendingPath, "utf8"));
     assertAgreementOnly();
     assert.equal(pending.installed, undefined);
+    if (installState === "foreign-lock") {
+      const localGit = (...args: string[]) => execFileSync(realGit, args, { cwd: worktree, encoding: "utf8" }).trim();
+      const index = localGit("rev-parse", "--path-format=absolute", "--git-path", "index");
+      writeFileSync(lockMarker, `${index}.lock`);
+      await owner.answer(outage.id, { choice: 0 });
+      const blocked = await waitCard("请核对工作项和访问权限");
+      assert.equal(localGit("rev-parse", pending.ref), before);
+      assert.equal(readFileSync(`${index}.lock`, "utf8"), "foreign");
+      assert.equal(JSON.parse(readFileSync(pendingPath, "utf8")).installState, "unattempted");
+      rmSync(`${index}.lock`);
+      await owner.answer(blocked.id, { choice: 0 });
+      for (let i = 0; i < 250; i++) {
+        await worker.tick();
+        if (activities().length === 2 && worker.entries().length === 0) break;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      assert.equal(localGit("rev-parse", pending.ref), pending.commit);
+      assert.equal(activities().length, 2);
+      return;
+    }
     if (
+      installState === "rewind-drift" ||
+      installState === "stopped-partial" ||
       installState === "writeback" ||
       installState === "installed-writeback" ||
       installState === "installed-staged-writeback" ||
       installState === "legacy-partial" ||
+      installState === "legacy-index" ||
       installState === "design-partial"
     ) {
       const localGit = (...args: string[]) => execFileSync(realGit, args, { cwd: worktree, encoding: "utf8" }).trim();
@@ -3084,6 +3154,86 @@ async function screenshotRecovery(
       assert.equal(localGit("write-tree"), localGit("rev-parse", `${before}^{tree}`));
       assert.equal(JSON.parse(readFileSync(pendingPath, "utf8")).installed, undefined);
       assertAgreementOnly();
+      if (installState === "rewind-drift") {
+        const journal = readFileSync(pendingPath, "utf8");
+        const index = localGit("write-tree");
+        writeFileSync(rewindMarker, JSON.stringify(pending));
+        await owner.answer(partial.id, { choice: 0 });
+        await waitCard("请核对工作项和访问权限");
+        assert.equal(existsSync(rewindMarker), false);
+        assert.equal(localGit("rev-parse", pending.ref), pending.head);
+        assert.equal(localGit("write-tree"), index);
+        assert.equal(readFileSync(pendingPath, "utf8"), journal);
+        assertAgreementOnly();
+        return;
+      }
+      if (installState === "stopped-partial") {
+        const stateDir = join(repo, ".git", "issue-tracker-workspaces");
+        const marker = join(stateDir, `${createHash("sha256").update(id).digest("hex")}.stopped.json`);
+        const stopped = JSON.stringify({ id, title, verified: true });
+        writeFileSync(marker, stopped);
+        const progress = readFileSync(progressLog, "utf8");
+        const launches = readFileSync(launchLog, "utf8");
+        const journal = readFileSync(pendingPath, "utf8");
+        const reflog = localGit("reflog", "show", "--format=%H", pending.ref);
+        await owner.answer(partial.id, { choice: 0 });
+        const job = hub.claimNext("receiver", `stopped-probe-${id}`, Date.now());
+        assert.ok(job);
+        const context = join(home, `stopped-probe-${id}.json`);
+        writeFileSync(context, JSON.stringify(job.context));
+        const receiver = join(
+          dirname(fileURLToPath(import.meta.url)),
+          "../examples/recipes/issue-tracker/receive-run.ts",
+        );
+        const index = localGit("rev-parse", "--path-format=absolute", "--git-path", "index");
+        const preimage = readFileSync(index);
+        const cmuxBefore = readFileSync(cmuxState, "utf8");
+        const ownerPath = join(
+          stateDir,
+          `owner-${createHash("sha256").update(pending.ref.slice("refs/heads/feature/jy/".length)).digest("hex")}`,
+        );
+        const ownerBefore = readFileSync(ownerPath, "utf8");
+        for (const scenario of ["owner", "digest", "lock"]) {
+          if (scenario === "owner") writeFileSync(ownerPath, "foreign");
+          else if (scenario === "digest") localGit("update-index", "--index-version", "4");
+          else writeFileSync(`${index}.lock`, "foreign");
+          const refused = spawnSync(process.execPath, [receiver], {
+            cwd: repo,
+            env: { ...process.env, AGENT_AUTOLOOP_CONTEXT: context, AGENT_AUTOLOOP_RUN: String(job.run) },
+            encoding: "utf8",
+          });
+          assert.match(refused.stdout, /工作项已停止/);
+          assert.doesNotMatch(refused.stdout, /请核对工作项和访问权限/);
+          const receipt = resultFrom(readMessage(refused.stdout), {});
+          assert.equal(receipt.problem, undefined);
+          assert.deepEqual(receipt.result.ask ?? [], []);
+          assert.deepEqual(receipt.result.notice ?? [], []);
+          assert.equal(readFileSync(cmuxState, "utf8"), cmuxBefore);
+          assert.equal(readFileSync(progressLog, "utf8"), progress);
+          assert.equal(readFileSync(pendingPath, "utf8"), journal);
+          if (scenario === "owner") writeFileSync(ownerPath, ownerBefore);
+          if (scenario === "lock") {
+            assert.equal(readFileSync(`${index}.lock`, "utf8"), "foreign");
+            rmSync(`${index}.lock`);
+          }
+          writeFileSync(index, preimage);
+        }
+        const repaired = spawnSync(process.execPath, [receiver], {
+          cwd: repo,
+          env: { ...process.env, AGENT_AUTOLOOP_CONTEXT: context, AGENT_AUTOLOOP_RUN: String(job.run) },
+          encoding: "utf8",
+        });
+        assert.equal(repaired.status, 0, repaired.stderr);
+        hub.finish(job.run, job.token, { outcome: "done" });
+        assert.equal(localGit("write-tree"), localGit("rev-parse", `${commit}^{tree}`));
+        assert.equal(localGit("rev-parse", pending.ref), commit);
+        assert.equal(localGit("reflog", "show", "--format=%H", pending.ref), reflog);
+        assert.equal(readFileSync(marker, "utf8"), stopped);
+        assert.equal(readFileSync(pendingPath, "utf8"), journal);
+        assert.equal(readFileSync(progressLog, "utf8"), progress);
+        assert.equal(readFileSync(launchLog, "utf8"), launches);
+        return;
+      }
       if (installState === "installed-writeback" || installState === "installed-staged-writeback") {
         localGit("read-tree", commit);
         writeFileSync(revisionFile, "fixture-revision-2");
@@ -3234,6 +3384,19 @@ async function screenshotRecovery(
         assert.equal(writes.length, 2);
         assert.match(writes[1].data.activity.content, /设计版本变化：fixture-revision → fixture-revision-2/);
         assert.notEqual(writes[0].metadata.idempotencyKey, writes[1].metadata.idempotencyKey);
+        return;
+      }
+      if (installState === "legacy-index") {
+        const journal = JSON.parse(readFileSync(pendingPath, "utf8"));
+        delete journal.indexDigest;
+        writeFileSync(pendingPath, JSON.stringify(journal));
+        const index = localGit("write-tree");
+        await owner.answer(partial.id, { choice: 0 });
+        await waitCard("请核对工作项和访问权限");
+        assert.equal(localGit("rev-parse", "HEAD"), commit);
+        assert.equal(localGit("write-tree"), index);
+        assert.equal(readFileSync(pendingPath, "utf8"), JSON.stringify(journal));
+        assertAgreementOnly();
         return;
       }
       if (installState === "legacy-partial") {
@@ -3425,12 +3588,25 @@ async function screenshotRecovery(
 for (const installState of ["late-new", "late-recovery", "late-ambiguous"] as const)
   test(`late design drift permits fresh approval (${installState})`, () => screenshotRecovery(installState));
 
+test("receiver rejects a rewind after classifying partial repair", () => screenshotRecovery("rewind-drift"));
+
+test("foreign index lock permits a later receiver retry", () => screenshotRecovery("foreign-lock"));
+
+test("snapshot validation rejects hidden intent-to-add staging", () => screenshotRecovery("hidden-ita"));
+test("snapshot validation rejects staged gitlinks", () => screenshotRecovery("hidden-gitlink"));
+
+test("stopped partial installation repairs the exact preimage without publishing", () =>
+  screenshotRecovery("stopped-partial"));
+
 for (const installState of ["attempted", undefined, "ambiguous"] as const)
   test(`frontend screenshots wait for the human before committing (${installState ?? "legacy"})`, () =>
     screenshotRecovery(installState));
 
 test("snapshot-less frontend recovery returns to alignment before launching development", () =>
   screenshotRecovery("legacy-material"));
+
+test("partial installation without the recorded index preimage remains blocked", () =>
+  screenshotRecovery("legacy-index"));
 
 test("snapshot-less partial installation waits for material provenance", () => screenshotRecovery("legacy-partial"));
 
@@ -4331,11 +4507,13 @@ test("receiver recovers a moved task ref without running development twice", asy
   const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
   const marker = join(home, "interrupt-update-ref");
   const gitLog = join(home, "hardening-git.log");
+  const beforePermission = join(home, "interrupt-before-permission");
+  const beforeCommit = join(home, "interrupt-before-commit");
   git("config", "core.fsync", "none");
   git("config", "core.fsyncMethod", "writeout-only");
   writeFileSync(
     join(bin, "git"),
-    `#!${process.execPath}\nimport {spawnSync} from 'node:child_process'; import {existsSync,rmSync,appendFileSync,readdirSync,readFileSync} from 'node:fs'; const args=process.argv.slice(2); let n=0; while(args[n]==='-c') n+=2; const cmd=args[n]; if(['add','write-tree','commit-tree','update-ref','read-tree'].includes(cmd)) { const config=(key)=>spawnSync(${JSON.stringify(realGit)},[...args.slice(0,n),'config','--get',key],{encoding:'utf8',env:process.env}).stdout.trim(); const dir=${JSON.stringify(join(stateDir, "commit-intents"))}; const installed=existsSync(dir) && readdirSync(dir).some(name=>{const intent=JSON.parse(readFileSync(dir+'/'+name,'utf8')); return intent.itemId===${JSON.stringify(next.id)} && intent.installed;}); appendFileSync(${JSON.stringify(gitLog)},JSON.stringify({cmd,fsync:config('core.fsync'),method:config('core.fsyncMethod'),index:process.env.GIT_INDEX_FILE ?? null,installed:!!installed})+'\\n'); } const r=spawnSync(${JSON.stringify(realGit)},args,{stdio:'inherit',env:process.env}); if(r.status===0 && args.includes('update-ref') && existsSync(${JSON.stringify(marker)})) {rmSync(${JSON.stringify(marker)}); process.kill(process.ppid,'SIGKILL');} process.exit(r.status ?? 1);`,
+    `#!${process.execPath}\nimport {spawnSync} from 'node:child_process'; import {existsSync,rmSync,appendFileSync,readdirSync,readFileSync} from 'node:fs'; const args=process.argv.slice(2); let n=0; while(args[n]==='-c') n+=2; const cmd=args[n]; if(['add','write-tree','commit-tree','update-ref','read-tree'].includes(cmd)) { const config=(key)=>spawnSync(${JSON.stringify(realGit)},[...args.slice(0,n),'config','--get',key],{encoding:'utf8',env:process.env}).stdout.trim(); const dir=${JSON.stringify(join(stateDir, "commit-intents"))}; const installed=existsSync(dir) && readdirSync(dir).some(name=>{const intent=JSON.parse(readFileSync(dir+'/'+name,'utf8')); return intent.itemId===${JSON.stringify(next.id)} && intent.installed;}); appendFileSync(${JSON.stringify(gitLog)},JSON.stringify({cmd,fsync:config('core.fsync'),method:config('core.fsyncMethod'),index:process.env.GIT_INDEX_FILE ?? null,installed:!!installed})+'\\n'); } if(cmd==='update-ref' && args.includes('--stdin')) { const {spawn}=await import('node:child_process'); const git=spawn(${JSON.stringify(realGit)},args,{stdio:['pipe','pipe','inherit'],env:process.env}); process.stdin.on('data', chunk=>{if(chunk.toString().includes('commit\\n') && existsSync(${JSON.stringify(beforeCommit)})) {rmSync(${JSON.stringify(beforeCommit)}); process.kill(process.ppid,'SIGKILL'); git.stdin.end();} else git.stdin.write(chunk);}); process.stdin.on('end',()=>git.stdin.end()); git.stdout.on('data', chunk=>{const text=chunk.toString(); if(text.includes('prepare: ok') && existsSync(${JSON.stringify(beforePermission)})) {rmSync(${JSON.stringify(beforePermission)}); process.kill(process.ppid,'SIGKILL');} if(text.includes('commit: ok') && existsSync(${JSON.stringify(marker)})) {rmSync(${JSON.stringify(marker)}); process.kill(process.ppid,'SIGKILL');} process.stdout.write(chunk);}); git.on('exit',code=>process.exit(code ?? 1)); } else {const r=spawnSync(${JSON.stringify(realGit)},args,{stdio:'inherit',env:process.env}); process.exit(r.status ?? 1);}`,
     { mode: 0o700 },
   );
   const receiver = join(dirname(fileURLToPath(import.meta.url)), "../examples/recipes/issue-tracker/receive-run.ts");
@@ -4370,12 +4548,129 @@ test("receiver recovers a moved task ref without running development twice", asy
   assert.equal(execFileSync(realGit, ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), advanced);
   rmSync(developmentRefAction);
   execFileSync(realGit, ["update-ref", originalRef, before, advanced], { cwd: worktree });
+  const cacheIndexPath = execFileSync(realGit, ["rev-parse", "--path-format=absolute", "--git-path", "index"], {
+    cwd: worktree,
+    encoding: "utf8",
+  }).trim();
+  const baseBlob = execFileSync(realGit, ["rev-parse", `${before}:file`], { cwd: worktree, encoding: "utf8" }).trim();
+  execFileSync(realGit, ["update-index", "--cacheinfo", `100644,${baseBlob},file`], { cwd: worktree });
+  const cachePreimage = readFileSync(cacheIndexPath);
+  const temporaryIndex = join(home, "cache-tree-check-index");
+  writeFileSync(temporaryIndex, cachePreimage);
+  execFileSync(realGit, ["write-tree"], { cwd: worktree, env: { ...process.env, GIT_INDEX_FILE: temporaryIndex } });
+  assert.notDeepEqual(readFileSync(temporaryIndex), cachePreimage, "fixture must require a cache-tree rebuild");
+  writeFileSync(beforePermission, "1");
+  const interruptedBeforePermission = spawnSync(process.execPath, [receiver], { cwd: repo, env, encoding: "utf8" });
+  assert.equal(interruptedBeforePermission.signal, "SIGKILL");
+  const descriptorPath = `${stopFencePath(stateDir, next.id)}.ref-transaction`;
+  const descriptor = readFileSync(descriptorPath, "utf8");
+  assert.deepEqual(JSON.parse(descriptor), {
+    worktree: execFileSync("realpath", [worktree], { encoding: "utf8" }).trim(),
+    commonDirectory: execFileSync("realpath", [join(repo, ".git")], { encoding: "utf8" }).trim(),
+    ref: originalRef,
+  });
+  writeFileSync(descriptorPath, "invalid");
+  const paused = spawnSync(process.execPath, [receiver], { cwd: repo, env, encoding: "utf8" });
+  assert.notEqual(paused.status, 0);
+  assert.doesNotMatch(paused.stdout, /请核对工作项和访问权限/);
+  assert.match(paused.stderr, /paused/);
+  assert.equal(existsSync(stopFencePath(stateDir, next.id)), false);
+  writeFileSync(descriptorPath, descriptor);
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  assert.equal(execFileSync(realGit, ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), before);
+  writeFileSync(beforeCommit, "1");
+  const interruptedBeforeCommit = spawnSync(process.execPath, [receiver], { cwd: repo, env, encoding: "utf8" });
+  assert.equal(interruptedBeforeCommit.signal, "SIGKILL");
+  const pendingDirectory = join(stateDir, "commit-intents");
+  const pendingPath = readdirSync(pendingDirectory)
+    .map((name) => join(pendingDirectory, name))
+    .find((path) => JSON.parse(readFileSync(path, "utf8")).itemId === next.id);
+  assert.ok(pendingPath);
+  const attempted = JSON.parse(readFileSync(pendingPath, "utf8"));
+  assert.equal(attempted.installState, "attempted");
+  assert.equal(attempted.indexDigest, createHash("sha256").update(cachePreimage).digest("hex"));
+  assert.match(attempted.reflogDigest, /^[a-f0-9]{64}$/);
+  assert.equal(execFileSync(realGit, ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), before);
+  const callsBeforeRetry = readFileSync(launchLog, "utf8");
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  const pendingText = readFileSync(pendingPath, "utf8");
+  const retryIndexPath = execFileSync(realGit, ["rev-parse", "--path-format=absolute", "--git-path", "index"], {
+    cwd: worktree,
+    encoding: "utf8",
+  }).trim();
+  const retryIndex = readFileSync(retryIndexPath);
+  const retryReflogPath = execFileSync(
+    realGit,
+    ["rev-parse", "--path-format=absolute", "--git-path", `logs/${originalRef}`],
+    { cwd: worktree, encoding: "utf8" },
+  ).trim();
+  const retryReflog = readFileSync(retryReflogPath);
+  const legacy = { ...attempted };
+  delete legacy.reflogDigest;
+  writeFileSync(pendingPath, JSON.stringify(legacy));
+  const missingEvidence = spawnSync(process.execPath, [receiver], { cwd: repo, env, encoding: "utf8" });
+  assert.match(missingEvidence.stderr, /Unsafe commit index installation/);
+  writeFileSync(pendingPath, pendingText);
+  writeFileSync(join(worktree, "file"), "different staged edit");
+  execFileSync(realGit, ["add", "file"], { cwd: worktree });
+  writeFileSync(join(worktree, "file"), "recovered edit");
+  const changedIndex = spawnSync(process.execPath, [receiver], { cwd: repo, env, encoding: "utf8" });
+  assert.match(changedIndex.stderr, /Workspace index changed/);
+  writeFileSync(retryIndexPath, retryIndex);
+  writeFileSync(join(worktree, "file"), "recovered edit");
+  execFileSync(realGit, ["update-ref", originalRef, advanced, before], { cwd: worktree });
+  execFileSync(realGit, ["update-ref", originalRef, before, advanced], { cwd: worktree });
+  const roundtrip = spawnSync(process.execPath, [receiver], { cwd: repo, env, encoding: "utf8" });
+  assert.match(roundtrip.stderr, /Unsafe commit index installation/);
+  assert.equal(readFileSync(launchLog, "utf8"), callsBeforeRetry);
+  writeFileSync(retryReflogPath, retryReflog);
   writeFileSync(marker, "1");
   const interrupted = spawnSync(process.execPath, [receiver], { cwd: repo, env, encoding: "utf8" });
+  assert.equal(readFileSync(launchLog, "utf8"), callsBeforeRetry);
+  assert.equal(
+    execFileSync(realGit, ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(),
+    attempted.commit,
+  );
   assert.equal(interrupted.signal, "SIGKILL");
+  const indexPath = execFileSync(realGit, ["rev-parse", "--path-format=absolute", "--git-path", "index"], {
+    cwd: worktree,
+    encoding: "utf8",
+  }).trim();
+  const indexPreimage = readFileSync(indexPath);
+  const reflogPath = execFileSync(
+    realGit,
+    ["rev-parse", "--path-format=absolute", "--git-path", `logs/${originalRef}`],
+    {
+      cwd: worktree,
+      encoding: "utf8",
+    },
+  ).trim();
+  const reflogPreimage = readFileSync(reflogPath);
   const committed = execFileSync(realGit, ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
   assert.notEqual(committed, before);
+  assert.match(
+    reflogPreimage.toString("utf8").trimEnd().split("\n").at(-1) ?? "",
+    new RegExp(`^${before} ${committed} `),
+  );
   const calls = readFileSync(launchLog, "utf8");
+  const attempts = join(stateDir, "index-attempts");
+  const token = readFileSync(join(attempts, readdirSync(attempts)[0]), "utf8");
+  const originalWorktree = `${worktree}-original`;
+  renameSync(worktree, originalWorktree);
+  try {
+    execFileSync(realGit, ["init", worktree]);
+    const foreignIndex = join(worktree, ".git", "index");
+    const foreignOwned = `${foreignIndex}.autoloop-${token}`;
+    writeFileSync(foreignOwned, "foreign index");
+    linkSync(foreignOwned, `${foreignIndex}.lock`);
+    const replaced = spawnSync(process.execPath, [receiver], { cwd: repo, env, encoding: "utf8" });
+    assert.match(replaced.stderr, /paused/);
+    assert.equal(readFileSync(foreignOwned, "utf8"), "foreign index");
+    assert.equal(readFileSync(`${foreignIndex}.lock`, "utf8"), "foreign index");
+  } finally {
+    rmSync(worktree, { recursive: true, force: true });
+    renameSync(originalWorktree, worktree);
+  }
   const ref = execFileSync(realGit, ["symbolic-ref", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
   const tree = execFileSync(realGit, ["rev-parse", `${committed}^{tree}`], { cwd: worktree, encoding: "utf8" }).trim();
   const unexpected = execFileSync(
@@ -4407,6 +4702,7 @@ test("receiver recovers a moved task ref without running development twice", asy
   assert.ok(intentPath);
   const originalIntent = JSON.parse(readFileSync(intentPath, "utf8"));
   assert.equal(originalIntent.installed, undefined);
+  assert.equal(originalIntent.indexDigest, createHash("sha256").update(indexPreimage).digest("hex"));
   const originalIntentText = readFileSync(intentPath, "utf8");
   const originalIndex = execFileSync(realGit, ["write-tree"], { cwd: worktree, encoding: "utf8" }).trim();
   const originalWork = readFileSync(join(worktree, "file"), "utf8");
@@ -4428,7 +4724,6 @@ test("receiver recovers a moved task ref without running development twice", asy
   assert.equal(execFileSync(realGit, ["write-tree"], { cwd: worktree, encoding: "utf8" }).trim(), interruptedIndex);
   assert.equal(readFileSync(join(worktree, "file"), "utf8"), "staged after interrupted install");
   assert.equal(execFileSync(realGit, ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), committed);
-  execFileSync(realGit, ["read-tree", before], { cwd: worktree });
   writeFileSync(join(worktree, "file"), "recovered edit");
   for (const change of [
     { head: committed },
@@ -4436,14 +4731,20 @@ test("receiver recovers a moved task ref without running development twice", asy
     { receipt: "没跑成：错误" },
     { receipt: "另一个完成回执\n" },
   ]) {
+    writeFileSync(indexPath, indexPreimage);
+    writeFileSync(reflogPath, reflogPreimage);
+    writeFileSync(intentPath, originalIntentText);
     writeFileSync(intentPath, JSON.stringify({ ...originalIntent, ...change }));
     const invalid = spawnSync(process.execPath, [receiver], { cwd: repo, env, encoding: "utf8" });
     assert.doesNotMatch(invalid.stdout, /已完成开发/);
+    assert.match(invalid.stderr, /Invalid commit intent|Unsafe commit|Invalid commit installation/);
     assert.equal(readFileSync(launchLog, "utf8"), calls);
     assert.equal(execFileSync(realGit, ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), committed);
     assert.notEqual(execFileSync(realGit, ["status", "--porcelain"], { cwd: worktree, encoding: "utf8" }), "");
   }
-  writeFileSync(intentPath, JSON.stringify(originalIntent));
+  writeFileSync(intentPath, originalIntentText);
+  writeFileSync(indexPath, indexPreimage);
+  writeFileSync(reflogPath, reflogPreimage);
   const currentAgreementPath = join(
     stateDir,
     `${createHash("sha256").update(next.id).digest("hex")}.agreement-current.json`,
@@ -4452,7 +4753,7 @@ test("receiver recovers a moved task ref without running development twice", asy
   writeFileSync(currentAgreementPath, newerAgreement);
   const recovered = spawnSync(process.execPath, [receiver], { cwd: repo, env, encoding: "utf8" });
   assert.equal(readFileSync(currentAgreementPath, "utf8"), newerAgreement);
-  assert.match(recovered.stdout, /已完成开发/);
+  assert.match(recovered.stdout, /已完成开发/, recovered.stderr);
   assert.match(recovered.stdout, /检查通过/);
   assert.match(recovered.stdout, new RegExp(committed));
   const currentDevelopment = join(
@@ -4484,6 +4785,7 @@ test("receiver recovers a moved task ref without running development twice", asy
   assert.equal(readFileSync(launchLog, "utf8"), calls);
   assert.equal(execFileSync(realGit, ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), committed);
   assert.equal(execFileSync(realGit, ["status", "--porcelain"], { cwd: worktree, encoding: "utf8" }), "");
+  assert.equal(execFileSync(realGit, ["write-tree"], { cwd: worktree, encoding: "utf8" }).trim(), tree);
   const hardening = readFileSync(gitLog, "utf8")
     .trim()
     .split("\n")
@@ -4491,7 +4793,7 @@ test("receiver recovers a moved task ref without running development twice", asy
   const commitEntry = hardening.findIndex((entry) => entry.cmd === "commit-tree");
   const refEntry = hardening.findIndex((entry, index) => index > commitEntry && entry.cmd === "update-ref");
   const indexEntry = hardening.findIndex(
-    (entry, index) => index > refEntry && entry.cmd === "read-tree" && !entry.index,
+    (entry, index) => index > refEntry && entry.cmd === "read-tree" && entry.index,
   );
   assert.ok(commitEntry >= 0 && refEntry > commitEntry && indexEntry > refEntry);
   for (const entry of [
@@ -5010,7 +5312,7 @@ test("hub retry preserves a queued dispatch after the receiver is killed during 
   mkdirSync(bin, { recursive: true });
   writeFileSync(
     join(bin, "git"),
-    `#!${process.execPath}\nimport {spawnSync} from 'node:child_process'; import {existsSync,rmSync} from 'node:fs'; const r=spawnSync(${JSON.stringify(realGit)},process.argv.slice(2),{stdio:'inherit',env:process.env}); if(r.status===0 && process.argv.includes('update-ref') && existsSync(${JSON.stringify(marker)})) {rmSync(${JSON.stringify(marker)}); process.kill(process.ppid,'SIGKILL');} process.exit(r.status ?? 1);`,
+    `#!${process.execPath}\nimport {spawn,spawnSync} from 'node:child_process'; import {existsSync,rmSync} from 'node:fs'; const args=process.argv.slice(2); if(args.includes('update-ref') && args.includes('--stdin')) {const git=spawn(${JSON.stringify(realGit)},args,{stdio:['pipe','pipe','inherit'],env:process.env}); process.stdin.pipe(git.stdin); git.stdout.on('data',chunk=>{if(chunk.toString().includes('commit: ok') && existsSync(${JSON.stringify(marker)})) {rmSync(${JSON.stringify(marker)}); process.kill(process.ppid,'SIGKILL');} process.stdout.write(chunk);}); git.on('exit',code=>process.exit(code ?? 1));} else {const r=spawnSync(${JSON.stringify(realGit)},args,{stdio:'inherit',env:process.env}); process.exit(r.status ?? 1);}`,
     { mode: 0o700 },
   );
   const context = join(home, "retry-context.json");

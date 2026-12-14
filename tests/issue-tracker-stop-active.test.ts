@@ -106,6 +106,21 @@ function deps(directory: string, detail: (id: string) => Promise<WorkItem | null
   return { dependencies, calls };
 }
 
+test("an unresolved ref transaction pauses the controller before cancellation or notification", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-stop-active-"));
+  try {
+    const fence = stopFencePath(dir, item.id);
+    writeFileSync(`${fence}.ref-transaction`, "invalid");
+    const { dependencies, calls } = deps(dir, async () => ({ ...item, status: "COMPLETED" }));
+    assert.deepEqual(await stopActiveRuns(dependencies), { stopped: [], paused: [item.id] });
+    assert.deepEqual(calls, []);
+    assert.equal(existsSync(fence), false);
+    assert.equal(readFileSync(`${fence}.ref-transaction`, "utf8"), "invalid");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("confirmed ineligibility fences the exact run before cancellation and sends one notice", async () => {
   const dir = mkdtempSync(join(tmpdir(), "issue-stop-active-"));
   try {

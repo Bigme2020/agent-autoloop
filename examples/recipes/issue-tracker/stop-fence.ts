@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { randomUUID, createHash } from "node:crypto";
 import {
   closeSync,
@@ -5,6 +6,7 @@ import {
   fsyncSync,
   openSync,
   readFileSync,
+  realpathSync,
   renameSync,
   unlinkSync,
   writeFileSync,
@@ -215,6 +217,101 @@ export function finishStopAttempt(
   );
 }
 
+export class StopFencePausedError extends Error {
+  constructor() {
+    super("Work item paused: a Git reference transaction may still be active");
+    this.name = "StopFencePausedError";
+  }
+}
+
+type RefDescriptor = { worktree: string; commonDirectory: string; ref: string };
+
+function git(worktree: string, args: string[], input?: string) {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
+  return spawnSync("git", args, { cwd: worktree, env, input, encoding: "utf8", timeout: 2000, maxBuffer: 1024 * 1024 });
+}
+
+function validateRefDescriptor(value: unknown): RefDescriptor {
+  if (
+    !value ||
+    typeof value !== "object" ||
+    !("worktree" in value) ||
+    !("commonDirectory" in value) ||
+    !("ref" in value) ||
+    typeof value.worktree !== "string" ||
+    typeof value.commonDirectory !== "string" ||
+    typeof value.ref !== "string" ||
+    !/^refs\/[a-zA-Z0-9._/-]+$/.test(value.ref)
+  )
+    throw new Error("Invalid ref descriptor");
+  const worktree = realpathSync(value.worktree);
+  const commonDirectory = realpathSync(value.commonDirectory);
+  const result = git(worktree, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+  const top = git(worktree, ["rev-parse", "--path-format=absolute", "--show-toplevel"]);
+  if (
+    result.status !== 0 ||
+    top.status !== 0 ||
+    realpathSync(result.stdout.trim()) !== commonDirectory ||
+    realpathSync(top.stdout.trim()) !== worktree ||
+    git(worktree, ["check-ref-format", value.ref]).status !== 0
+  )
+    throw new Error("Invalid ref descriptor");
+  return { worktree, commonDirectory, ref: value.ref };
+}
+
+// Call only while holding the item's stop fence and before starting the ref transaction.
+export function registerStopFenceRef(markerPath: string, descriptor: RefDescriptor): void {
+  const path = `${markerPath}.ref-transaction`;
+  if (existsSync(path)) throw new StopFencePausedError();
+  durableMarker(path, validateRefDescriptor(descriptor));
+}
+
+export function clearStopFenceRef(markerPath: string): void {
+  const path = `${markerPath}.ref-transaction`;
+  unlinkSync(path);
+  syncDirectory(path);
+}
+
+function guardRefTransaction(markerPath: string): void {
+  const path = `${markerPath}.ref-transaction`;
+  if (!existsSync(path)) return;
+  try {
+    const descriptor = validateRefDescriptor(JSON.parse(readFileSync(path, "utf8")));
+    const { worktree, ref } = descriptor;
+    const symbolic = git(worktree, ["symbolic-ref", "-q", ref]);
+    if (symbolic.status !== 1) throw new Error("Not a direct ref");
+    const current = git(worktree, ["show-ref", "--verify", "--hash", ref]);
+    const oid = current.stdout.trim();
+    if (current.status !== 0 || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(oid)) throw new Error("Invalid ref");
+    const verify = git(
+      worktree,
+      ["update-ref", "--stdin", "--no-deref"],
+      `start\nverify ${ref} ${oid}\nprepare\nabort\n`,
+    );
+    if (verify.status !== 0 || verify.stdout !== "start: ok\nprepare: ok\nabort: ok\n") throw new Error("Ref is busy");
+    unlinkSync(path);
+    syncDirectory(path);
+  } catch {
+    throw new StopFencePausedError();
+  }
+}
+
+export async function withStopFenceAsync<T>(
+  stateDirectory: string,
+  itemId: string,
+  operation: (markerPath: string) => Promise<T>,
+): Promise<T> {
+  const unlock = lockWorkspace(stateDirectory, `stop-fence:${itemId}`);
+  try {
+    const markerPath = stopFencePath(stateDirectory, itemId);
+    guardRefTransaction(markerPath);
+    if (existsSync(markerPath)) throw new Error("Work item no longer eligible");
+    return await operation(markerPath);
+  } finally {
+    unlock();
+  }
+}
+
 export function withStopFence<T>(
   stateDirectory: string,
   itemId: string,
@@ -224,6 +321,7 @@ export function withStopFence<T>(
   const unlock = lockWorkspace(stateDirectory, `stop-fence:${itemId}`);
   try {
     const markerPath = stopFencePath(stateDirectory, itemId);
+    guardRefTransaction(markerPath);
     if (!allowStopped && existsSync(markerPath)) throw new Error("Work item no longer eligible");
     return operation(markerPath);
   } finally {

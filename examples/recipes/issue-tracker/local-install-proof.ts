@@ -11,7 +11,24 @@ type CommitIntent = {
   commit: string;
   tree: string;
   receipt: string;
+  transactionId?: string;
 };
+
+export function installReflogMessage(transactionId: string): string {
+  if (!/^[a-f0-9]{64}$/.test(transactionId)) throw new Error("Invalid install transaction ID");
+  return `issue-tracker install ${transactionId}`;
+}
+
+export function hasAuthorizedInstallTransition(
+  transitions: string[],
+  intent: { head: string; commit: string; transactionId: string },
+): boolean {
+  const message = installReflogMessage(intent.transactionId);
+  const matching = transitions.filter((line) => line.includes("\t") && line.slice(line.indexOf("\t") + 1) === message);
+  if (matching.length !== 1) return false;
+  const [oldRef, newRef] = matching[0].split(" ", 3);
+  return oldRef === intent.head && newRef === intent.commit;
+}
 
 export type LocalInstallProof = { kind: "installed" | "repairable" | "none" };
 
@@ -119,8 +136,17 @@ export function proveLocalCommitInstall(input: {
     )
       return { kind: "none" };
     const reflogPath = resolve(cwd, output("rev-parse", "--git-path", `logs/${intent.ref}`));
-    const latestTransition = readFileSync(reflogPath, "utf8").trimEnd().split("\n").at(-1)?.split(" ", 3);
-    if (latestTransition?.[0] !== intent.head || latestTransition?.[1] !== intent.commit) return { kind: "none" };
+    const transitions = readFileSync(reflogPath, "utf8").trimEnd().split("\n");
+    const matchesTransition = (line: string) => {
+      const [oldRef, newRef] = line.split(" ", 3);
+      return oldRef === intent.head && newRef === intent.commit;
+    };
+    if (intent.transactionId === undefined) {
+      if (!matchesTransition(transitions.at(-1) ?? "")) return { kind: "none" };
+    } else {
+      if (!hasAuthorizedInstallTransition(transitions, { ...intent, transactionId: intent.transactionId }))
+        return { kind: "none" };
+    }
     const unmerged = command("ls-files", "--unmerged");
     if (unmerged.error || unmerged.status !== 0 || unmerged.stdout.trim()) return { kind: "none" };
     const matchesTree = (tree: string) => {

@@ -1,4 +1,5 @@
-// Failure modes: reconciliation strands an interrupted approval revocation or writes Git objects while verifying the index.
+// Failure modes: reconciliation archives evidence while a predecessor is unresolved, accepts unrelated ref transitions,
+// strands an interrupted approval revocation, or writes Git objects while verifying the index.
 import { strict as assert } from "node:assert";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -74,12 +75,46 @@ test("reconciliation retries revoked approval and preserves repository contents 
       refs: git("show-ref"),
     });
     const invoke = () => spawnSync(process.execPath, [script, key], { cwd: repo, encoding: "utf8" });
+    const marker = join(state, `${digest}.stopped.json.ref-transaction`);
+    writeFileSync(
+      marker,
+      JSON.stringify({ worktree: repo, commonDirectory: join(repo, ".git"), ref: "refs/heads/feature/jy/test" }),
+    );
+    const refLock = join(repo, ".git", "refs", "heads", "feature", "jy", "test.lock");
+    writeFileSync(refLock, "busy");
+    assert.notEqual(invoke().status, 0, "a live predecessor must prevent reconciliation");
+    assert.ok(existsSync(active) && existsSync(approval));
+    rmSync(refLock);
+    writeFileSync(marker, "{}");
+    assert.notEqual(invoke().status, 0, "an unresolved predecessor must prevent reconciliation");
+    assert.ok(existsSync(active) && existsSync(approval));
+    rmSync(marker);
+    const transactionId = "f".repeat(64);
+    writeFileSync(active, JSON.stringify({ ...JSON.parse(intent), transactionId }));
+    assert.notEqual(invoke().status, 0, "an unrelated reflog occurrence cannot prove a new transaction");
+    assert.ok(existsSync(active) && existsSync(approval));
+    git("update-ref", "-m", `issue-tracker install ${"0".repeat(64)}`, "refs/heads/feature/jy/test", commit, head);
+    git("update-ref", "refs/heads/feature/jy/test", head, commit);
+    assert.notEqual(invoke().status, 0, "a wrong transaction record cannot authorize archival");
+    assert.ok(existsSync(active) && existsSync(approval));
+    git("update-ref", "-m", `issue-tracker install ${transactionId}`, "refs/heads/feature/jy/test", commit, head);
+    git("update-ref", "refs/heads/feature/jy/test", head, commit);
+    writeFileSync(active, intent);
     mkdirSync(join(repo, "newdir"));
     writeFileSync(join(repo, "newdir", "new"), "uncommitted");
     git("add", "newdir/new");
     const invalid = gitState();
     assert.notEqual(invoke().status, 0);
     assert.deepEqual(gitState(), invalid);
+    git("read-tree", head);
+    writeFileSync(join(repo, ".gitmodules"), '[submodule "hidden"]\n\tpath = hidden-gitlink\n\turl = /unused\n');
+    git("config", "submodule.hidden.ignore", "all");
+    git("update-index", "--add", "--cacheinfo", `160000,${head},hidden-gitlink`);
+    const hiddenGitlink = gitState();
+    assert.notEqual(invoke().status, 0, "ignored staged gitlinks must block reconciliation");
+    assert.deepEqual(gitState(), hiddenGitlink);
+    assert.equal(readFileSync(active, "utf8"), intent);
+    assert.equal(readFileSync(approval, "utf8"), screenshot);
     git("read-tree", head);
     writeFileSync(join(repo, "intent-to-add"), "pending");
     git("add", "-N", "intent-to-add");
@@ -119,7 +154,10 @@ test("reconciliation retries revoked approval and preserves repository contents 
     assert.ok(!existsSync(approval));
     assert.notEqual(invoke().status, 0, "finished reconciliation cannot reuse old approval");
     const nextKey = "d".repeat(64);
-    writeFileSync(join(state, "commit-intents", `${nextKey}.json`), intent);
+    writeFileSync(
+      join(state, "commit-intents", `${nextKey}.json`),
+      JSON.stringify({ ...JSON.parse(intent), transactionId }),
+    );
     writeFileSync(approval, screenshot);
     const normalBefore = gitState();
     const normal = spawnSync(process.execPath, [script, nextKey], { cwd: repo, encoding: "utf8" });
