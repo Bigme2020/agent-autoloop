@@ -11,6 +11,7 @@ import { stopWorkspace } from "../examples/recipes/issue-tracker/cmux.ts";
 import type { WorkItem } from "../examples/recipes/issue-tracker/eligibility.ts";
 import { HubError } from "../protocol/client.ts";
 import { readStopFencePending, stopFencePath, writeStopFence } from "../examples/recipes/issue-tracker/stop-fence.ts";
+import { lockWorkspace } from "../examples/recipes/issue-tracker/workspace-lock.ts";
 
 test("receiver treats only a missing stop marker as pending", () => {
   const missing = Object.assign(new Error("removed during rollback"), { code: "ENOENT" });
@@ -166,7 +167,7 @@ test("409 restores a title-only legacy fence", async () => {
   const dir = mkdtempSync(join(tmpdir(), "issue-stop-legacy-409-"));
   try {
     const fence = stopFencePath(dir, item.id);
-    const original = JSON.stringify({ title: item.title });
+    const original = '{ "title": "Avatar" }\n';
     writeFileSync(fence, original);
     const attempt = deps(
       dir,
@@ -397,7 +398,7 @@ test("a legacy title-only fence retries a failed notice after the cancelled run 
       };
       await assert.rejects(stopActiveRuns(first.dependencies), /notice failed/);
       assert.deepEqual(JSON.parse(readFileSync(fence, "utf8")), { id: item.id, title: item.title, run: run.id });
-      assert.equal(readFileSync(`${fence}.cancelled`, "utf8"), "41\n");
+      assert.match(readFileSync(`${fence}.cancelled`, "utf8"), /^41\n[0-9a-f-]{36}\n$/);
       first.dependencies.state = async () => ({ runs });
       first.dependencies.notify = (id, title) => {
         first.calls.push(`notice:${id}:${title}`);
@@ -475,6 +476,68 @@ test("notification lock opening failure releases reservation for terminal retry"
   }
 });
 
+test("accepted cancellation survives actual stop fence contention and terminal retry", async () => {
+  for (const runs of [[], [{ ...run, state: "cancelled" }]]) {
+    const dir = mkdtempSync(join(tmpdir(), "issue-stop-busy-"));
+    let unlock: (() => void) | undefined;
+    try {
+      const fence = stopFencePath(dir, item.id);
+      writeFileSync(fence, '{ "title": "Avatar" }\n');
+      const first = deps(
+        dir,
+        async () => ({ ...item, status: "COMPLETED" }),
+        async () => {
+          unlock = lockWorkspace(dir, `stop-fence:${item.id}`);
+        },
+      );
+      first.dependencies.notify = () => {
+        throw new Error("notice failed");
+      };
+      await assert.rejects(stopActiveRuns(first.dependencies), /locked|busy/i);
+      assert.equal(existsSync(`${fence}.cancelled`), true);
+      assert.equal(typeof JSON.parse(readFileSync(fence, "utf8")).attempt, "string");
+      unlock?.();
+      unlock = undefined;
+      first.dependencies.state = async () => ({ runs });
+      first.dependencies.notify = (id, title) => {
+        first.calls.push(`notice:${id}:${title}`);
+      };
+      assert.deepEqual(await stopActiveRuns(first.dependencies), { stopped: [item.id], paused: [] });
+      assert.deepEqual(await stopActiveRuns(first.dependencies), { stopped: [], paused: [] });
+      assert.deepEqual(first.calls, ["cancel:41", "notice:A-13:Avatar"]);
+    } finally {
+      unlock?.();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("a reported cancellation clears its owned attempt after busy finalization", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-stop-reported-busy-"));
+  let unlock: (() => void) | undefined;
+  try {
+    const first = deps(
+      dir,
+      async () => ({ ...item, status: "COMPLETED" }),
+      async () => {
+        unlock = lockWorkspace(dir, `stop-fence:${item.id}`);
+      },
+    );
+    await assert.rejects(stopActiveRuns(first.dependencies), /locked|busy/i);
+    const fence = stopFencePath(dir, item.id);
+    assert.equal(existsSync(`${fence}.reported`), true);
+    unlock?.();
+    unlock = undefined;
+    first.dependencies.state = async () => ({ runs: [] });
+    assert.deepEqual(await stopActiveRuns(first.dependencies), { stopped: [], paused: [] });
+    assert.equal(JSON.parse(readFileSync(fence, "utf8")).attempt, undefined);
+    assert.deepEqual(first.calls, ["cancel:41", "notice:A-13:Avatar"]);
+  } finally {
+    unlock?.();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("terminal retry requires matching durable receipt and marker identities", async () => {
   const dir = mkdtempSync(join(tmpdir(), "issue-stop-retry-proof-"));
   try {
@@ -487,6 +550,8 @@ test("terminal retry requires matching durable receipt and marker identities", a
       [{ id: "other", title: item.title, run: 41 }, "41\n"],
       [{ title: item.title }, "41\n"],
       [{ id: item.id, title: item.title, run: 41, attempt: "pending" }, "41\n"],
+      [{ id: item.id, title: item.title, run: 41, attempt: "pending" }, "41\nother\n"],
+      [{ id: item.id, title: item.title, run: 42, attempt: "pending" }, "41\npending\n"],
     ] as const) {
       writeFileSync(fence, JSON.stringify(marker));
       if (receipt === null) rmSync(`${fence}.cancelled`, { force: true });

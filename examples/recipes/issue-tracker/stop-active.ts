@@ -2,7 +2,7 @@ import { closeSync, existsSync, fsyncSync, openSync, readFileSync, readdirSync, 
 import { join } from "node:path";
 import type { WorkItem } from "./eligibility.ts";
 import { HubError } from "../../../protocol/client.ts";
-import { beginStopAttempt, bindStopAttempt, finishStopAttempt, stopFencePath } from "./stop-fence.ts";
+import { beginStopAttempt, finishReceiptedStopAttempt, finishStopAttempt, stopFencePath } from "./stop-fence.ts";
 import { lockStopNotification } from "./stop-notification.ts";
 
 type RunEvent = { source: string; type: string };
@@ -218,10 +218,9 @@ export async function stopActiveRuns(deps: StopActiveDependencies): Promise<{ st
         }
         throw error;
       }
-      bindStopAttempt(deps.stateDirectory, { id: candidate.id, run: candidate.run.id }, reservation.attempt);
       const receipt = openSync(cancelReceipt, "wx", 0o600);
       try {
-        writeFileSync(receipt, `${candidate.run.id}\n`);
+        writeFileSync(receipt, `${candidate.run.id}\n${JSON.parse(reservation.attempt.contents).attempt}\n`);
         fsyncSync(receipt);
       } finally {
         closeSync(receipt);
@@ -269,13 +268,19 @@ export async function stopActiveRuns(deps: StopActiveDependencies): Promise<{ st
     for (const name of readdirSync(deps.stateDirectory)) {
       if (!/^[a-f0-9]{64}\.stopped\.json\.cancelled$/.test(name)) continue;
       const fence = join(deps.stateDirectory, name.slice(0, -".cancelled".length));
-      if (existsSync(`${fence}.reported`)) continue;
       let marker: Record<string, unknown> | null;
+      let contents: string;
       try {
-        marker = object(JSON.parse(readFileSync(fence, "utf8")));
+        contents = readFileSync(fence, "utf8");
+        marker = object(JSON.parse(contents));
       } catch {
         continue;
       }
+      const receipt = readFileSync(`${fence}.cancelled`, "utf8");
+      const matchingReceipt =
+        receipt === `${marker?.run}\n` ||
+        (typeof marker?.attempt === "string" && receipt === `${marker.run}\n${marker.attempt}\n`) ||
+        (!marker?.attempt && new RegExp(`^${marker?.run}\\n[0-9a-f-]{36}\\n$`).test(receipt));
       if (
         !marker ||
         typeof marker.id !== "string" ||
@@ -283,12 +288,18 @@ export async function stopActiveRuns(deps: StopActiveDependencies): Promise<{ st
         typeof marker.title !== "string" ||
         !Number.isSafeInteger(marker.run) ||
         Number(marker.run) < 1 ||
-        marker.attempt ||
+        (marker.attempt && receipt !== `${marker.run}\n${marker.attempt}\n`) ||
         stopFencePath(deps.stateDirectory, marker.id) !== fence ||
-        readFileSync(`${fence}.cancelled`, "utf8") !== `${marker.run}\n` ||
+        !matchingReceipt ||
         state.runs.some((run) => run.id === marker.run && run.state === "claimed")
       )
         continue;
+      if (
+        typeof marker.attempt === "string" &&
+        !finishReceiptedStopAttempt(deps.stateDirectory, marker.id, contents, receipt)
+      )
+        continue;
+      if (existsSync(`${fence}.reported`)) continue;
       const unlock = lockStopNotification(deps.stateDirectory, marker.id);
       if (!unlock) {
         paused.push(marker.id);

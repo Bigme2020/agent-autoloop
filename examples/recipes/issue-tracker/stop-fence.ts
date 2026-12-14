@@ -94,11 +94,11 @@ function syncDirectory(target: string): void {
   }
 }
 
-function durableMarker(target: string, marker: object): void {
+function durableMarker(target: string, marker: object | string): void {
   const temporary = `${target}.${process.pid}.${randomUUID()}.tmp`;
   const fd = openSync(temporary, "wx", 0o600);
   try {
-    writeFileSync(fd, JSON.stringify(marker));
+    writeFileSync(fd, typeof marker === "string" ? marker : JSON.stringify(marker));
     fsyncSync(fd);
   } finally {
     closeSync(fd);
@@ -139,7 +139,7 @@ export function beginStopAttempt(
           throw new Error("Conflicting stop fence");
       }
       const contents = JSON.stringify({
-        ...(previous === null ? binding : JSON.parse(previous)),
+        ...(previous === null ? binding : { ...JSON.parse(previous), id: binding.id, run: binding.run }),
         attempt: randomUUID(),
         ...(previous === null ? {} : { confirmed: true }),
       });
@@ -150,25 +150,29 @@ export function beginStopAttempt(
   );
 }
 
-export function bindStopAttempt(
+export function finishReceiptedStopAttempt(
   stateDirectory: string,
-  binding: { id: string; run: number },
-  attempt: { contents: string; previous: string | null; independentlyConfirmed?: boolean },
-): void {
-  withStopFence(
+  id: string,
+  contents: string,
+  receipt: string,
+): boolean {
+  return withStopFence(
     stateDirectory,
-    binding.id,
+    id,
     (path) => {
-      const contents = readFileSync(path, "utf8");
-      const marker = JSON.parse(contents);
-      if (marker.attempt !== JSON.parse(attempt.contents).attempt) throw new Error("Stop attempt ownership lost");
       if (
-        (marker.id !== undefined && marker.id !== binding.id) ||
-        (marker.run !== undefined && marker.run !== binding.run)
+        !existsSync(path) ||
+        readFileSync(path, "utf8") !== contents ||
+        !existsSync(`${path}.cancelled`) ||
+        readFileSync(`${path}.cancelled`, "utf8") !== receipt
       )
-        throw new Error("Conflicting stop fence");
-      attempt.independentlyConfirmed = marker.confirmed === true && contents !== attempt.contents;
-      durableMarker(path, { ...marker, id: binding.id, run: binding.run });
+        return false;
+      const marker = JSON.parse(contents);
+      if (marker.id !== id || typeof marker.attempt !== "string" || receipt !== `${marker.run}\n${marker.attempt}\n`)
+        return false;
+      delete marker.attempt;
+      durableMarker(path, marker);
+      return true;
     },
     true,
   );
@@ -191,11 +195,12 @@ export function finishStopAttempt(
       if (marker.attempt !== original.attempt) return;
       if (!accepted && contents !== attempt.contents && marker.confirmed !== true) return;
       if (!accepted && contents === attempt.contents && attempt.previous !== null) {
-        durableMarker(path, JSON.parse(attempt.previous));
+        durableMarker(path, attempt.previous);
       } else if (accepted || marker.confirmed === true) {
         delete marker.attempt;
         if (
           !attempt.independentlyConfirmed &&
+          !(marker.confirmed === true && contents !== attempt.contents) &&
           !(marker.confirmed === true && original.confirmed !== true) &&
           (attempt.previous === null || JSON.parse(attempt.previous).confirmed !== true)
         )
