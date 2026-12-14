@@ -3038,11 +3038,8 @@ async function screenshotRecovery(
         assert.equal(readFileSync(launchLog, "utf8"), launches);
         if (installState === "installed-staged-writeback") {
           const committed = activities()[1];
-          const committedKey = committed.metadata.idempotencyKey;
           const committedContent = committed.data.activity.content;
           const ledgerPath = join(home, "progress-ledger.json");
-          const ledger = JSON.parse(readFileSync(ledgerPath, "utf8"));
-          assert.equal(Object.keys(ledger).filter((key) => key === committedKey).length, 1);
           assert.match(committedContent, new RegExp(`^本地提交：${commit}\\n`));
           writeFileSync(join(worktree, "file"), "staged edit after installed checkpoint");
           localGit("add", "file");
@@ -3067,9 +3064,14 @@ async function screenshotRecovery(
           }
           const writes = activities();
           assert.equal(writes.length, 3);
-          assert.equal(writes[2].metadata.idempotencyKey, committedKey);
-          assert.equal(writes[2].data.activity.content, committedContent);
-          assert.deepEqual(JSON.parse(readFileSync(ledgerPath, "utf8"))[committedKey], committed);
+          assert.deepEqual(writes[2], committed);
+          assert.notEqual(writes[0].metadata.idempotencyKey, committed.metadata.idempotencyKey);
+          assert.deepEqual(
+            Object.values<{ data: { target: { id: string } } }>(JSON.parse(readFileSync(ledgerPath, "utf8"))).filter(
+              (entry) => entry.data.target.id === id,
+            ),
+            writes.slice(0, 2),
+          );
           assert.deepEqual(readFileSync(stagedIndexPath), stagedIndexBytes);
           assert.equal(localGit("write-tree"), stagedIndex);
           assert.equal(localGit("rev-parse", "HEAD"), installedRef);
