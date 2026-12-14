@@ -162,6 +162,27 @@ test("409 preserves a pending marker changed during the request", async () => {
   }
 });
 
+test("409 restores a title-only legacy fence", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-stop-legacy-409-"));
+  try {
+    const fence = stopFencePath(dir, item.id);
+    const original = JSON.stringify({ title: item.title });
+    writeFileSync(fence, original);
+    const attempt = deps(
+      dir,
+      async () => ({ ...item, status: "COMPLETED" }),
+      async () => {
+        throw new HubError(409, "stale");
+      },
+    );
+    assert.deepEqual(await stopActiveRuns(attempt.dependencies), { stopped: [], paused: [item.id] });
+    assert.equal(readFileSync(fence, "utf8"), original);
+    assert.equal(existsSync(`${fence}.cancelled`), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("a preexisting confirmed fence survives a 409", async () => {
   const dir = mkdtempSync(join(tmpdir(), "issue-stop-confirmed-"));
   try {
@@ -176,6 +197,30 @@ test("a preexisting confirmed fence survives a 409", async () => {
     );
     assert.deepEqual(await stopActiveRuns(attempt.dependencies), { stopped: [], paused: [item.id] });
     assert.equal(readFileSync(fence, "utf8"), before);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("accepted cancellation preserves independent confirmation while binding a legacy fence", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-stop-legacy-confirmed-"));
+  try {
+    const fence = stopFencePath(dir, item.id);
+    writeFileSync(fence, JSON.stringify({ title: item.title }));
+    const attempt = deps(
+      dir,
+      async () => ({ ...item, status: "COMPLETED" }),
+      async () => {
+        writeStopFence(dir, { id: item.id, title: item.title, run: run.id, verified: true });
+      },
+    );
+    assert.deepEqual(await stopActiveRuns(attempt.dependencies), { stopped: [item.id], paused: [] });
+    assert.deepEqual(JSON.parse(readFileSync(fence, "utf8")), {
+      id: item.id,
+      title: item.title,
+      run: run.id,
+      confirmed: true,
+    });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -337,6 +382,32 @@ test("a failed controller notice releases its reservation for a clean retry", as
     assert.deepEqual(retry.calls, ["notice:A-13:Avatar"]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a legacy title-only fence retries a failed notice after the cancelled run ends", async () => {
+  for (const runs of [[], [{ ...run, state: "cancelled" }]]) {
+    const dir = mkdtempSync(join(tmpdir(), "issue-stop-legacy-retry-"));
+    try {
+      const fence = stopFencePath(dir, item.id);
+      writeFileSync(fence, JSON.stringify({ title: item.title }));
+      const first = deps(dir, async () => ({ ...item, status: "COMPLETED" }));
+      first.dependencies.notify = () => {
+        throw new Error("notice failed");
+      };
+      await assert.rejects(stopActiveRuns(first.dependencies), /notice failed/);
+      assert.deepEqual(JSON.parse(readFileSync(fence, "utf8")), { id: item.id, title: item.title, run: run.id });
+      assert.equal(readFileSync(`${fence}.cancelled`, "utf8"), "41\n");
+      first.dependencies.state = async () => ({ runs });
+      first.dependencies.notify = (id, title) => {
+        first.calls.push(`notice:${id}:${title}`);
+      };
+      assert.deepEqual(await stopActiveRuns(first.dependencies), { stopped: [item.id], paused: [] });
+      assert.deepEqual(await stopActiveRuns(first.dependencies), { stopped: [], paused: [] });
+      assert.deepEqual(first.calls, ["cancel:41", "notice:A-13:Avatar"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   }
 });
 

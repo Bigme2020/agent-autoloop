@@ -150,10 +150,34 @@ export function beginStopAttempt(
   );
 }
 
+export function bindStopAttempt(
+  stateDirectory: string,
+  binding: { id: string; run: number },
+  attempt: { contents: string; previous: string | null; independentlyConfirmed?: boolean },
+): void {
+  withStopFence(
+    stateDirectory,
+    binding.id,
+    (path) => {
+      const contents = readFileSync(path, "utf8");
+      const marker = JSON.parse(contents);
+      if (marker.attempt !== JSON.parse(attempt.contents).attempt) throw new Error("Stop attempt ownership lost");
+      if (
+        (marker.id !== undefined && marker.id !== binding.id) ||
+        (marker.run !== undefined && marker.run !== binding.run)
+      )
+        throw new Error("Conflicting stop fence");
+      attempt.independentlyConfirmed = marker.confirmed === true && contents !== attempt.contents;
+      durableMarker(path, { ...marker, id: binding.id, run: binding.run });
+    },
+    true,
+  );
+}
+
 export function finishStopAttempt(
   stateDirectory: string,
   id: string,
-  attempt: { contents: string; previous: string | null },
+  attempt: { contents: string; previous: string | null; independentlyConfirmed?: boolean },
   accepted: boolean,
 ): void {
   withStopFence(
@@ -170,7 +194,12 @@ export function finishStopAttempt(
         durableMarker(path, JSON.parse(attempt.previous));
       } else if (accepted || marker.confirmed === true) {
         delete marker.attempt;
-        if (attempt.previous === null || JSON.parse(attempt.previous).confirmed !== true) delete marker.confirmed;
+        if (
+          !attempt.independentlyConfirmed &&
+          !(marker.confirmed === true && original.confirmed !== true) &&
+          (attempt.previous === null || JSON.parse(attempt.previous).confirmed !== true)
+        )
+          delete marker.confirmed;
         durableMarker(path, marker);
       } else {
         unlinkSync(path);

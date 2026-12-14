@@ -2,7 +2,7 @@ import { closeSync, existsSync, fsyncSync, openSync, readFileSync, readdirSync, 
 import { join } from "node:path";
 import type { WorkItem } from "./eligibility.ts";
 import { HubError } from "../../../protocol/client.ts";
-import { beginStopAttempt, finishStopAttempt, stopFencePath } from "./stop-fence.ts";
+import { beginStopAttempt, bindStopAttempt, finishStopAttempt, stopFencePath } from "./stop-fence.ts";
 import { lockStopNotification } from "./stop-notification.ts";
 
 type RunEvent = { source: string; type: string };
@@ -218,6 +218,7 @@ export async function stopActiveRuns(deps: StopActiveDependencies): Promise<{ st
         }
         throw error;
       }
+      bindStopAttempt(deps.stateDirectory, { id: candidate.id, run: candidate.run.id }, reservation.attempt);
       const receipt = openSync(cancelReceipt, "wx", 0o600);
       try {
         writeFileSync(receipt, `${candidate.run.id}\n`);
