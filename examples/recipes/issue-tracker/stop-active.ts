@@ -98,7 +98,8 @@ async function eligibility(
       cursor = parent;
     }
     const root = rows.get(first.rootId);
-    if (!root || root.type !== "ITEM" || root.deletedAt !== null || root.categoryId !== deps.categoryId)
+    if (!root || root.parentId !== null || root.rootId !== root.id) return { status: "unknown" };
+    if (root.type !== "ITEM" || root.deletedAt !== null || root.categoryId !== deps.categoryId)
       return { status: "ineligible", item: first };
     if (
       first.deletedAt !== null ||

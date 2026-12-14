@@ -1,7 +1,7 @@
-// Failure modes: unknown tracker identity/status cancels work; an event-text identity stops a different run; cancellation precedes the durable fence; replay sends duplicate notice; a concurrent commit crosses a confirmed stop.
+// Failure modes: unknown tracker identity or ancestry cancels work; an event-text identity stops a different run; cancellation precedes the durable fence; replay sends duplicate notice; a concurrent commit crosses a confirmed stop.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
@@ -93,6 +93,37 @@ test("unknown or still-eligible tracker results never fence or cancel", async ()
     const eligible = deps(dir, async () => item);
     assert.deepEqual(await stopActiveRuns(eligible.dependencies), { stopped: [], paused: [] });
     assert.deepEqual(eligible.calls, []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("incomplete or incoherent ancestry pauses without fencing, cancelling, or notifying", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-stop-ancestry-"));
+  try {
+    const child: WorkItem = { ...item, rootId: "A-13-root", parentId: null, type: "TASK" };
+    const parent: WorkItem = { ...child, id: "A-13-parent", parentId: null, type: "WORKGROUP" };
+    for (const detail of [
+      async (id: string) => (id === item.id ? child : null),
+      async (id: string) => (id === item.id ? { ...child, parentId: parent.id } : id === parent.id ? parent : null),
+    ]) {
+      const unknown = deps(dir, detail);
+      assert.deepEqual(await stopActiveRuns(unknown.dependencies), { stopped: [], paused: ["A-13"] });
+      assert.deepEqual(unknown.calls, []);
+      assert.equal(existsSync(join(dir, `${createHash("sha256").update("A-13").digest("hex")}.stopped.json`)), false);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("an authenticated root category change remains confirmed ineligibility", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-stop-root-category-"));
+  try {
+    const changedCategory = { ...item, categoryId: "different-category" };
+    const { dependencies, calls } = deps(dir, async () => changedCategory);
+    assert.deepEqual(await stopActiveRuns(dependencies), { stopped: ["A-13"], paused: [] });
+    assert.deepEqual(calls, ["cancel:41", "notice:A-13:Avatar"]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
