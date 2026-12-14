@@ -251,6 +251,66 @@ test("only a claimed and freshly eligible item creates a persistent worktree", a
     assert.match(readFileSync(join(home, "desktop.log"), "utf8"), /open-session\.ts/);
     const reference = /issue-tracker-dispatch:[a-f0-9]{64}/.exec(run.stdout)?.[0];
     assert.ok(reference);
+    const marker = join(workspaceStateDir(repo), `${createHash("sha256").update(item.id).digest("hex")}.stopped.json`);
+    writeFileSync(marker, JSON.stringify({ id: item.id, title: item.title, run: 1, attempt: "pending" }));
+    const callsBeforeStop = readFileSync(cmuxState, "utf8");
+    const desktopBeforeStop = readFileSync(join(home, "desktop.log"), "utf8");
+    const pendingStop = spawnSync(
+      process.execPath,
+      [join(import.meta.dirname, "../examples/recipes/issue-tracker/receive-run.ts")],
+      {
+        cwd: repo,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          ISSUE_TRACKER_PI: pi,
+          ISSUE_TRACKER_ADAPTER_EXTENSION: "/fake/adapter",
+          ISSUE_TRACKER_RECEIVER_CONFIG: configPath,
+          AGENT_AUTOLOOP_CONTEXT: contextPath,
+          FAKE_ITEM: itemPath,
+          ISSUE_TRACKER_CMUX: cmux,
+          FAKE_CMUX_STATE: cmuxState,
+          FAKE_PI_LOG: piLog,
+        },
+      },
+    );
+    assert.match(pendingStop.stdout, /停止.*待确认/);
+    assert.doesNotMatch(pendingStop.stdout, /工作项已停止/);
+    assert.equal(readFileSync(cmuxState, "utf8"), callsBeforeStop);
+    assert.equal(readFileSync(join(home, "desktop.log"), "utf8"), desktopBeforeStop);
+    assert.equal(existsSync(`${marker}.notified`), false);
+    writeFileSync(
+      marker,
+      JSON.stringify({ id: item.id, title: item.title, run: 1, attempt: "pending", confirmed: true }),
+    );
+    const confirmedStop = spawnSync(
+      process.execPath,
+      [join(import.meta.dirname, "../examples/recipes/issue-tracker/receive-run.ts")],
+      {
+        cwd: repo,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          ISSUE_TRACKER_PI: pi,
+          ISSUE_TRACKER_ADAPTER_EXTENSION: "/fake/adapter",
+          ISSUE_TRACKER_RECEIVER_CONFIG: configPath,
+          AGENT_AUTOLOOP_CONTEXT: contextPath,
+          FAKE_ITEM: itemPath,
+          ISSUE_TRACKER_CMUX: cmux,
+          FAKE_CMUX_STATE: cmuxState,
+          FAKE_PI_LOG: piLog,
+        },
+      },
+    );
+    assert.match(confirmedStop.stdout, /工作项已停止/);
+    const stopCalls: string[][] = JSON.parse(readFileSync(cmuxState, "utf8")).calls;
+    assert.ok(
+      stopCalls.some((args) => args.includes("rename-workspace") && args.some((arg) => arg.includes("已停止"))),
+    );
+    assert.ok(existsSync(`${marker}.notified`));
+    rmSync(`${marker}.notified`);
+    rmSync(marker);
+    writeFileSync(cmuxState, callsBeforeStop);
     writeFileSync(itemPath, JSON.stringify({ ...item, ownerId: "other" }));
     const replay = spawnSync(
       process.execPath,

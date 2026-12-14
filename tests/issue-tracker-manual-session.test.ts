@@ -233,6 +233,16 @@ test("manual B resume requires the current matching route and starts the origina
       { mode: 0o700 },
     );
     const stoppedOpts = { ...opts, env: { ...opts.env, ISSUE_TRACKER_CMUX: cmux } };
+    const marker = join(dir, `${digest}.stopped.json`);
+    writeFileSync(marker, JSON.stringify({ id: item, title: "Avatar", run: 1, attempt: "pending" }));
+    const pending = spawnSync(process.execPath, args, stoppedOpts);
+    assert.notEqual(pending.status, 0);
+    assert.match(pending.stderr, /停止.*待确认/);
+    assert.equal(existsSync(cmuxLog), false);
+    assert.equal(existsSync(`${marker}.notified`), false);
+    stopWorkspace(cmux, dir, item, "Avatar");
+    assert.equal(existsSync(cmuxLog), false);
+    writeFileSync(marker, JSON.stringify({ id: item, title: "Avatar", run: 1, attempt: "pending", confirmed: true }));
     assert.notEqual(spawnSync(process.execPath, args, stoppedOpts).status, 0);
     assert.notEqual(spawnSync(process.execPath, args, stoppedOpts).status, 0);
     assert.throws(() => readFileSync(log));
@@ -268,7 +278,7 @@ test("failed stop notification is retried and a long title retains its stopped s
       `#!${process.execPath}\nconst fs=require('node:fs'); const a=process.argv.slice(2); fs.appendFileSync(${JSON.stringify(log)},JSON.stringify(a)+'\\n'); if(a[0]==='notify' && fs.existsSync(${JSON.stringify(failure)})) process.exit(1);`,
       { mode: 0o700 },
     );
-    assert.throws(() => stopWorkspace(cmux, dir, id, "长".repeat(400)));
+    assert.throws(() => stopWorkspace(cmux, dir, id, "长".repeat(400), true));
     assert.equal(existsSync(join(dir, `${digest}.stopped.json.notified`)), false);
     unlinkSync(failure);
     stopWorkspace(cmux, dir, id, "长".repeat(400));

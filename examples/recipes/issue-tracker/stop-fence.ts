@@ -15,6 +15,10 @@ import { lockWorkspace } from "./workspace-lock.ts";
 export const stopFencePath = (stateDirectory: string, itemId: string) =>
   join(stateDirectory, `${createHash("sha256").update(itemId).digest("hex")}.stopped.json`);
 
+export function stopFencePending(marker: Record<string, unknown>): boolean {
+  return typeof marker.attempt === "string" && marker.attempt.length > 0 && marker.confirmed !== true;
+}
+
 export function writeStopFence(
   stateDirectory: string,
   binding: { id: string; title: string; run?: number; verified?: true },

@@ -31,7 +31,7 @@ import {
 import { resumeDispatch } from "./resume.ts";
 import { workspaceStateDir } from "./workspace.ts";
 import { lockWorkspace } from "./workspace-lock.ts";
-import { withStopFence, writeStopFence } from "./stop-fence.ts";
+import { stopFencePending, withStopFence, writeStopFence } from "./stop-fence.ts";
 import { installCommitUnderStopFence } from "./commit-install-fence.ts";
 import { classifyCommitInstallOperation, proveLocalCommitInstall } from "./local-install-proof.ts";
 import { preflight, protectedWorkspace } from "./launcher-preflight.ts";
@@ -2351,13 +2351,17 @@ try {
   } else if (error instanceof Error && error.message === "Development agreement is no longer current") {
     process.stdout.write(withPendingTimer("旧卡片已失效，当前工作保持不变。\n"));
   } else if (error instanceof Error && error.message === "Work item no longer eligible" && stoppedPath) {
-    if (!unlock) unlock = lockWorkspace(dirname(stoppedPath), `alignment:${stoppedItem}`);
-    try {
-      stopWorkspace(cmux, dirname(stoppedPath), stoppedItem, stoppedTitle);
-    } catch {
-      process.stderr.write("issue receiver: cmux workspace update failed\n");
+    if (!existsSync(stoppedPath) || stopFencePending(JSON.parse(readFileSync(stoppedPath, "utf8")))) {
+      process.stdout.write("没跑成：工作项停止请求待确认，请稍后重试。\n");
+    } else {
+      if (!unlock) unlock = lockWorkspace(dirname(stoppedPath), `alignment:${stoppedItem}`);
+      try {
+        stopWorkspace(cmux, dirname(stoppedPath), stoppedItem, stoppedTitle);
+      } catch {
+        process.stderr.write("issue receiver: cmux workspace update failed\n");
+      }
+      process.stdout.write(withPendingTimer("工作项已停止，已有改动和会话已保留。\n"));
     }
-    process.stdout.write(withPendingTimer("工作项已停止，已有改动和会话已保留。\n"));
   } else {
     process.stderr.write(`issue receiver: ${error instanceof Error ? error.message : "unknown error"}\n`);
     if (cmuxEntry) {

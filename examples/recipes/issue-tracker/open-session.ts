@@ -17,6 +17,7 @@ import { fileURLToPath } from "node:url";
 import { lockWorkspace } from "./workspace-lock.ts";
 import { preflight, protectedWorkspace } from "./launcher-preflight.ts";
 import { stopWorkspace } from "./cmux.ts";
+import { stopFencePending } from "./stop-fence.ts";
 import { materialsChanged } from "./material-comparison.ts";
 import { verifyDesign } from "./design-evidence.ts";
 
@@ -49,6 +50,7 @@ try {
     if (typeof saved.title !== "string") throw new Error("Invalid stop fence");
     if (saved.id !== undefined && saved.id !== itemId) throw new Error("Conflicting stop fence");
     if (saved.run !== undefined && !Number.isSafeInteger(saved.run)) throw new Error("Invalid stop fence");
+    if (stopFencePending(saved)) throw new Error("工作项停止请求待确认，请稍后重试。");
     if (saved.id === itemId) stopWorkspace(process.env.ISSUE_TRACKER_CMUX ?? "cmux", stateDir, itemId, saved.title);
     throw new Error("工作项已停止，已有改动和会话已保留。");
   }
