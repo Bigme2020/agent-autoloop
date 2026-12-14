@@ -98,9 +98,9 @@ async function eligibility(
       cursor = parent;
     }
     const root = rows.get(first.rootId);
-    if (!root || root.parentId !== null || root.rootId !== root.id) return { status: "unknown" };
-    if (root.type !== "ITEM" || root.deletedAt !== null || root.categoryId !== deps.categoryId)
-      return { status: "ineligible", item: first };
+    if (!root || root.type !== "ITEM" || root.parentId !== null || root.rootId !== root.id)
+      return { status: "unknown" };
+    if (root.deletedAt !== null || root.categoryId !== deps.categoryId) return { status: "ineligible", item: first };
     if (
       first.deletedAt !== null ||
       (first.status !== "TODO" && first.status !== "IN_PROGRESS") ||

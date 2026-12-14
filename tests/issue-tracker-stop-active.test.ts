@@ -106,6 +106,8 @@ test("incomplete or incoherent ancestry pauses without fencing, cancelling, or n
     for (const detail of [
       async (id: string) => (id === item.id ? child : null),
       async (id: string) => (id === item.id ? { ...child, parentId: parent.id } : id === parent.id ? parent : null),
+      async () => ({ ...item, type: "TASK" as const }),
+      async () => ({ ...item, type: "WORKGROUP" as const }),
     ]) {
       const unknown = deps(dir, detail);
       assert.deepEqual(await stopActiveRuns(unknown.dependencies), { stopped: [], paused: ["A-13"] });
