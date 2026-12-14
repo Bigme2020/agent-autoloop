@@ -1,4 +1,4 @@
-// Failure modes: confirmed loss allows a manual resume or repeats the stop notification; manual resume races an automatic round, uses a missing or stale agreement, changes the accepted skill, inherits write mode, or loads broader ambient Pi resources.
+// Failure modes: a stop during manual verification or preflight still starts the launcher; confirmed loss allows a manual resume or repeats the stop notification; manual resume races an automatic round, uses a missing or stale agreement, changes the accepted skill, inherits write mode, or loads broader ambient Pi resources.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
@@ -71,7 +71,7 @@ test("manual B resume requires the current matching route and starts the origina
     );
     writeFileSync(
       launcher,
-      `#!${process.execPath}\nconst fs=require('node:fs'); if(process.argv[2]==='preflight'){console.log(JSON.stringify({uid:process.getuid()+1,writable:[]}));} else fs.writeFileSync(${JSON.stringify(log)},JSON.stringify({args:process.argv,env:process.env,agreement:fs.readFileSync(3,'utf8'),cwd:process.cwd()}));`,
+      `#!${process.execPath}\nconst fs=require('node:fs'); if(process.argv[2]==='preflight'){const trigger=${JSON.stringify(join(dir, "stop-on-preflight"))}; if(fs.existsSync(trigger)) fs.writeFileSync(${JSON.stringify(join(dir, `${digest}.stopped.json`))},fs.readFileSync(trigger)); console.log(JSON.stringify({uid:process.getuid()+1,writable:[]}));} else fs.writeFileSync(${JSON.stringify(log)},JSON.stringify({args:process.argv,env:process.env,agreement:fs.readFileSync(3,'utf8'),cwd:process.cwd()}));`,
       { mode: 0o700 },
     );
     writeFileSync(
@@ -227,13 +227,41 @@ test("manual B resume requires the current matching route and starts the origina
       `#!${process.execPath}\nrequire('node:fs').appendFileSync(${JSON.stringify(cmuxLog)}, JSON.stringify(process.argv.slice(2))+'\\n');`,
       { mode: 0o700 },
     );
+    const stoppedOpts = { ...opts, env: { ...opts.env, ISSUE_TRACKER_CMUX: cmux } };
+    const marker = join(dir, `${digest}.stopped.json`);
+    writeFileSync(
+      pi,
+      `#!${process.execPath}\nrequire('node:fs').writeFileSync(process.env.ISSUE_TRACKER_RECEIVER_OUTPUT, JSON.stringify({item:{id:'ABC-1'},path:process.cwd(),materials:JSON.parse(process.env.FAKE_MATERIALS)}));`,
+      { mode: 0o700 },
+    );
+    for (const confirmed of [false, true]) {
+      writeFileSync(
+        join(dir, "stop-on-preflight"),
+        JSON.stringify({
+          id: item,
+          title: "Avatar",
+          run: 1,
+          attempt: "pending",
+          ...(confirmed ? { confirmed: true } : {}),
+        }),
+      );
+      const raced = spawnSync(process.execPath, args, stoppedOpts);
+      assert.notEqual(raced.status, 0);
+      assert.match(raced.stderr, confirmed ? /工作项已停止/ : /停止.*待确认/);
+      assert.equal(existsSync(log), false);
+      assert.equal(existsSync(cmuxLog), confirmed);
+      unlinkSync(marker);
+      if (confirmed) {
+        unlinkSync(cmuxLog);
+        unlinkSync(`${marker}.notified`);
+      }
+    }
+    unlinkSync(join(dir, "stop-on-preflight"));
     writeFileSync(
       pi,
       `#!${process.execPath}\nrequire('node:fs').writeFileSync(process.env.ISSUE_TRACKER_RECEIVER_OUTPUT, JSON.stringify({ineligible:true,item:{id:'ABC-1',title:'Avatar'}}));`,
       { mode: 0o700 },
     );
-    const stoppedOpts = { ...opts, env: { ...opts.env, ISSUE_TRACKER_CMUX: cmux } };
-    const marker = join(dir, `${digest}.stopped.json`);
     writeFileSync(marker, JSON.stringify({ id: item, title: "Avatar", run: 1, attempt: "pending" }));
     const pending = spawnSync(process.execPath, args, stoppedOpts);
     assert.notEqual(pending.status, 0);
