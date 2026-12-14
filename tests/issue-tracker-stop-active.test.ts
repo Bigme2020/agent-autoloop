@@ -1,4 +1,4 @@
-// Failure modes: unknown tracker identity or ancestry cancels work; an event-text identity stops a different run; cancellation precedes the durable fence; replay sends duplicate notice; a concurrent commit crosses a confirmed stop; rollback removes a marker during receiver classification.
+// Failure modes: unknown tracker identity or ancestry cancels work; an event-text identity stops a different run; cancellation precedes the durable fence; replay or concurrent cmux sends duplicate notice; a concurrent commit crosses a confirmed stop; rollback removes a marker during receiver classification.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { stopActiveRuns, type StopActiveDependencies } from "../examples/recipes/issue-tracker/stop-active.ts";
+import { stopWorkspace } from "../examples/recipes/issue-tracker/cmux.ts";
 import type { WorkItem } from "../examples/recipes/issue-tracker/eligibility.ts";
 import { HubError } from "../protocol/client.ts";
 import { readStopFencePending, stopFencePath, writeStopFence } from "../examples/recipes/issue-tracker/stop-fence.ts";
@@ -263,6 +264,76 @@ test("controllers cannot overlap notification after cancellation acceptance", as
     assert.deepEqual(second.calls, []);
     release();
     assert.deepEqual(await pending, { stopped: [item.id], paused: [] });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("cmux and the controller do not send overlapping stop notices", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-stop-cross-notice-"));
+  try {
+    const fence = writeStopFence(dir, { id: item.id, title: item.title, run: 41, verified: true });
+    const digest = createHash("sha256").update(item.id).digest("hex");
+    writeFileSync(
+      join(dir, `${digest}.alignment.json`),
+      JSON.stringify({ entry: { window: "w", workspace: "ws", surface: "s" } }),
+    );
+    const cmux = join(dir, "cmux");
+    const log = join(dir, "calls");
+    writeFileSync(
+      cmux,
+      `#!${process.execPath}\nrequire('node:fs').appendFileSync(${JSON.stringify(log)}, process.argv[2]+'\\n');`,
+      { mode: 0o700 },
+    );
+    const first = deps(dir, async () => ({ ...item, status: "COMPLETED" }));
+    let notices = 0;
+    first.dependencies.notify = async () => {
+      assert.throws(() => stopWorkspace(cmux, dir, item.id, item.title), /notification in progress/);
+      notices++;
+    };
+    assert.deepEqual(await stopActiveRuns(first.dependencies), { stopped: [item.id], paused: [] });
+    assert.equal(notices, 1);
+    assert.deepEqual(readFileSync(log, "utf8").trim().split("\n"), ["rename-workspace"]);
+    assert.equal(existsSync(`${fence}.notified`), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a controller callback that calls stopWorkspace cannot claim a notice was sent", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-stop-nested-notice-"));
+  try {
+    const fence = writeStopFence(dir, { id: item.id, title: item.title, run: 41, verified: true });
+    const digest = createHash("sha256").update(item.id).digest("hex");
+    writeFileSync(
+      join(dir, `${digest}.alignment.json`),
+      JSON.stringify({ entry: { window: "w", workspace: "ws", surface: "s" } }),
+    );
+    const cmux = join(dir, "cmux");
+    writeFileSync(cmux, `#!${process.execPath}\nprocess.exit(0);`, { mode: 0o700 });
+    const attempt = deps(dir, async () => ({ ...item, status: "COMPLETED" }));
+    attempt.dependencies.notify = () => stopWorkspace(cmux, dir, item.id, item.title);
+    await assert.rejects(stopActiveRuns(attempt.dependencies), /notification in progress/);
+    assert.equal(existsSync(`${fence}.notified`), false);
+    const retry = deps(dir, async () => ({ ...item, status: "COMPLETED" }));
+    assert.deepEqual(await stopActiveRuns(retry.dependencies), { stopped: [item.id], paused: [] });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a failed controller notice releases its reservation for a clean retry", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-stop-notice-retry-"));
+  try {
+    const first = deps(dir, async () => ({ ...item, status: "COMPLETED" }));
+    first.dependencies.notify = () => {
+      throw new Error("notice failed");
+    };
+    await assert.rejects(stopActiveRuns(first.dependencies), /notice failed/);
+    assert.equal(existsSync(`${stopFencePath(dir, item.id)}.notified`), false);
+    const retry = deps(dir, async () => ({ ...item, status: "COMPLETED" }));
+    assert.deepEqual(await stopActiveRuns(retry.dependencies), { stopped: [item.id], paused: [] });
+    assert.deepEqual(retry.calls, ["notice:A-13:Avatar"]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

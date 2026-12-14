@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { stopFencePending, writeStopFence } from "./stop-fence.ts";
+import { lockStopNotification } from "./stop-notification.ts";
 
 type Entry = { workspace: string; surface: string; session: string; window: string };
 export function alignmentSession(itemId: string): string {
@@ -310,27 +311,33 @@ export function stopWorkspace(
     { stdio: "ignore", timeout: 15000 },
   );
   if (renamed.error || renamed.status !== 0) throw new Error("cmux workspace update failed");
-  const notified = `${stopped}.notified`;
-  if (!existsSync(notified)) {
-    const notification = spawnSync(
-      command,
-      [
-        "notify",
-        "--window",
-        entry.window,
-        "--workspace",
-        entry.workspace,
-        "--surface",
-        entry.surface,
-        "--title",
-        "工作项已停止",
-        "--body",
-        "资格已变化，已有改动和会话已保留。",
-      ],
-      { stdio: "ignore", timeout: 15000 },
-    );
-    if (notification.error || notification.status !== 0) throw new Error("cmux notification failed");
-    writeFileSync(notified, "done\n", { mode: 0o600, flag: "wx" });
+  const unlock = lockStopNotification(stateDir, itemId);
+  if (!unlock) throw new Error("Stop notification in progress");
+  try {
+    const notified = `${stopped}.notified`;
+    if (!existsSync(notified)) {
+      const notification = spawnSync(
+        command,
+        [
+          "notify",
+          "--window",
+          entry.window,
+          "--workspace",
+          entry.workspace,
+          "--surface",
+          entry.surface,
+          "--title",
+          "工作项已停止",
+          "--body",
+          "资格已变化，已有改动和会话已保留。",
+        ],
+        { stdio: "ignore", timeout: 15000 },
+      );
+      if (notification.error || notification.status !== 0) throw new Error("cmux notification failed");
+      writeFileSync(notified, "done\n", { mode: 0o600, flag: "wx" });
+    }
+  } finally {
+    unlock();
   }
 }
 

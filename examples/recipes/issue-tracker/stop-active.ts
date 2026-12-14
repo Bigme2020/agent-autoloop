@@ -3,6 +3,7 @@ import { join } from "node:path";
 import type { WorkItem } from "./eligibility.ts";
 import { HubError } from "../../../protocol/client.ts";
 import { beginStopAttempt, finishStopAttempt } from "./stop-fence.ts";
+import { lockStopNotification } from "./stop-notification.ts";
 
 type RunEvent = { source: string; type: string };
 type CancelCondition = { issued: number; events: number[] };
@@ -13,6 +14,7 @@ export type StopActiveDependencies = {
   why(run: number): Promise<Fact[]>;
   detail(id: string): Promise<WorkItem | null>;
   cancel(run: number, condition: CancelCondition): Promise<unknown>;
+  // This callback sends the notification itself; it must not call stopWorkspace.
   notify(id: string, title: string): void | Promise<void>;
   stateDirectory: string;
   rule: string;
@@ -230,10 +232,23 @@ export async function stopActiveRuns(deps: StopActiveDependencies): Promise<{ st
         closeSync(directory);
       }
     }
-    const notified = `${fence}.notified`;
-    if (!existsSync(notified)) {
-      await deps.notify(candidate.id, current.item.title);
-      writeFileSync(notified, "notified\n", { flag: "wx", mode: 0o600 });
+    const unlock = lockStopNotification(deps.stateDirectory, candidate.id);
+    if (!unlock) {
+      finishStopAttempt(deps.stateDirectory, candidate.id, reservation.attempt, true);
+      paused.push(candidate.id);
+      continue;
+    }
+    try {
+      const notified = `${fence}.notified`;
+      if (!existsSync(notified)) {
+        await deps.notify(candidate.id, current.item.title);
+        writeFileSync(notified, "notified\n", { flag: "wx", mode: 0o600 });
+      }
+    } catch (error) {
+      finishStopAttempt(deps.stateDirectory, candidate.id, reservation.attempt, true);
+      throw error;
+    } finally {
+      unlock();
     }
     if (!existsSync(`${fence}.reported`)) {
       writeFileSync(`${fence}.reported`, "reported\n", { flag: "wx", mode: 0o600 });
