@@ -1,4 +1,4 @@
-// Failure modes: a stale owner cancellation stops a later claim or a changed event set; a rejected condition writes facts; manual cancellation stops working.
+// Failure modes: a stale owner cancellation stops a later claim or a changed event set; a missing run is not treated as stale; a rejected condition writes facts; manual cancellation stops working.
 import assert from "node:assert/strict";
 import type { AddressInfo } from "node:net";
 import { after, before, test } from "node:test";
@@ -47,6 +47,10 @@ test("conditional owner cancellation compares claim and complete event membershi
   assert.equal(current.cancelCondition.events.length, 2);
   const facts = () => hub.one<{ n: number }>("SELECT COUNT(*) AS n FROM facts")!.n;
   const beforeCount = facts();
+  const missingUrl = `/v1/runs/${Number.MAX_SAFE_INTEGER}/cancel`;
+  assert.equal((await request(missingUrl, owner, { condition: initial.cancelCondition })).status, 409);
+  assert.equal((await request(missingUrl, owner, {})).status, 404);
+  assert.equal(facts(), beforeCount);
   const url = `/v1/runs/${first.run}/cancel`;
   assert.equal((await request(url, owner, { condition: initial.cancelCondition })).status, 409);
   assert.equal(

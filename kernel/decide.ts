@@ -522,12 +522,12 @@ const HANDLERS: Record<string, (draft: Draft, ...args: any[]) => unknown> = {
   finish,
   cancel(draft, id, condition) {
     const run = draft.view.get("runs", id);
-    if (!run) throw new NotFound("没有这一轮");
     if (condition !== undefined) {
       const ids = rows(draft.view, "run_events", { run_id: id })
         .map((row) => row.event_id)
         .sort((a, b) => a - b);
       if (
+        !run ||
         run.state !== "claimed" ||
         run.issued !== condition.issued ||
         ids.length !== condition.events.length ||
@@ -536,6 +536,7 @@ const HANDLERS: Record<string, (draft: Draft, ...args: any[]) => unknown> = {
         throw new Conflict("这一轮的领取或事件已经变化");
       }
     }
+    if (!run) throw new NotFound("没有这一轮");
     if (run.state === "queued") put(draft, "runs", id, { state: "cancelled", finished_at: draft.at });
     else if (run.state === "claimed") put(draft, "runs", id, { cancel_at: draft.at });
     else throw new InputError("这一轮已经结束了");
