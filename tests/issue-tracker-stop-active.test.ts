@@ -1,4 +1,4 @@
-// Failure modes: unknown tracker identity or ancestry cancels work; an event-text identity stops a different run; cancellation precedes the durable fence; replay sends duplicate notice; a concurrent commit crosses a confirmed stop.
+// Failure modes: unknown tracker identity or ancestry cancels work; an event-text identity stops a different run; cancellation precedes the durable fence; replay sends duplicate notice; a concurrent commit crosses a confirmed stop; rollback removes a marker during receiver classification.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -8,7 +8,34 @@ import { createHash } from "node:crypto";
 import { stopActiveRuns, type StopActiveDependencies } from "../examples/recipes/issue-tracker/stop-active.ts";
 import type { WorkItem } from "../examples/recipes/issue-tracker/eligibility.ts";
 import { HubError } from "../protocol/client.ts";
-import { stopFencePath, writeStopFence } from "../examples/recipes/issue-tracker/stop-fence.ts";
+import { readStopFencePending, stopFencePath, writeStopFence } from "../examples/recipes/issue-tracker/stop-fence.ts";
+
+test("receiver treats only a missing stop marker as pending", () => {
+  const missing = Object.assign(new Error("removed during rollback"), { code: "ENOENT" });
+  const denied = Object.assign(new Error("permission denied"), { code: "EACCES" });
+  assert.equal(
+    readStopFencePending("marker", () => {
+      throw missing;
+    }),
+    true,
+  );
+  assert.throws(
+    () =>
+      readStopFencePending("marker", () => {
+        throw denied;
+      }),
+    (error) => error === denied,
+  );
+  assert.throws(() => readStopFencePending("marker", () => "{"), SyntaxError);
+  assert.equal(
+    readStopFencePending("marker", () => '{"attempt":"a"}'),
+    true,
+  );
+  assert.equal(
+    readStopFencePending("marker", () => '{"attempt":"a","confirmed":true}'),
+    false,
+  );
+});
 
 const item: WorkItem = {
   id: "A-13",

@@ -31,7 +31,7 @@ import {
 import { resumeDispatch } from "./resume.ts";
 import { workspaceStateDir } from "./workspace.ts";
 import { lockWorkspace } from "./workspace-lock.ts";
-import { stopFencePending, withStopFence, writeStopFence } from "./stop-fence.ts";
+import { readStopFencePending, withStopFence, writeStopFence } from "./stop-fence.ts";
 import { installCommitUnderStopFence } from "./commit-install-fence.ts";
 import { classifyCommitInstallOperation, proveLocalCommitInstall } from "./local-install-proof.ts";
 import { preflight, protectedWorkspace } from "./launcher-preflight.ts";
@@ -787,7 +787,19 @@ try {
         );
       }
     }
-    process.stdout.write(withPendingTimer(readFileSync(receiptPath, "utf8")));
+    const cachedReceipt = withPendingTimer(readFileSync(receiptPath, "utf8"));
+    withStopFence(
+      stateDir,
+      stoppedItem,
+      (path) => {
+        if (existsSync(path)) {
+          stoppedTitle = JSON.parse(readFileSync(path, "utf8")).title;
+          throw new Error("Work item no longer eligible");
+        }
+        process.stdout.write(cachedReceipt);
+      },
+      true,
+    );
   } else {
     if (!adapter || !configPath) throw new Error("Missing receiver configuration");
     const config = JSON.parse(readFileSync(configPath, "utf8"));
@@ -2351,7 +2363,7 @@ try {
   } else if (error instanceof Error && error.message === "Development agreement is no longer current") {
     process.stdout.write(withPendingTimer("旧卡片已失效，当前工作保持不变。\n"));
   } else if (error instanceof Error && error.message === "Work item no longer eligible" && stoppedPath) {
-    if (!existsSync(stoppedPath) || stopFencePending(JSON.parse(readFileSync(stoppedPath, "utf8")))) {
+    if (readStopFencePending(stoppedPath)) {
       process.stdout.write("没跑成：工作项停止请求待确认，请稍后重试。\n");
     } else {
       if (!unlock) unlock = lockWorkspace(dirname(stoppedPath), `alignment:${stoppedItem}`);

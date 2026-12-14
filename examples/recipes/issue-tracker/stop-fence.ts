@@ -19,6 +19,18 @@ export function stopFencePending(marker: Record<string, unknown>): boolean {
   return typeof marker.attempt === "string" && marker.attempt.length > 0 && marker.confirmed !== true;
 }
 
+export function readStopFencePending(
+  path: string,
+  read: (path: string) => string = (file) => readFileSync(file, "utf8"),
+): boolean {
+  try {
+    return stopFencePending(JSON.parse(read(path)));
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return true;
+    throw error;
+  }
+}
+
 export function writeStopFence(
   stateDirectory: string,
   binding: { id: string; title: string; run?: number; verified?: true },
