@@ -227,7 +227,39 @@ async function route(call: Call): Promise<Response> {
     requireKey(call, "owner");
     return json(services.why(runId));
   }
-  if (method === "POST" && action === "cancel") return ownerAct(call, "cancel", runId);
+  if (method === "POST" && action === "cancel") {
+    requireKey(call, "owner");
+    const text = await readText(request);
+    let body: any;
+    try {
+      body = text ? JSON.parse(text) : {};
+    } catch {
+      throw new InputError("不是 JSON");
+    }
+    if (!body || typeof body !== "object" || Array.isArray(body)) throw new InputError("停止请求格式不正确");
+    const keys = Object.keys(body);
+    if (keys.length === 0) return ownerAct(call, "cancel", runId);
+    const condition = body.condition;
+    if (
+      keys.length !== 1 ||
+      !condition ||
+      typeof condition !== "object" ||
+      Array.isArray(condition) ||
+      Object.keys(condition).sort().join() !== "events,issued" ||
+      !Number.isSafeInteger(condition.issued) ||
+      condition.issued <= 0 ||
+      !Array.isArray(condition.events) ||
+      !condition.events.every(
+        (id: unknown, index: number) =>
+          Number.isSafeInteger(id) &&
+          Number(id) > 0 &&
+          (index === 0 || Number(condition.events[index - 1]) < Number(id)),
+      )
+    ) {
+      throw new InputError("停止条件格式不正确");
+    }
+    return ownerAct(call, "cancel", runId, condition);
+  }
   if (method === "POST" && action === "started") {
     act(call, "started", runId, token, await readJson(request));
     return json({ ok: true });

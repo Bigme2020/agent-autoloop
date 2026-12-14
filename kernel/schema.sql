@@ -24,6 +24,7 @@ CREATE TABLE runs (
   attempts INTEGER NOT NULL DEFAULT 0,
   not_before TEXT NOT NULL,
   claim TEXT,
+  issued INTEGER,
   token_hash TEXT,
   last_token_hash TEXT,
   last_result TEXT,
