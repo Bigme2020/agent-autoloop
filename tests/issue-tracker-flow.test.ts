@@ -142,7 +142,7 @@ mkdirSync(recoveryBin, { recursive: true });
 const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
 writeFileSync(
   join(recoveryBin, "git"),
-  `#!${process.execPath}\nimport {spawnSync} from 'node:child_process'; import {existsSync,rmSync,writeFileSync,readFileSync} from 'node:fs'; const r=spawnSync(${JSON.stringify(realGit)},process.argv.slice(2),{stdio:'inherit',env:process.env}); if(r.status===0 && process.argv.includes('diff') && process.env.GIT_INDEX_FILE?.endsWith('/validation-index') && existsSync(${JSON.stringify(lockMarker)})) {writeFileSync(readFileSync(${JSON.stringify(lockMarker)},'utf8'), 'foreign'); rmSync(${JSON.stringify(lockMarker)});} if(r.status===0 && process.argv.includes('diff') && process.env.GIT_INDEX_FILE?.endsWith('/validation-index') && existsSync(${JSON.stringify(rewindMarker)})) {const a=JSON.parse(readFileSync(${JSON.stringify(rewindMarker)},'utf8')); const x=spawnSync(${JSON.stringify(realGit)},['update-ref',a.ref,a.head,a.commit],{env:process.env}); if(x.status!==0) process.exit(11); rmSync(${JSON.stringify(rewindMarker)});} if(r.status===0 && process.argv.includes('update-ref') && existsSync(${JSON.stringify(recoveryMarker)})) {rmSync(${JSON.stringify(recoveryMarker)}); process.exit(1);} process.exit(r.status ?? 1);`,
+  `#!${process.execPath}\nimport {spawnSync} from 'node:child_process'; import {existsSync,rmSync,writeFileSync,readFileSync} from 'node:fs'; const r=spawnSync(${JSON.stringify(realGit)},process.argv.slice(2),{stdio:'inherit',env:process.env}); if(r.status===0 && process.argv.includes('diff-index') && process.env.GIT_INDEX_FILE?.endsWith('/validation-index') && existsSync(${JSON.stringify(lockMarker)})) {writeFileSync(readFileSync(${JSON.stringify(lockMarker)},'utf8'), 'foreign'); rmSync(${JSON.stringify(lockMarker)});} if(r.status===0 && process.argv.includes('diff-index') && process.env.GIT_INDEX_FILE?.endsWith('/validation-index') && existsSync(${JSON.stringify(rewindMarker)})) {const a=JSON.parse(readFileSync(${JSON.stringify(rewindMarker)},'utf8')); const x=spawnSync(${JSON.stringify(realGit)},['update-ref',a.ref,a.head,a.commit],{env:process.env}); if(x.status!==0) process.exit(11); rmSync(${JSON.stringify(rewindMarker)});} if(r.status===0 && process.argv.includes('update-ref') && existsSync(${JSON.stringify(recoveryMarker)})) {rmSync(${JSON.stringify(recoveryMarker)}); process.exit(1);} process.exit(r.status ?? 1);`,
   { mode: 0o700 },
 );
 const rules = {
@@ -1198,7 +1198,8 @@ test("a full receipt keeps its timers and continues through a real hub card", as
     const card = (await owner.state()).cards.find((entry: { title: string }) => entry.title === "继续处理排队工作项");
     assert.ok(card);
     await owner.answer(card.id, { choice: 0 });
-    const nextJob = hub.claimNext("receiver", "hub-batch-next", now + 4000);
+    const nextNow = Math.max(now + 4000, Date.now());
+    const nextJob = hub.claimNext("receiver", "hub-batch-next", nextNow);
     assert.ok(nextJob);
     claimed = nextJob;
     assert.deepEqual(
@@ -1210,18 +1211,18 @@ test("a full receipt keeps its timers and continues through a real hub card", as
     writeFileSync(alignmentOutput, "完成");
     const nextReceipt = run(nextJob);
     assert.equal(nextReceipt.outcome, "done");
-    hub.finish(nextJob.run, nextJob.token, nextReceipt, now + 4000);
+    hub.finish(nextJob.run, nextJob.token, nextReceipt, nextNow);
     claimed = undefined;
     assert.equal(nextReceipt.later?.length, 1);
-    hub.tick(now + 5000);
-    const pending = hub.claimNext("receiver", "hub-batch-pending", now + 5000);
+    hub.tick(nextNow + 1000);
+    const pending = hub.claimNext("receiver", "hub-batch-pending", nextNow + 1000);
     assert.ok(pending);
     claimed = pending;
     assert.equal(pending.context.timers[0]?.key, nextReceipt.later?.[0].key);
     const pendingReceipt = run(pending);
     assert.equal(pendingReceipt.outcome, "done");
     assert.equal(pendingReceipt.later?.length ?? 0, 0);
-    hub.finish(pending.run, pending.token, pendingReceipt, now + 5000);
+    hub.finish(pending.run, pending.token, pendingReceipt, nextNow + 1000);
     claimed = undefined;
   } finally {
     if (claimed) hub.finish(claimed.run, claimed.token, { outcome: "cancelled" });
