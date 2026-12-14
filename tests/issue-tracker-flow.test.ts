@@ -11,6 +11,8 @@ import { hubClient } from "../protocol/client.ts";
 import { readMessage, resultFrom } from "../worker/contract.ts";
 import { alignmentSession } from "../examples/recipes/issue-tracker/cmux.ts";
 import { proveLocalCommitInstall } from "../examples/recipes/issue-tracker/local-install-proof.ts";
+import { publishRealignmentProgress } from "../examples/recipes/issue-tracker/progress.ts";
+import { resumeDispatch } from "../examples/recipes/issue-tracker/resume.ts";
 
 const home = setup("issue-receiver-flow");
 const repo = join(home, "hasaki");
@@ -83,12 +85,12 @@ writeFileSync(
 );
 writeFileSync(
   pi,
-  `#!${process.execPath}\nimport {readFileSync,appendFileSync,existsSync,writeFileSync,rmSync} from 'node:fs'; import extension from ${JSON.stringify(new URL("../examples/recipes/issue-tracker/receive-extension.ts", import.meta.url).href)}; if(!process.argv.includes('rpc')) {if(!process.argv.includes('/ship-logic') && JSON.parse(readFileSync(3,'utf8')).tracker.item.description!=='requirements') process.exit(8); appendFileSync(process.env.FAKE_PI_LOG,JSON.stringify(process.argv)+'\\n'); console.log(process.argv.includes('/ship-logic') ? process.env.FAKE_DEVELOPMENT_OUTPUT ?? '需要确认开发细节\\n\\n\\x60\\x60\\x60agent-autoloop\\n{"ask":[{"title":"开发问题","text":"请选择","options":["继续","稍后"]}]}\\n\\x60\\x60\\x60' : process.env.FAKE_PI_OUTPUT ?? '范围已整理\\n\\n\\x60\\x60\\x60agent-autoloop\\n{"ask":[{"title":"请确认","text":"核对范围","options":["继续","稍后"]}]}\\n\\x60\\x60\\x60'); } else {if(existsSync(${JSON.stringify(trackerDown)})) process.exit(7); const item=JSON.parse(readFileSync(process.env.FAKE_ITEM,'utf8')); let start; extension({events:{emit(_n,r){if(r.tool==='issue_tracker_publish_activity') { appendFileSync(${JSON.stringify(progressLog)},JSON.stringify(r.args)+'\\n'); const ledger=${JSON.stringify(join(home, "progress-ledger.json"))}; const entries=existsSync(ledger)?JSON.parse(readFileSync(ledger,'utf8')):{}; entries[r.args.metadata.idempotencyKey] ??= r.args; writeFileSync(ledger,JSON.stringify(entries)); const lost=${JSON.stringify(join(home, "lose-progress"))}; if(existsSync(lost) && ((readFileSync(lost,'utf8')==='commit' && r.args.data.activity.content.startsWith('本地提交：')) || (readFileSync(lost,'utf8')==='realignment' && r.args.data.activity.content.startsWith('需求已更新')))) { rmSync(lost); r.result=Promise.resolve({ok:false,error:new Error('response lost')}); return; }} const rows=item.children ? [item,...item.children] : [item]; const offset=r.args.metadata?.page?.offset; const body=r.tool==='issue_tracker_search'?{metadata:{page:{offset,total:1,nextOffset:null}},data:{items:[item],treeItems:rows}}:{data:rows.find(row=>row.id===r.args.data.target.id)}; r.result=Promise.resolve({ok:true,result:{details:{mcpResult:{structuredContent:body}}}})}},on(_n,fn){start=fn}}); await start({}, {shutdown(){}});}`,
+  `#!${process.execPath}\nimport {readFileSync,appendFileSync,existsSync,writeFileSync,rmSync} from 'node:fs'; import extension from ${JSON.stringify(new URL("../examples/recipes/issue-tracker/receive-extension.ts", import.meta.url).href)}; if(!process.argv.includes('rpc')) {if(!process.argv.includes('/ship-logic') && JSON.parse(readFileSync(3,'utf8')).tracker.item.description!=='requirements') process.exit(8); appendFileSync(process.env.FAKE_PI_LOG,JSON.stringify(process.argv)+'\\n'); console.log(process.argv.includes('/ship-logic') ? process.env.FAKE_DEVELOPMENT_OUTPUT ?? '需要确认开发细节\\n\\n\\x60\\x60\\x60agent-autoloop\\n{"ask":[{"title":"开发问题","text":"请选择","options":["继续","稍后"]}]}\\n\\x60\\x60\\x60' : process.env.FAKE_PI_OUTPUT ?? '范围已整理\\n\\n\\x60\\x60\\x60agent-autoloop\\n{"ask":[{"title":"请确认","text":"核对范围","options":["继续","稍后"]}]}\\n\\x60\\x60\\x60'); } else {if(existsSync(${JSON.stringify(trackerDown)})) process.exit(7); const item=JSON.parse(readFileSync(process.env.FAKE_ITEM,'utf8')); let start; extension({events:{emit(_n,r){if(r.tool==='issue_tracker_publish_activity') { appendFileSync(process.env.FAKE_PROGRESS_LOG ?? ${JSON.stringify(progressLog)},JSON.stringify(r.args)+'\\n'); const ledger=process.env.FAKE_PROGRESS_LEDGER ?? ${JSON.stringify(join(home, "progress-ledger.json"))}; const entries=existsSync(ledger)?JSON.parse(readFileSync(ledger,'utf8')):{}; entries[r.args.metadata.idempotencyKey] ??= r.args; writeFileSync(ledger,JSON.stringify(entries)); const lost=${JSON.stringify(join(home, "lose-progress"))}; if(existsSync(lost) && ((readFileSync(lost,'utf8')==='commit' && r.args.data.activity.content.startsWith('本地提交：')) || (readFileSync(lost,'utf8')==='realignment' && r.args.data.activity.content.startsWith('需求已更新')))) { rmSync(lost); r.result=Promise.resolve({ok:false,error:new Error('response lost')}); return; }} const rows=item.children ? [item,...item.children] : [item]; const offset=r.args.metadata?.page?.offset; const body=r.tool==='issue_tracker_search'?{metadata:{page:{offset,total:1,nextOffset:null}},data:{items:[item],treeItems:rows}}:{data:rows.find(row=>row.id===r.args.data.target.id)}; r.result=Promise.resolve({ok:true,result:{details:{mcpResult:{structuredContent:body}}}})}},on(_n,fn){start=fn}}); await start({}, {shutdown(){}});}`,
   { mode: 0o700 },
 );
 writeFileSync(
   launcher,
-  `#!${process.execPath}\nimport {spawnSync} from 'node:child_process'; import {existsSync,readFileSync,writeFileSync,appendFileSync} from 'node:fs'; if(process.env.ISSUE_TRACKER_RECEIVER_CONFIG || process.env.ISSUE_TRACKER_SOURCE_KEY_FILE) process.exit(9); const phase=process.argv[2]; if(phase==='preflight') {console.log(JSON.stringify({uid:process.getuid()+1,writable:[]})); process.exit(0);} appendFileSync(${JSON.stringify(launchLog)},phase+'\\n'); appendFileSync(${JSON.stringify(itemLaunchLog)},JSON.stringify({phase,cwd:process.cwd()})+'\\n'); if(phase==='development') {writeFileSync(${JSON.stringify(join(home, "agreement.json"))},readFileSync(3)); writeFileSync(${JSON.stringify(developmentContext)},readFileSync(4)); if(existsSync(${JSON.stringify(developmentEdit)})) writeFileSync('file',readFileSync(${JSON.stringify(developmentEdit)})); if(existsSync(${JSON.stringify(developmentRefAction)})) {const a=JSON.parse(readFileSync(${JSON.stringify(developmentRefAction)},'utf8')); const r=spawnSync('git',['update-ref',a.ref,a.next,a.old]); if(r.status!==0) process.exit(10);}} const output=${JSON.stringify(alignmentOutput)}; const r=spawnSync(process.argv[3],process.argv.slice(4),{stdio:phase==='development'?['inherit','inherit','inherit',3,4]:phase==='alignment'?['inherit','inherit','inherit',3]:['inherit','inherit','inherit',3],env:{...process.env,FAKE_PI_LOG:${JSON.stringify(piLog)},...(existsSync(output)?{FAKE_PI_OUTPUT:readFileSync(output,'utf8')}:{}),...(existsSync(${JSON.stringify(developmentOutput)})?{FAKE_DEVELOPMENT_OUTPUT:readFileSync(${JSON.stringify(developmentOutput)},'utf8')}:{})}}); process.exit(r.status ?? 1);`,
+  `#!${process.execPath}\nimport {spawnSync} from 'node:child_process'; import {existsSync,readFileSync,writeFileSync,appendFileSync} from 'node:fs'; if(process.env.ISSUE_TRACKER_RECEIVER_CONFIG || process.env.ISSUE_TRACKER_SOURCE_KEY_FILE) process.exit(9); const phase=process.argv[2]; if(phase==='preflight') {console.log(JSON.stringify({uid:process.getuid()+1,writable:[]})); process.exit(0);} appendFileSync(process.env.FAKE_LAUNCH_LOG ?? ${JSON.stringify(launchLog)},phase+'\\n'); appendFileSync(${JSON.stringify(itemLaunchLog)},JSON.stringify({phase,cwd:process.cwd()})+'\\n'); if(phase==='development') {writeFileSync(${JSON.stringify(join(home, "agreement.json"))},readFileSync(3)); writeFileSync(${JSON.stringify(developmentContext)},readFileSync(4)); if(existsSync(${JSON.stringify(developmentEdit)})) writeFileSync('file',readFileSync(${JSON.stringify(developmentEdit)})); if(existsSync(${JSON.stringify(developmentRefAction)})) {const a=JSON.parse(readFileSync(${JSON.stringify(developmentRefAction)},'utf8')); const r=spawnSync('git',['update-ref',a.ref,a.next,a.old]); if(r.status!==0) process.exit(10);}} const output=${JSON.stringify(alignmentOutput)}; const r=spawnSync(process.argv[3],process.argv.slice(4),{stdio:phase==='development'?['inherit','inherit','inherit',3,4]:phase==='alignment'?['inherit','inherit','inherit',3]:['inherit','inherit','inherit',3],env:{...process.env,FAKE_PI_LOG:${JSON.stringify(piLog)},...(existsSync(output)?{FAKE_PI_OUTPUT:readFileSync(output,'utf8')}:{}),...(existsSync(${JSON.stringify(developmentOutput)})?{FAKE_DEVELOPMENT_OUTPUT:readFileSync(${JSON.stringify(developmentOutput)},'utf8')}:{})}}); process.exit(r.status ?? 1);`,
   { mode: 0o700 },
 );
 writeFileSync(
@@ -310,6 +312,7 @@ test("closed workspace rebuilds B with its original session and invalidates the 
     }
     throw new Error(`Missing card ${title}`);
   };
+  let receiverSettled = false;
   try {
     await source.event({
       id: "closed-workspace-198",
@@ -328,12 +331,28 @@ test("closed workspace rebuilds B with its original session and invalidates the 
     fake.workspaces = [];
     writeFileSync(cmuxState, JSON.stringify(fake));
     await owner.answer(question.id, { choice: 0 });
+    let replaced = false;
     for (let i = 0; i < 200; i++) {
       await worker.tick();
-      const current = JSON.parse(readFileSync(currentPath, "utf8"));
-      if (current.entry.workspace !== old.entry.workspace && worker.entries().length === 0) break;
+      let current;
+      try {
+        current = JSON.parse(readFileSync(currentPath, "utf8"));
+      } catch (error) {
+        if (error instanceof Error && "code" in error && error.code === "ENOENT") {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          continue;
+        }
+        throw error;
+      }
+      if (current.entry.workspace !== old.entry.workspace) {
+        replaced = true;
+        break;
+      }
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
+    assert.ok(replaced, "development route was not replaced");
+    await drain();
+    receiverSettled = true;
     const current = JSON.parse(readFileSync(currentPath, "utf8"));
     assert.notEqual(current.entry.workspace, old.entry.workspace);
     assert.equal(current.entry.session, old.entry.session);
@@ -363,6 +382,7 @@ test("closed workspace rebuilds B with its original session and invalidates the 
     assert.notEqual(stale.status, 0);
     assert.match(stale.stderr, /Development route changed/);
   } finally {
+    if (!receiverSettled) await drain();
     writeFileSync(cmux, originalCmux);
     writeFileSync(itemPath, JSON.stringify(item));
     for (const path of [alignmentOutput, cmuxState, piLog, launchLog]) rmSync(path, { force: true });
@@ -397,6 +417,8 @@ for (const variant of ["normal", "snapshotless", "unbound", "child-owner", "chil
     const next = { ...item, id, rootId: id, ...(childVariant ? { children: [child] } : {}) };
     const title = "确认变更前的需求";
     const originalPi = readFileSync(pi, "utf8");
+    const originalConfig = readFileSync(configPath);
+    const originalItem = readFileSync(itemPath);
     writeFileSync(
       pi,
       originalPi.replace(
@@ -547,7 +569,11 @@ for (const variant of ["normal", "snapshotless", "unbound", "child-owner", "chil
       }
       const updated = (await owner.state()).cards.find((c: { title: string }) => c.title === "确认变更后的需求");
       assert.ok(updated);
-      if (variant === "normal") writeFileSync(join(home, "lose-progress"), "realignment");
+      if (variant === "normal") {
+        const currentConfig = JSON.parse(readFileSync(configPath, "utf8"));
+        writeFileSync(configPath, JSON.stringify({ ...currentConfig, frontendSkill: "/ship-logic-frontend" }));
+        writeFileSync(join(home, "lose-progress"), "realignment");
+      }
       if (variant === "unbound") {
         const confirmation = await chooseDesign(updated);
         const routes = join(repo, ".git", "issue-tracker-workspaces", "agreement-routes");
@@ -584,7 +610,8 @@ for (const variant of ["normal", "snapshotless", "unbound", "child-owner", "chil
         assert.equal(readFileSync(join(worktree, "file"), "utf8"), "unfinished edit");
         await approveAgreement(fresh);
       } else {
-        await approveAgreement(updated);
+        if (variant === "normal") await approveAgreement(updated, true, undefined, "revision-1");
+        else await approveAgreement(updated);
       }
       if (variant === "normal") {
         let recovery;
@@ -604,7 +631,63 @@ for (const variant of ["normal", "snapshotless", "unbound", "child-owner", "chil
           .filter((entry) => entry.data.target.id === id && entry.data.activity.content.startsWith("需求已更新"));
         assert.equal(attempts.length, 1);
         assert.match(attempts[0].data.activity.content, /范围变化：头像 → 头像和购买按钮/);
+        writeFileSync(itemPath, JSON.stringify({ ...next, description: "requirements: recovery drift" }));
+        const currentConfig = JSON.parse(readFileSync(configPath, "utf8"));
+        writeFileSync(
+          configPath,
+          JSON.stringify({
+            ...currentConfig,
+            designVerifier: [process.execPath, "-e", "process.stdout.write('revision-2')", "--"],
+          }),
+        );
+        const beforeRetryLaunches = readFileSync(launchLog, "utf8");
+        const beforeRetryHead = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
         await owner.answer(recovery.id, { choice: 0 });
+        for (let i = 0; i < 150; i++) {
+          await worker.tick();
+          if (
+            (await owner.state()).cards.some(
+              (c: { title: string; state: string }) => c.title === "请核对工作项和访问权限" && c.state === "open",
+            ) &&
+            worker.entries().length === 0
+          )
+            break;
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        const replayAttempts = readFileSync(progressLog, "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line))
+          .filter((entry) => entry.data.target.id === id && entry.data.activity.content.startsWith("需求已更新"));
+        assert.equal(replayAttempts.length, 2);
+        assert.deepEqual(
+          replayAttempts[1],
+          replayAttempts[0],
+          "receiver must retry identical request after both material and design drift",
+        );
+        const ledger: Record<string, unknown> = JSON.parse(readFileSync(join(home, "progress-ledger.json"), "utf8"));
+        assert.equal(
+          Object.values(ledger).filter(
+            (entry: any) => entry.data.target.id === id && entry.data.activity.content.startsWith("需求已更新"),
+          ).length,
+          1,
+        );
+        assert.equal(
+          readFileSync(launchLog, "utf8")
+            .split("\n")
+            .filter((phase) => phase === "development").length,
+          beforeRetryLaunches.split("\n").filter((phase) => phase === "development").length,
+          "recovery drift must not launch stale B",
+        );
+        assert.equal(
+          execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(),
+          beforeRetryHead,
+        );
+        assert.equal(
+          execFileSync("git", ["status", "--porcelain"], { cwd: worktree, encoding: "utf8" }).trim(),
+          "M file",
+        );
+        return;
       }
       for (let i = 0; i < 150; i++) {
         await worker.tick();
@@ -659,8 +742,10 @@ for (const variant of ["normal", "snapshotless", "unbound", "child-owner", "chil
       }
     } finally {
       writeFileSync(pi, originalPi);
-      writeFileSync(itemPath, JSON.stringify(item));
-      for (const path of [alignmentOutput, cmuxState, piLog, launchLog]) rmSync(path, { force: true });
+      writeFileSync(configPath, originalConfig);
+      writeFileSync(itemPath, originalItem);
+      for (const path of [alignmentOutput, cmuxState, piLog, launchLog, join(home, "lose-progress")])
+        rmSync(path, { force: true });
     }
   });
 
@@ -2962,7 +3047,10 @@ async function screenshotRecovery(
       assert.notEqual(fresh.id, replacement.id);
       assert.equal(localGit("rev-parse", "HEAD"), before);
       assert.equal(localGit("write-tree"), index);
-      assertAgreementOnly();
+      const writes = activities();
+      assert.equal(writes.length, 2);
+      assert.match(writes[1].data.activity.content, /设计版本变化：fixture-revision → fixture-revision-2/);
+      assert.notEqual(writes[0].metadata.idempotencyKey, writes[1].metadata.idempotencyKey);
       return;
     }
     writeFileSync(checkAction, JSON.stringify({ path: trackerDown, value: "down" }));
@@ -3142,7 +3230,10 @@ async function screenshotRecovery(
         await approveAgreement(renewed, true, undefined, "fixture-revision-2");
         const fresh = await waitCard("验收截图");
         assert.notEqual(fresh.id, replacement.id);
-        assertAgreementOnly();
+        const writes = activities();
+        assert.equal(writes.length, 2);
+        assert.match(writes[1].data.activity.content, /设计版本变化：fixture-revision → fixture-revision-2/);
+        assert.notEqual(writes[0].metadata.idempotencyKey, writes[1].metadata.idempotencyKey);
         return;
       }
       if (installState === "legacy-partial") {
@@ -3354,6 +3445,178 @@ test("fully installed markerless recovery skips stale design checks and retries 
 
 test("installed checkpoint preserves staged edits across lost commit ACK receiver retry", () =>
   screenshotRecovery("installed-staged-writeback"));
+test("distinct accepted agreements retry only their exact pending progress checkpoints before rejecting development", (t) => {
+  const fixtureHome = join(home, "distinct-accepted-agreements");
+  mkdirSync(fixtureHome, { recursive: true });
+  t.after(() => rmSync(fixtureHome, { recursive: true, force: true }));
+  const fixtureRepo = join(fixtureHome, "repo");
+  execFileSync("git", ["clone", "--quiet", repo, fixtureRepo]);
+  execFileSync("git", ["checkout", "-b", "test-distinct-agreements"], { cwd: fixtureRepo });
+  const fixtureItemPath = join(fixtureHome, "item.json");
+  const fixtureProgressLog = join(fixtureHome, "progress.log");
+  const fixtureLedger = join(fixtureHome, "progress-ledger.json");
+  const fixtureLaunchLog = join(fixtureHome, "launch.log");
+  const fixtureLauncher = join(fixtureHome, "launcher.mjs");
+  writeFileSync(
+    fixtureLauncher,
+    `#!${process.execPath}\nimport {appendFileSync} from 'node:fs'; appendFileSync(${JSON.stringify(fixtureLaunchLog)}, process.argv[2]+'\\n');\n`,
+    { mode: 0o700 },
+  );
+  const fixtureConfig = join(fixtureHome, "receiver.json");
+  writeFileSync(
+    fixtureConfig,
+    JSON.stringify({
+      ...JSON.parse(readFileSync(configPath, "utf8")),
+      repo: fixtureRepo,
+      developmentLauncher: fixtureLauncher,
+    }),
+  );
+  const next = { ...item, id: "ABC-211", rootId: "ABC-211" };
+  const stateDir = join(fixtureRepo, ".git", "issue-tracker-workspaces");
+  const digest = createHash("sha256").update(next.id).digest("hex");
+  const materials = { id: next.id, treeVersion: 1, description: next.description };
+  const materialSnapshot = createHash("sha256").update(JSON.stringify(materials)).digest("hex");
+  const dispatch = resumeDispatch(
+    {
+      events: [
+        {
+          id: "two-accepted-agreements",
+          source: "issue-tracker",
+          type: "issue.ready",
+          detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
+        },
+      ],
+      answers: [],
+    },
+    join(stateDir, "dispatches"),
+  );
+  const agreementDir = join(stateDir, "agreements");
+  const routesDir = join(stateDir, "agreement-routes");
+  mkdirSync(agreementDir, { recursive: true });
+  mkdirSync(routesDir, { recursive: true });
+  const answers = ["A", "B"].map((label, index) => {
+    const agreement = {
+      title: `确认${label}方案`,
+      text: `范围：${label}\n验收项：${label} 验收\n待验项：无`,
+      materialSnapshot,
+    };
+    const hash = createHash("sha256").update(JSON.stringify(agreement)).digest("hex");
+    writeFileSync(join(agreementDir, `${digest}.${hash}.json`), JSON.stringify(agreement));
+    const token = createHash("sha256").update(`route-${label}`).digest("hex");
+    writeFileSync(
+      join(routesDir, `${token}.json`),
+      JSON.stringify({
+        kind: "agreement",
+        hash,
+        reference: dispatch.reference,
+        itemId: next.id,
+        session: alignmentSession(`development:${next.id}:${hash}`),
+        title: agreement.title,
+        options: [`确认${label}方案`, "继续讨论"],
+        materials,
+        baseAgreement: null,
+      }),
+    );
+    return {
+      card: 210 + index,
+      title: agreement.title,
+      options: [`确认${label}方案`, "继续讨论"],
+      choice: 0,
+      about: `${dispatch.reference}\nissue-route:${token}`,
+    };
+  });
+  const contextPath = join(fixtureHome, "context.json");
+  const receiver = join(dirname(fileURLToPath(import.meta.url)), "../examples/recipes/issue-tracker/receive-run.ts");
+  const occurrences = ["card:210", "card:211", "card:unrelated"];
+  const confirmed = occurrences.map((occurrence) => ({
+    occurrence,
+    text: `范围：新${occurrence}\n验收项：新${occurrence}\n待验项：无`,
+  }));
+  const checkpointPath = (occurrence: string) => {
+    const occurrenceHash = createHash("sha256").update(occurrence).digest("hex");
+    const progressHash = createHash("sha256")
+      .update(JSON.stringify([next.id, `realignment:${occurrenceHash}`]))
+      .digest("hex");
+    return join(stateDir, "progress", `${progressHash}.json`);
+  };
+  const seedPendingCheckpoint = (entry: (typeof confirmed)[number]) => {
+    let attempted = { id: "", key: "", content: "" };
+    assert.throws(
+      () =>
+        publishRealignmentProgress(
+          stateDir,
+          next.id,
+          entry.occurrence,
+          "范围：旧\n验收项：旧\n待验项：无",
+          entry.text,
+          undefined,
+          undefined,
+          (request) => {
+            attempted = request;
+            throw new Error("fake Tracker recorded write but lost ACK");
+          },
+        ),
+      /lost ACK/,
+    );
+    assert.ok(attempted);
+    const saved = JSON.parse(readFileSync(checkpointPath(entry.occurrence), "utf8"));
+    assert.deepEqual(saved, { request: attempted, acknowledged: false, checkpointKind: "realignment" });
+    return { ...saved, request: attempted };
+  };
+  const [pendingA, pendingB, unrelatedBefore] = confirmed.map(seedPendingCheckpoint);
+  writeFileSync(fixtureItemPath, JSON.stringify(next));
+  writeFileSync(contextPath, JSON.stringify({ ...dispatch.context, answers, timers: [] }));
+  const launcherSelfCheck = spawnSync(fixtureLauncher, ["development"], {
+    env: { PATH: process.env.PATH, SHELL: "/bin/sh" },
+    encoding: "utf8",
+  });
+  assert.equal(launcherSelfCheck.status, 0, launcherSelfCheck.stderr);
+  assert.equal(readFileSync(fixtureLaunchLog, "utf8"), "development\n");
+  const child = spawnSync(process.execPath, [receiver], {
+    cwd: fixtureRepo,
+    env: {
+      ...process.env,
+      AGENT_AUTOLOOP_CONTEXT: contextPath,
+      AGENT_AUTOLOOP_RUN: "921100",
+      ISSUE_TRACKER_RECEIVER_CONFIG: fixtureConfig,
+      FAKE_ITEM: fixtureItemPath,
+      FAKE_PROGRESS_LOG: fixtureProgressLog,
+      FAKE_PROGRESS_LEDGER: fixtureLedger,
+    },
+    encoding: "utf8",
+  });
+  assert.equal(child.status, 0, child.stderr);
+  assert.match(
+    child.stderr,
+    /Multiple development agreements/,
+    "both authenticated routes must reach ambiguity rejection",
+  );
+  assert.equal(
+    readFileSync(fixtureLaunchLog, "utf8"),
+    "development\n",
+    "ambiguous agreements must not launch agent B after the sanitized launcher self-check",
+  );
+  const writes = readFileSync(fixtureProgressLog, "utf8")
+    .trim()
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => {
+      const { metadata, data } = JSON.parse(line);
+      return { id: data.target.id, key: metadata.idempotencyKey, content: data.activity.content };
+    });
+  assert.deepEqual(writes, [pendingA.request, pendingB.request]);
+  for (const [entry, expected] of [
+    [confirmed[0], pendingA],
+    [confirmed[1], pendingB],
+  ] as const) {
+    assert.equal(writes.filter((write: { key: string }) => write.key === expected.request.key).length, 1);
+    assert.deepEqual(JSON.parse(readFileSync(checkpointPath(entry.occurrence), "utf8")), {
+      ...expected,
+      acknowledged: true,
+    });
+  }
+  assert.equal(readFileSync(checkpointPath("card:unrelated"), "utf8"), JSON.stringify(unrelatedBefore));
+});
 
 test("confirmation of the complete agreement starts an independent development session", async () => {
   const next = { ...item, id: "ABC-2", rootId: "ABC-2" };

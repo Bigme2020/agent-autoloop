@@ -35,7 +35,7 @@ import { readStopFencePending, withStopFence, writeStopFence } from "./stop-fenc
 import { installCommitUnderStopFence } from "./commit-install-fence.ts";
 import { classifyCommitInstallOperation, proveLocalCommitInstall } from "./local-install-proof.ts";
 import { preflight, protectedWorkspace } from "./launcher-preflight.ts";
-import { publishProgress, publishRealignmentProgress } from "./progress.ts";
+import { publishProgress, publishRealignmentProgress, retryPendingRealignmentProgress } from "./progress.ts";
 import { readableScreenshot } from "./screenshot.ts";
 import { materialsChanged } from "./material-comparison.ts";
 import { designEvidence, verifyDesign } from "./design-evidence.ts";
@@ -996,6 +996,41 @@ try {
         return route ? [route] : [];
       },
     );
+    const agreementDir = join(stateDir, "agreements");
+    const authenticatedAgreementFor = (candidate: { kind: string; hash: string; materials?: unknown }) => {
+      if (candidate.kind === "design") return undefined;
+      const path = join(agreementDir, `${digest}.${candidate.hash}.json`);
+      if (!existsSync(path)) return undefined;
+      const agreement = JSON.parse(readFileSync(path, "utf8"));
+      return createHash("sha256").update(JSON.stringify(agreement)).digest("hex") === candidate.hash &&
+        agreement.materialSnapshot !== undefined &&
+        candidate.materials &&
+        createHash("sha256").update(JSON.stringify(candidate.materials)).digest("hex") === agreement.materialSnapshot
+        ? agreement.text
+        : undefined;
+    };
+    const acceptedAgreementCards = new Set<number>();
+    for (const answer of recovered.context.answers as {
+      card?: unknown;
+      about?: unknown;
+      title?: unknown;
+      options?: unknown;
+      choice?: unknown;
+    }[]) {
+      if (typeof answer.card !== "number" || !Number.isSafeInteger(answer.card)) continue;
+      const reference = typeof answer.about === "string" ? answer.about.split("\n", 1)[0] : undefined;
+      const candidate = routeFor(answer, itemId);
+      if (
+        typeof reference === "string" &&
+        recovered.references.includes(reference) &&
+        candidate?.kind === "agreement" &&
+        authenticatedAgreementFor(candidate) !== undefined
+      )
+        acceptedAgreementCards.add(answer.card);
+    }
+    for (const card of acceptedAgreementCards)
+      retryPendingRealignmentProgress(stateDir, itemId, `card:${card}`, publish);
+
     let route = routed[0];
     if (route && routed.some((answerRoute: { hash: string }) => answerRoute.hash !== route.hash)) {
       cmuxEntry = undefined;
@@ -1038,7 +1073,6 @@ try {
     };
     writeFileSync(materialTemp, JSON.stringify({ ...materialContext, tracker: result.materials }), { mode: 0o600 });
     renameSync(materialTemp, materialPath);
-    const agreementDir = join(stateDir, "agreements");
     mkdirSync(agreementDir, { recursive: true, mode: 0o700 });
     const routesDir = join(stateDir, "agreement-routes");
     mkdirSync(routesDir, { recursive: true, mode: 0o700 });
@@ -1078,14 +1112,7 @@ try {
       route && route.kind !== "design"
         ? JSON.parse(readFileSync(join(agreementDir, `${digest}.${route.hash}.json`), "utf8"))
         : undefined;
-    const authenticatedAgreement =
-      routeAgreement &&
-      createHash("sha256").update(JSON.stringify(routeAgreement)).digest("hex") === route.hash &&
-      routeAgreement.materialSnapshot !== undefined &&
-      route.materials &&
-      createHash("sha256").update(JSON.stringify(route.materials)).digest("hex") === routeAgreement.materialSnapshot
-        ? routeAgreement.text
-        : undefined;
+    const authenticatedAgreement = route ? authenticatedAgreementFor(route) : undefined;
     if (
       route &&
       !restoredIntentKey &&
@@ -1266,7 +1293,24 @@ try {
         const previousAgreement = JSON.parse(
           readFileSync(join(agreementDir, `${digest}.${route.baseAgreement}.json`), "utf8"),
         );
-        publishRealignmentProgress(stateDir, itemId, previousAgreement.text, agreement.text, publish);
+        const previousBindingPath = join(agreementDir, `${digest}.${route.baseAgreement}.binding.json`);
+        const previousBinding = existsSync(previousBindingPath)
+          ? JSON.parse(readFileSync(previousBindingPath, "utf8"))
+          : undefined;
+        const confirmation = recovered.context.answers.find(
+          (answer: { about?: unknown }) => JSON.stringify(routeFor(answer, itemId)) === JSON.stringify(route),
+        );
+        if (!Number.isSafeInteger(confirmation?.card)) throw new Error("Missing confirmed agreement card");
+        publishRealignmentProgress(
+          stateDir,
+          itemId,
+          `card:${confirmation.card}`,
+          previousAgreement.text,
+          agreement.text,
+          previousBinding?.design,
+          selected.design,
+          publish,
+        );
       } else {
         publishProgress(stateDir, itemId, "agreement", `需求已确认\n${agreement.text}`, publish);
       }
