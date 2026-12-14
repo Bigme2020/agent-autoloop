@@ -1,8 +1,8 @@
-import { closeSync, existsSync, fsyncSync, openSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, openSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { WorkItem } from "./eligibility.ts";
 import { HubError } from "../../../protocol/client.ts";
-import { beginStopAttempt, finishStopAttempt } from "./stop-fence.ts";
+import { beginStopAttempt, finishStopAttempt, stopFencePath } from "./stop-fence.ts";
 import { lockStopNotification } from "./stop-notification.ts";
 
 type RunEvent = { source: string; type: string };
@@ -232,7 +232,13 @@ export async function stopActiveRuns(deps: StopActiveDependencies): Promise<{ st
         closeSync(directory);
       }
     }
-    const unlock = lockStopNotification(deps.stateDirectory, candidate.id);
+    let unlock: (() => void) | null;
+    try {
+      unlock = lockStopNotification(deps.stateDirectory, candidate.id);
+    } catch (error) {
+      finishStopAttempt(deps.stateDirectory, candidate.id, reservation.attempt, true);
+      throw error;
+    }
     if (!unlock) {
       finishStopAttempt(deps.stateDirectory, candidate.id, reservation.attempt, true);
       paused.push(candidate.id);
@@ -244,17 +250,62 @@ export async function stopActiveRuns(deps: StopActiveDependencies): Promise<{ st
         await deps.notify(candidate.id, current.item.title);
         writeFileSync(notified, "notified\n", { flag: "wx", mode: 0o600 });
       }
+      if (!existsSync(`${fence}.reported`)) {
+        writeFileSync(`${fence}.reported`, "reported\n", { flag: "wx", mode: 0o600 });
+        stopped.push(candidate.id);
+      }
     } catch (error) {
       finishStopAttempt(deps.stateDirectory, candidate.id, reservation.attempt, true);
       throw error;
     } finally {
       unlock();
     }
-    if (!existsSync(`${fence}.reported`)) {
-      writeFileSync(`${fence}.reported`, "reported\n", { flag: "wx", mode: 0o600 });
-      stopped.push(candidate.id);
-    }
     finishStopAttempt(deps.stateDirectory, candidate.id, reservation.attempt, true);
+  }
+  // A known failed send remains retryable even after the hub stops listing the run.
+  // A crash after an external send but before .notified is written can still duplicate it.
+  if (existsSync(deps.stateDirectory)) {
+    for (const name of readdirSync(deps.stateDirectory)) {
+      if (!/^[a-f0-9]{64}\.stopped\.json\.cancelled$/.test(name)) continue;
+      const fence = join(deps.stateDirectory, name.slice(0, -".cancelled".length));
+      if (existsSync(`${fence}.reported`)) continue;
+      let marker: Record<string, unknown> | null;
+      try {
+        marker = object(JSON.parse(readFileSync(fence, "utf8")));
+      } catch {
+        continue;
+      }
+      if (
+        !marker ||
+        typeof marker.id !== "string" ||
+        !marker.id ||
+        typeof marker.title !== "string" ||
+        !Number.isSafeInteger(marker.run) ||
+        Number(marker.run) < 1 ||
+        marker.attempt ||
+        stopFencePath(deps.stateDirectory, marker.id) !== fence ||
+        readFileSync(`${fence}.cancelled`, "utf8") !== `${marker.run}\n` ||
+        state.runs.some((run) => run.id === marker.run && run.state === "claimed")
+      )
+        continue;
+      const unlock = lockStopNotification(deps.stateDirectory, marker.id);
+      if (!unlock) {
+        paused.push(marker.id);
+        continue;
+      }
+      try {
+        if (!existsSync(`${fence}.notified`)) {
+          await deps.notify(marker.id, marker.title);
+          writeFileSync(`${fence}.notified`, "notified\n", { flag: "wx", mode: 0o600 });
+        }
+        if (!existsSync(`${fence}.reported`)) {
+          writeFileSync(`${fence}.reported`, "reported\n", { flag: "wx", mode: 0o600 });
+          stopped.push(marker.id);
+        }
+      } finally {
+        unlock();
+      }
+    }
   }
   return { stopped, paused };
 }
