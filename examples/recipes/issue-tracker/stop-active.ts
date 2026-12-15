@@ -167,6 +167,15 @@ function latestRun(facts: Fact[], run: number) {
       ?.row,
   );
 }
+function terminalRun(facts: Fact[], run: number, rule: string): boolean {
+  const row = latestRun(facts, run);
+  return (
+    row?.id === run &&
+    row.rule === rule &&
+    (row.state === "done" || row.state === "nothing" || row.state === "cancelled")
+  );
+}
+
 function unknownTarget(facts: Fact[], run: number, rule: string, issued: number): QuiescenceTarget | undefined {
   const row = latestRun(facts, run);
   if (
@@ -326,16 +335,15 @@ export async function stopActiveRuns(
           const current = recovery ? undefined : (await deps.state()).runs.find((entry) => entry.id === run);
           const facts = await deps.why(run);
           const matches = cancellationMatches(facts, run, attempt, condition);
-          if (matches === 1) {
+          const terminal = terminalRun(facts, run, deps.rule);
+          if (matches === 1 && terminal) {
             rotateResume(path, binding);
             return true;
           }
           if (recovery) {
-            if (matches !== 0) return false;
-            const row = latestRun(facts, run);
-            if (row?.id !== run || row.rule !== deps.rule) return false;
+            if (matches > 1) return false;
             let quiescence: (QuiescenceTarget & { evidence: string }) | undefined;
-            if (!["done", "nothing", "cancelled"].some((state) => row.state === state)) {
+            if (!terminal) {
               const check = (facts: Fact[]) => {
                 const target = unknownTarget(facts, run, deps.rule, condition.issued);
                 const origin = runEventBinding({ id: run }, facts, condition, (candidate) =>
@@ -354,8 +362,12 @@ export async function stopActiveRuns(
                 !proof.evidence.trim()
               )
                 return false;
-              const current = check(await deps.why(run));
-              if (current?.worker !== target.worker) return false;
+              const refreshed = await deps.why(run);
+              if (
+                check(refreshed)?.worker !== target.worker ||
+                cancellationMatches(refreshed, run, attempt, condition) > 1
+              )
+                return false;
               quiescence = { ...target, evidence: proof.evidence };
             }
             durableMarker(`${path}.resume-unproven-${attempt}`, { ...binding, cancel, quiescence });
@@ -381,7 +393,9 @@ export async function stopActiveRuns(
           } catch {
             // A lost response can still leave the fact in the hub log.
           }
-          if (cancellationMatches(await deps.why(run), run, attempt, condition) !== 1) return false;
+          const refreshed = await deps.why(run);
+          if (cancellationMatches(refreshed, run, attempt, condition) !== 1 || !terminalRun(refreshed, run, deps.rule))
+            return false;
           rotateResume(path, binding);
           return true;
         },
@@ -461,20 +475,20 @@ export async function stopActiveRuns(
               ...binding,
               cancel: { run: candidate.run.id, condition: candidate.condition, attempt },
             });
+            let facts: Fact[];
             try {
               await deps.cancel(candidate.run.id, candidate.condition, attempt);
+              facts = await deps.why(candidate.run.id);
             } catch (error) {
               if (error instanceof HubError && error.status === 409) return false;
-              if (
-                cancellationMatches(
-                  await deps.why(candidate.run.id),
-                  candidate.run.id,
-                  attempt,
-                  candidate.condition,
-                ) !== 1
-              )
-                throw error;
+              facts = await deps.why(candidate.run.id);
+              if (cancellationMatches(facts, candidate.run.id, attempt, candidate.condition) !== 1) throw error;
             }
+            if (
+              cancellationMatches(facts, candidate.run.id, attempt, candidate.condition) !== 1 ||
+              !terminalRun(facts, candidate.run.id, deps.rule)
+            )
+              return false;
             rotateResume(path, binding);
             return true;
           },

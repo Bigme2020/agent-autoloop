@@ -111,12 +111,10 @@ const restoreRecoveredTimers = (recovered: unknown, timers: PendingTimer[]) => {
 let pendingDirectory = "";
 let continuationIndex = "";
 let currentTurn = "";
-const storePending = (token: string, data: unknown): PendingTimer => {
+const storePending = (token: string, data: object): PendingTimer => {
   mkdirSync(pendingDirectory, { recursive: true, mode: 0o700 });
   const path = join(pendingDirectory, `${token}.json`);
-  const temporary = `${path}.${process.pid}.tmp`;
-  writeFileSync(temporary, JSON.stringify(data), { mode: 0o600 });
-  renameSync(temporary, path);
+  durableMarker(path, data);
   const key = `issue-pending:${token}`;
   return { key, about: key, at: new Date().toISOString(), once: true };
 };
@@ -1088,6 +1086,17 @@ try {
       }
     }
     const cachedReceipt = withPendingTimer(readFileSync(receiptPath, "utf8"));
+    if (pendingTimers.size) {
+      // Persist directory entries created by the replay before returning its wake-up receipt.
+      for (const path of [stateDir, dirname(stateDir)]) {
+        const fd = openSync(path, "r");
+        try {
+          fsyncSync(fd);
+        } finally {
+          closeSync(fd);
+        }
+      }
+    }
     withStopFence(
       stateDir,
       stoppedItem,

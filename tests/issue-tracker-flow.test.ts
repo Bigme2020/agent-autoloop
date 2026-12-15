@@ -4460,20 +4460,55 @@ test("failed checks, changed content and lost eligibility never install a commit
         detail: JSON.stringify({ id, excluded: [], unassigned: [] }),
       };
       writeFileSync(designInput, JSON.stringify({ ...designContext, events: [...designContext.events, added] }));
-      const mergedReplay = spawnSync(process.execPath, [receiver], { cwd: repo, env: selectedEnv, encoding: "utf8" });
+      const replayTraceOffset = readFileSync(syncTrace, "utf8").length;
+      const mergedReplay = spawnSync(process.execPath, [`--import=${traceModule}`, receiver], {
+        cwd: repo,
+        env: selectedEnv,
+        encoding: "utf8",
+      });
       const merged = resultFrom(readMessage(mergedReplay.stdout), {}).result;
       assert.deepEqual(merged?.ask, selectedReceipt.ask, mergedReplay.stderr);
       assert.equal(merged?.later?.length, 1);
       const deferred = merged?.later?.[0]?.about?.split(":")[1];
       assert.ok(deferred);
-      const { reference } = JSON.parse(readFileSync(join(pending, `${deferred}.json`), "utf8"));
-      assert.equal(
-        JSON.parse(readFileSync(join(stateDir, "dispatches", `${reference.split(":")[1]}.json`), "utf8")).id,
-        added.id,
-      );
+      const pendingPath = join(pending, `${deferred}.json`);
+      const { reference } = JSON.parse(readFileSync(pendingPath, "utf8"));
+      const dispatchPath = join(stateDir, "dispatches", `${reference.split(":")[1]}.json`);
+      assert.equal(JSON.parse(readFileSync(dispatchPath, "utf8")).id, added.id);
+      const durability = readFileSync(syncTrace, "utf8")
+        .slice(replayTraceOffset)
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+      for (const path of [dispatchPath, pendingPath]) {
+        const target = join(realpathSync(stateDir), path.slice(stateDir.length));
+        const renamed = durability.findIndex(([op, , to]) => op === "rename" && to === target);
+        assert.ok(renamed >= 0, target);
+        const temporary = durability[renamed][1];
+        assert.ok(
+          durability.slice(0, renamed).some(([op, name]) => op === "sync" && name === temporary),
+          target,
+        );
+        assert.ok(
+          durability.slice(renamed + 1).some(([op, name]) => op === "sync" && name === dirname(target)),
+          target,
+        );
+      }
+      const canonicalParent = realpathSync(stateDir);
+      assert.ok(durability.some(([op, path]) => op === "sync" && path === canonicalParent));
       assert.equal(readFileSync(cached, "utf8"), cachedReceipt);
       assert.equal(readFileSync(`${cached}.inputs`, "utf8"), cachedInventory);
-      hub.finish(design.run, design.token, selectedReceipt, designTime);
+      assert.ok(merged);
+      const deferredTimer = merged.later?.[0];
+      assert.ok(deferredTimer);
+      // Keep the loopback server from coalescing the timer into the confirmation claim.
+      const wakeTime = Date.now() + 60_000;
+      hub.finish(
+        design.run,
+        design.token,
+        { ...merged, later: [{ ...deferredTimer, at: new Date(wakeTime).toISOString() }] },
+        designTime,
+      );
       const confirm = (await owner.state()).cards.find(
         (entry: { id: number; title: string; state: string }) =>
           entry.title === freshTitle && entry.id !== oldFinal.id && entry.state === "open",
@@ -4503,6 +4538,20 @@ test("failed checks, changed content and lost eligibility never install a commit
       assert.ok(confirmationResult, confirmed.stderr);
       hub.finish(confirmation.run, confirmation.token, confirmationResult, confirmationTime);
       assert.equal(existsSync(marker), false);
+      hub.tick(wakeTime);
+      const deferredJob = hub.claimNext("receiver", "merged-dispatch-consumer", wakeTime);
+      assert.ok(deferredJob);
+      assert.equal(deferredJob.context.timers[0]?.about, `issue-pending:${deferred}`);
+      writeFileSync(designInput, JSON.stringify(deferredJob.context));
+      const consumerEnv = { ...selectedEnv, AGENT_AUTOLOOP_RUN: String(deferredJob.run) };
+      const consume = () => spawnSync(process.execPath, [receiver], { cwd: repo, env: consumerEnv, encoding: "utf8" });
+      const consumed = consume();
+      const consumedReceipt = resultFrom(readMessage(consumed.stdout), {}).result;
+      assert.equal(consumed.status, 0, consumed.stderr);
+      assert.ok(consumedReceipt && consumedReceipt.outcome !== "failed", consumed.stderr);
+      const replayed = consume();
+      assert.equal(replayed.stdout, consumed.stdout, replayed.stderr);
+      hub.finish(deferredJob.run, deferredJob.token, consumedReceipt, wakeTime);
       const canonicalState = realpathSync(stateDir);
       const pointer = join(canonicalState, `${digest}.agreement-current.json`);
       const agreements = join(canonicalState, "agreements");

@@ -1,4 +1,4 @@
-// Failure modes: unknown tracker identity or ancestry cancels work; an event-text identity stops a different run; cancellation precedes the durable fence; replay or concurrent cmux sends duplicate notice; a concurrent commit crosses a confirmed stop; rollback removes a marker during receiver classification.
+// Failure modes: a cancellation request unlocks recovery while the prior claim may still be running; unknown tracker identity or ancestry cancels work; an event-text identity stops a different run; cancellation precedes the durable fence; replay or concurrent cmux sends duplicate notice; a concurrent commit crosses a confirmed stop; rollback removes a marker during receiver classification.
 import {
   issueResumeChallenge,
   resumeEventId,
@@ -181,6 +181,21 @@ test("mid-launch reassignment cancels only the run linked to the current stopped
     key = resumeEventId(item.id, challenge);
     assert.deepEqual(await stopActiveRuns(dependencies), { stopped: [], paused: [] });
     reassigned = true;
+    const originalWhy = dependencies.why;
+    let cancelFact: Awaited<ReturnType<typeof originalWhy>>[number] | undefined;
+    const originalCancel = dependencies.cancel;
+    dependencies.cancel = async (id, condition, attempt) => {
+      await originalCancel(id, condition, attempt);
+      cancelFact = { type: "cancel", meta: { run: id, condition, attempt }, changes: [] };
+    };
+    dependencies.why = async (id) => [...(await originalWhy(id)), ...(cancelFact ? [cancelFact] : [])];
+    assert.deepEqual(await stopActiveRuns(dependencies), { stopped: [], paused: [item.id] });
+    assert.equal(issueResumeChallenge(dir, item.id, reference), undefined);
+    dependencies.why = async (id) => [
+      ...(await originalWhy(id)),
+      ...(cancelFact ? [cancelFact] : []),
+      { changes: [{ table: "runs", key: "41", row: { id: 41, rule: run.rule, state: "cancelled" } }] },
+    ];
     assert.deepEqual(await stopActiveRuns(dependencies), { stopped: [item.id], paused: [] });
     assert.deepEqual(calls, [`cancel:${run.id}`]);
     assert.equal(readFileSync(fence, "utf8"), marker);
@@ -310,8 +325,15 @@ test("a coalesced resume claim needs exact cancellation proof after the controll
         { table: "config", key: "rules", row: { version: 5, value: { agents: { receive: { worker: "receiver" } } } } },
       ],
     };
+    for (const history of [[fact], [{ changes }, fact, unknown]]) {
+      dependencies.why = async () => history;
+      assert.deepEqual(await stopActiveRuns(dependencies), pending);
+      assert.deepEqual(await stopActiveRuns(dependencies, recover), pending);
+      assert.equal(readFileSync(journalPath, "utf8"), journal);
+    }
     dependencies.why = async () => [rules, { changes }, unknown];
     assert.deepEqual(await stopActiveRuns(dependencies, recover), pending, "unknown alone cannot settle the journal");
+    dependencies.why = async () => [rules, { changes }, fact, unknown];
     const dependenciesWithVerifier = { ...dependencies, verifyQuiescence: async () => undefined as unknown };
     assert.deepEqual(await stopActiveRuns(dependenciesWithVerifier, recover), pending);
     dependenciesWithVerifier.verifyQuiescence = async () => ({
@@ -347,7 +369,7 @@ test("a coalesced resume claim needs exact cancellation proof after the controll
     assert.equal(readFileSync(fence, "utf8"), marker);
     assert.equal(readFileSync(`${fence}.resume-unproven-${attempt}`, "utf8"), journal);
     writeFileSync(journalPath, journal);
-    dependencies.why = async () => [fact];
+    dependencies.why = async () => [fact, terminal];
     assert.deepEqual(await stopActiveRuns(dependencies), { stopped: [item.id], paused: [] });
     assert.notEqual(issueResumeChallenge(dir, item.id, reference), challenge);
     assert.equal(retries, 1, "matching proof settles the journal without resending");
