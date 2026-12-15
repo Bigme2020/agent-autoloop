@@ -4419,14 +4419,21 @@ test("failed checks, changed content and lost eligibility never install a commit
       assert.ok(design);
       const designInput = join(home, "resume-design.json");
       writeFileSync(designInput, JSON.stringify(design.context));
+      const selectedEnv = {
+        ...process.env,
+        AGENT_AUTOLOOP_CONTEXT: designInput,
+        AGENT_AUTOLOOP_RUN: String(design.run),
+      };
       const selected = spawnSync(process.execPath, [`--import=${traceModule}`, receiver], {
         cwd: repo,
-        env: { ...process.env, AGENT_AUTOLOOP_CONTEXT: designInput, AGENT_AUTOLOOP_RUN: String(design.run) },
+        env: selectedEnv,
         encoding: "utf8",
       });
       assert.equal(selected.status, 0, selected.stderr);
       const selectedReceipt = resultFrom(readMessage(selected.stdout), {}).result;
       assert.ok(selectedReceipt, selected.stderr);
+      const selectedReplay = spawnSync(process.execPath, [receiver], { cwd: repo, env: selectedEnv, encoding: "utf8" });
+      assert.equal(selectedReplay.stdout, selected.stdout, selectedReplay.stderr);
       hub.finish(design.run, design.token, selectedReceipt, designTime);
       const confirm = (await owner.state()).cards.find(
         (entry: { id: number; title: string; state: string }) =>
@@ -4509,6 +4516,18 @@ test("failed checks, changed content and lost eligibility never install a commit
             index > installed && action === "rename" && to?.startsWith(`${receipts}/`) && to.endsWith(".txt"),
         );
         assert.ok(receipt > installed && receipt < end);
+        const inventoryPath = `${trace[receipt][2]}.inputs`;
+        const inventory = trace.findLastIndex(
+          ([action, , to], index) => index < receipt && action === "rename" && to === inventoryPath,
+        );
+        assert.ok(inventory >= 0, "input inventory must be installed before its receipt");
+        assert.ok(
+          trace.slice(0, inventory).some(([action, path]) => action === "sync" && path === trace[inventory][1]),
+        );
+        assert.ok(
+          trace.slice(inventory + 1, receipt).some(([action, path]) => action === "sync" && path === receipts),
+          "input inventory directory entry must be synced before its receipt",
+        );
         assert.ok(
           trace
             .slice(installed + 1, receipt)

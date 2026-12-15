@@ -6,12 +6,12 @@ import { promisify } from "node:util";
 import { hubClient } from "../../../protocol/client.ts";
 import { parseWorkItem } from "./adapter.ts";
 import { renameStoppedWorkspace } from "./cmux.ts";
-import { stopActiveRuns } from "./stop-active.ts";
+import { stopActiveRuns, type StopActiveDependencies } from "./stop-active.ts";
 
 const execute = promisify(execFile);
 const servicePath = "/usr/bin:/bin";
 
-async function main(configPath: string) {
+async function main(configPath: string, recovery?: { item: string; attempt: string }) {
   const config: unknown = JSON.parse(readFileSync(configPath, "utf8"));
   if (!config || typeof config !== "object" || Array.isArray(config)) throw new Error("Invalid stop configuration");
   const fields: Record<string, unknown> = Object.fromEntries(Object.entries(config));
@@ -46,7 +46,7 @@ async function main(configPath: string) {
   const ownerKey = readFileSync(ownerKeyFile, "utf8").trim();
   if (!ownerKey) throw new Error("Missing owner key");
   const owner = hubClient(hub.origin, ownerKey);
-  return stopActiveRuns({
+  const dependencies: StopActiveDependencies = {
     state: owner.state,
     why: owner.why,
     cancel: owner.cancel,
@@ -80,11 +80,20 @@ async function main(configPath: string) {
     rule: "issue-tracker-receive",
     categoryId: required("categoryId"),
     memberId: required("memberId"),
-  });
+  };
+  return stopActiveRuns(dependencies, recovery);
 }
 
 try {
-  process.stdout.write(`${JSON.stringify(await main(process.argv[2]))}\n`);
+  const [config, mode, item, attempt, ...extra] = process.argv.slice(2);
+  if (!config || (mode !== undefined && (mode !== "--recover-resume" || !item || !attempt || extra.length)))
+    throw new Error("Invalid stop controller arguments");
+  const result = await main(config, item && attempt ? { item, attempt } : undefined);
+  process.stdout.write(`${JSON.stringify(result)}\n`);
+  if (mode && result.paused.length) {
+    process.stderr.write("未更新恢复码。请核对工作项、尝试编号和中台轮次记录。\n");
+    process.exitCode = 1;
+  }
 } catch {
   process.stderr.write("停止检查未完成，请核对本机配置和中台连接。\n");
   process.exitCode = 1;

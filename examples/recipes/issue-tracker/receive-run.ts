@@ -292,7 +292,11 @@ try {
     answers: original.answers.map((answer: { card: number }) => answer.card),
     timers: (original.timers ?? []).map((timer: { key: string }) => timer.key),
   };
-  const saveInventory = () => {
+  const saveInventory = (durable = false) => {
+    if (durable) {
+      durableMarker(inventoryPath, inventory);
+      return;
+    }
     const temporary = `${inventoryPath}.${process.pid}.tmp`;
     writeFileSync(temporary, JSON.stringify(inventory), { mode: 0o600 });
     renameSync(temporary, inventoryPath);
@@ -1587,7 +1591,7 @@ try {
         `待你处理：请确认需求范围\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [ask] }).replace(/`/g, "\\u0060")}\n\`\`\`\n`,
       );
       if (resultFrom(readMessage(outputText), {}).problem) throw new Error("Invalid confirmation receipt");
-      saveInventory();
+      saveInventory(!!resuming);
       saveAlignmentReceipt(outputText);
       notifyAlignment(cmux, entry);
       process.stdout.write(outputText);
@@ -2952,7 +2956,7 @@ try {
             JSON.stringify({ itemId, title: result.item.title, cwd: result.path, openCommand }),
             { mode: 0o600 },
           );
-        saveInventory();
+        saveInventory(!!resuming);
         saveAlignmentReceipt(finalReceipt);
         if (
           asks.some((ask: unknown) => !!ask && typeof ask === "object" && "key" in ask && ask.key === "issue-material")

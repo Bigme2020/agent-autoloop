@@ -10,7 +10,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { randomBytes, randomUUID } from "node:crypto";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import type { WorkItem } from "./eligibility.ts";
 import { HubError } from "../../../protocol/client.ts";
 import {
@@ -28,7 +28,14 @@ import { lockStopNotification } from "./stop-notification.ts";
 
 type RunEvent = { source: string; type: string };
 type CancelCondition = { issued: number; events: number[] };
-type ActiveRun = { id: number; state: string; rule: string; events: RunEvent[]; cancelCondition?: unknown };
+type ActiveRun = {
+  id: number;
+  state: string;
+  rule: string;
+  events: RunEvent[];
+  stopping?: boolean;
+  cancelCondition?: unknown;
+};
 type Fact = { type?: string; meta?: unknown; changes: { table: string; key: string; row: unknown }[] };
 export type StopActiveDependencies = {
   state(): Promise<{ runs: ActiveRun[] }>;
@@ -130,21 +137,30 @@ function cancelCondition(value: unknown): CancelCondition | null {
   }
   return { issued: condition.issued, events };
 }
-function hasCancellation(facts: Fact[], run: number, attempt: string, condition: CancelCondition): boolean {
+function sameCondition(current: CancelCondition | null, expected: CancelCondition): boolean {
   return (
-    facts.filter((fact) => {
-      const meta = object(fact.meta);
-      const recorded = cancelCondition(meta?.condition);
-      return (
-        fact.type === "cancel" &&
-        meta?.run === run &&
-        meta.attempt === attempt &&
-        recorded?.issued === condition.issued &&
-        recorded.events.length === condition.events.length &&
-        recorded.events.every((id, index) => id === condition.events[index])
-      );
-    }).length === 1
+    current?.issued === expected.issued &&
+    current.events.length === expected.events.length &&
+    current.events.every((id, index) => id === expected.events[index])
   );
+}
+function cancellationMatches(facts: Fact[], run: number, attempt: string, condition: CancelCondition): number {
+  return facts.filter((fact) => {
+    const meta = object(fact.meta);
+    return (
+      fact.type === "cancel" &&
+      meta?.run === run &&
+      meta.attempt === attempt &&
+      sameCondition(cancelCondition(meta.condition), condition)
+    );
+  }).length;
+}
+function terminalRun(facts: Fact[], run: number, rule: string): boolean {
+  const row = object(
+    facts.flatMap((fact) => fact.changes).findLast((change) => change.table === "runs" && change.key === String(run))
+      ?.row,
+  );
+  return row?.id === run && row.rule === rule && ["done", "nothing", "cancelled"].some((state) => row.state === state);
 }
 function isWorkItem(value: unknown): value is WorkItem {
   const row = object(value);
@@ -231,16 +247,22 @@ function rotateResume(path: string, { contents, reference }: { contents: string;
   durableMarker(`${path}.resume`, { contents, reference, challenge: randomBytes(32).toString("hex") });
 }
 
-export async function stopActiveRuns(deps: StopActiveDependencies): Promise<{ stopped: string[]; paused: string[] }> {
-  const state = await deps.state();
+export async function stopActiveRuns(
+  deps: StopActiveDependencies,
+  recovery?: { item: string; attempt: string },
+): Promise<{ stopped: string[]; paused: string[] }> {
+  const state = recovery ? { runs: [] } : await deps.state();
   if (!state || !Array.isArray(state.runs)) throw new Error("Invalid owner state");
   const candidates: { run: ActiveRun; id: string; condition: CancelCondition; challenge?: string }[] = [];
   const paused: string[] = [];
   const stopped: string[] = [];
   const pendingItems = new Set<string>();
-  const fences = existsSync(deps.stateDirectory)
-    ? readdirSync(deps.stateDirectory).filter((name) => /^[a-f0-9]{64}\.stopped\.json$/.test(name))
-    : [];
+  const pendingRuns = new Set<number>();
+  const fences = recovery
+    ? [basename(stopFencePath(deps.stateDirectory, recovery.item))]
+    : existsSync(deps.stateDirectory)
+      ? readdirSync(deps.stateDirectory).filter((name) => /^[a-f0-9]{64}\.stopped\.json$/.test(name))
+      : [];
   for (const name of fences) {
     const fence = join(deps.stateDirectory, name);
     if (!existsSync(`${fence}.resume`)) continue;
@@ -270,10 +292,46 @@ export async function stopActiveRuns(deps: StopActiveDependencies): Promise<{ st
             typeof cancel.run !== "number" ||
             !Number.isSafeInteger(cancel.run) ||
             cancel.run < 1 ||
-            typeof cancel.attempt !== "string"
+            typeof cancel.attempt !== "string" ||
+            !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(cancel.attempt) ||
+            (recovery && recovery.attempt !== cancel.attempt)
           )
             return false;
-          if (!hasCancellation(await deps.why(cancel.run), cancel.run, cancel.attempt, condition)) return false;
+          const { run, attempt } = cancel;
+          pendingRuns.add(run);
+          const current = recovery ? undefined : (await deps.state()).runs.find((entry) => entry.id === run);
+          const facts = await deps.why(run);
+          const matches = cancellationMatches(facts, run, attempt, condition);
+          if (matches === 1) {
+            rotateResume(path, binding);
+            return true;
+          }
+          if (recovery) {
+            if (!terminalRun(facts, run, deps.rule)) return false;
+            durableMarker(`${path}.resume-unproven-${attempt}`, { ...binding, cancel });
+            rotateResume(path, binding);
+            return true;
+          }
+          if (
+            matches !== 0 ||
+            current?.rule !== deps.rule ||
+            current.state !== "claimed" ||
+            current.stopping !== false ||
+            !Array.isArray(current.events) ||
+            !sameCondition(cancelCondition(current.cancelCondition), condition) ||
+            runEventBinding(current, facts, condition, (candidate) =>
+              candidate === id ? binding.challenge : undefined,
+            )?.challenge !== binding.challenge ||
+            (await eligibility(deps, id)).status !== "ineligible"
+          )
+            return false;
+          // The hub checks the claim again on send. Only a uniquely matching fact settles this journal.
+          try {
+            await deps.cancel(run, condition, attempt);
+          } catch {
+            // A lost response can still leave the fact in the hub log.
+          }
+          if (cancellationMatches(await deps.why(run), run, attempt, condition) !== 1) return false;
           rotateResume(path, binding);
           return true;
         },
@@ -284,8 +342,10 @@ export async function stopActiveRuns(deps: StopActiveDependencies): Promise<{ st
       paused.push(id);
     }
   }
+  if (recovery) return { stopped, paused: stopped.length ? [] : [recovery.item] };
   for (const run of state.runs) {
     if (
+      pendingRuns.has(run.id) ||
       run.rule !== deps.rule ||
       run.state !== "claimed" ||
       !Number.isSafeInteger(run.id) ||
@@ -354,11 +414,15 @@ export async function stopActiveRuns(deps: StopActiveDependencies): Promise<{ st
             try {
               await deps.cancel(candidate.run.id, candidate.condition, attempt);
             } catch (error) {
-              if (error instanceof HubError && error.status === 409) {
-                durableMarker(`${path}.resume`, binding);
-                return false;
-              }
-              if (!hasCancellation(await deps.why(candidate.run.id), candidate.run.id, attempt, candidate.condition))
+              if (error instanceof HubError && error.status === 409) return false;
+              if (
+                cancellationMatches(
+                  await deps.why(candidate.run.id),
+                  candidate.run.id,
+                  attempt,
+                  candidate.condition,
+                ) !== 1
+              )
                 throw error;
             }
             rotateResume(path, binding);
@@ -473,7 +537,7 @@ export async function stopActiveRuns(deps: StopActiveDependencies): Promise<{ st
         if (typeof attempt !== "string" || !condition) continue;
         try {
           const facts = await deps.why(run);
-          if (!hasCancellation(facts, run, attempt, condition)) {
+          if (cancellationMatches(facts, run, attempt, condition) !== 1) {
             paused.push(id);
             continue;
           }

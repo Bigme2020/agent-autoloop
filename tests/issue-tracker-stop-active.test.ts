@@ -207,9 +207,8 @@ test("a coalesced resume claim needs exact cancellation proof after the controll
     const staleChallenge = "c".repeat(64);
     const condition = { issued: 101, events: [77, 78, 79] };
     const { dependencies, calls } = deps(dir, async () => ({ ...item, ownerId: "other" }));
-    dependencies.state = async () => ({
-      runs: [{ ...run, events: [event, event, answer], cancelCondition: condition }],
-    });
+    const claim = { ...run, events: [event, event, answer], cancelCondition: condition, stopping: false };
+    dependencies.state = async () => ({ runs: [claim] });
     const changes = [
       { table: "runs", key: "41", row: { id: 41 } },
       { table: "run_events", key: "41:77", row: { run_id: 41, event_id: 77 } },
@@ -254,8 +253,41 @@ test("a coalesced resume claim needs exact cancellation proof after the controll
     };
     await assert.rejects(stopActiveRuns(dependencies), /controller offline|response lost/);
     assert.ok(attempt);
-    dependencies.state = async () => ({ runs: [] });
     const fact = { type: "cancel", changes: [], meta: { run: run.id, attempt, condition } };
+    const terminal = { changes: [{ table: "runs", key: "41", row: { id: 41, rule: run.rule, state: "cancelled" } }] };
+    const pending = { stopped: [], paused: [item.id] };
+    const recover = { item: item.id, attempt };
+    const journalPath = `${fence}.resume`;
+    const journal = readFileSync(journalPath, "utf8");
+    assert.equal(JSON.parse(journal).cancel.attempt, attempt);
+    dependencies.why = async () => [{ changes }];
+    let retries = 0;
+    dependencies.cancel = async (id, sent, nonce) => {
+      assert.equal(id, run.id);
+      assert.deepEqual(sent, condition);
+      assert.equal(nonce, attempt);
+      retries++;
+      throw new Error("no response and no fact");
+    };
+    assert.deepEqual(await stopActiveRuns(dependencies), pending);
+    assert.equal(retries, 1, "restart retries the journaled request when the crash preceded the send");
+    const ineligible = dependencies.detail;
+    dependencies.detail = async () => item;
+    assert.deepEqual(await stopActiveRuns(dependencies), pending);
+    dependencies.detail = ineligible;
+    for (const current of [
+      { ...claim, stopping: true },
+      { ...claim, cancelCondition: { ...condition, events: [77, 78] } },
+      { ...claim, cancelCondition: { ...condition, issued: 102 } },
+    ]) {
+      dependencies.state = async () => ({ runs: [current] });
+      assert.deepEqual(await stopActiveRuns(dependencies), pending);
+    }
+    assert.deepEqual(await stopActiveRuns(dependencies, recover), pending);
+    assert.equal(retries, 1);
+    assert.equal(issueResumeChallenge(dir, item.id, reference), undefined);
+    dependencies.state = async () => ({ runs: [] });
+    assert.deepEqual(await stopActiveRuns(dependencies, recover), pending, "absence from state is not terminal proof");
     for (const facts of [
       [{ ...fact, meta: { ...fact.meta, condition: { ...condition, events: [78] } } }],
       [fact, fact],
@@ -263,14 +295,22 @@ test("a coalesced resume claim needs exact cancellation proof after the controll
       dependencies.why = async () => facts;
       assert.deepEqual(await stopActiveRuns(dependencies), { stopped: [], paused: [item.id] });
     }
-    dependencies.why = async () => [fact];
-    assert.deepEqual(await stopActiveRuns(dependencies), { stopped: [item.id], paused: [] });
+    dependencies.why = async () => [terminal];
+    assert.deepEqual(await stopActiveRuns(dependencies), pending, "terminal proof alone does not resolve the journal");
+    assert.deepEqual(await stopActiveRuns(dependencies, { ...recover, attempt: "wrong" }), pending);
+    assert.deepEqual(await stopActiveRuns(dependencies, recover), { stopped: [item.id], paused: [] });
     const rotated = issueResumeChallenge(dir, item.id, reference);
     assert.ok(rotated);
     assert.notEqual(rotated, challenge);
     assert.deepEqual(await stopActiveRuns(dependencies), { stopped: [], paused: [] });
     assert.equal(issueResumeChallenge(dir, item.id, reference), rotated);
     assert.equal(readFileSync(fence, "utf8"), marker);
+    assert.equal(readFileSync(`${fence}.resume-unproven-${attempt}`, "utf8"), journal);
+    writeFileSync(journalPath, journal);
+    dependencies.why = async () => [fact];
+    assert.deepEqual(await stopActiveRuns(dependencies), { stopped: [item.id], paused: [] });
+    assert.notEqual(issueResumeChallenge(dir, item.id, reference), challenge);
+    assert.equal(retries, 1, "matching proof settles the journal without resending");
     assert.deepEqual(calls, []);
   } finally {
     rmSync(dir, { recursive: true, force: true });
