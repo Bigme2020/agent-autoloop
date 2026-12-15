@@ -2539,6 +2539,7 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
     const alignmentArgs = JSON.parse(readFileSync(piLog, "utf8").trim().split("\n")[0]);
     const prompt = alignmentArgs[alignmentArgs.indexOf("-p") + 1];
     assert.match(prompt, /逐项列出.*来源/);
+    assert.doesNotMatch(prompt, /\/worker\/runs\/[^\s]+\/context\.json/);
     assert.match(prompt, /tracker\.item\.description.*整篇.*PRD/);
     assert.match(prompt, /开发者明确裁定.*优先.*PRD.*再.*其他资料/);
     assert.match(prompt, /优先级已能决定.*直接写进整份约定/);
@@ -2569,7 +2570,7 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
       ],
     })}\n\`\`\``;
     writeFileSync(alignmentOutput, agreementOutput);
-    await owner.answer(conflictCard.id, { choice: conflictCard.options.length - 1 });
+    await owner.answer(conflictCard.id, { text: "先补一份可核对的资料，再继续讨论" });
     writeFileSync(
       alignmentOutput,
       "发现资料分歧\n\n```agent-autoloop\n" + JSON.stringify({ ask: [conflict.ask[0]] }) + "\n```\n",
@@ -2604,6 +2605,7 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
     const repeatedQuestions = JSON.parse(readFileSync(conflictStatePath, "utf8"));
     const repeatedAcceptance = repeatedQuestions.find(({ key }: { key: string }) => key === conflict.ask[0].key);
     assert.match(repeatedAcceptance?.about, /\nissue-material-conflict:acceptance\n[0-9a-f]{32}$/);
+    assert.equal(repeatedAcceptance.once, true);
     assert.notEqual(repeatedAcceptance.about, initialAcceptance.about);
     await owner.answer(repeatedConflict.id, { choice: 0 });
     writeFileSync(alignmentOutput, agreementOutput);
