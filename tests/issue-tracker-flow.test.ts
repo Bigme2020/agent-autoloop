@@ -1,4 +1,4 @@
-// Failure modes: a split found at the final eligibility check or during recovery strands an uninstalled intent; a confirmed out-of-scope child's document blocks the parent.
+// Failure modes: a retained rewind's old object ID is missed; a split found at the final eligibility check or during recovery strands an uninstalled intent; a confirmed out-of-scope child's document blocks the parent.
 // Failure modes: operator reconciliation leaves a partial install permanently blocked or loses evidence; a design revision changes at the final pre-write check and leaves an intent that blocks realignment; a reopened unassigned terminal child allows partially installed commit recovery to alter the index or publish before scope is resolved; accepted parent scope changes are blocked before realignment or start duplicate child work; a snapshot-less frontend intent with stale screenshot evidence launches B, issues a new screenshot route, or completes a partially installed commit without approved material provenance; confirmed eligibility loss is mistaken for an access outage or replayed into new work; frontend selection can be forged or lost, or commit activity can bypass screenshot approval and actual installation; Git objects, refs or the real index are not hardened before the installed checkpoint; staged edits after an installed commit's lost writeback response are overwritten or block recovery; mixed and repeated wake-ups duplicate work or suppress unrelated questions; a completed claim loses wrapped pending timers; a pending bundle becomes unreachable after its claiming run expires while a late result remains valid; an old development answer restarts work after a newer agreement was accepted; distinct dispatches for one item lose recovery cards during an outage; a successful checked development result is rerun after a tracker outage; a failed development result is cached across hub retries; a cached receipt loses inputs merged into the same run; a claimed job loses its session or pending answers across separate outage turns and deferral; a fresh dispatch hides an agreement or development answer; batched dispatches are stranded or exceed the receipt timer limit; full receipts delay cancellation or moves of imminent timers; cached commit completions lack proof or use indirect HEAD refs.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -1127,6 +1127,8 @@ for (const recovery of [
   "legacy split",
   "reopened split",
   "ambiguous split",
+  "rewind-only split",
+  "missing reflog split",
 ] as const)
   test(`pre-install recovery rechecks ${recovery} material before moving the branch`, async () => {
     const legacy = recovery === "snapshot-less legacy";
@@ -1230,9 +1232,28 @@ for (const recovery of [
       const pending = readFileSync(intentFile, "utf8");
       const candidate = JSON.parse(pending);
       assert.equal(candidate.installState, "unattempted");
-      if (recovery === "ambiguous split") {
+      const ambiguous = ["ambiguous split", "rewind-only split", "missing reflog split"].includes(recovery);
+      if (recovery === "ambiguous split" || recovery === "rewind-only split") {
         execFileSync("git", ["update-ref", candidate.ref, candidate.commit, before], { cwd: worktree });
         execFileSync("git", ["update-ref", candidate.ref, before, candidate.commit], { cwd: worktree });
+      }
+      if (recovery === "rewind-only split" || recovery === "missing reflog split") {
+        const reflog = join(repo, ".git", "logs", candidate.ref);
+        if (recovery === "missing reflog split") rmSync(reflog);
+        else {
+          const transitions = readFileSync(reflog, "utf8").trimEnd().split("\n");
+          const rewind = transitions.at(-1) ?? "";
+          assert.deepEqual(rewind.split(" ", 2), [candidate.commit, before]);
+          writeFileSync(reflog, `${transitions.slice(0, -2).concat(rewind).join("\n")}\n`);
+          const newIds = execFileSync("git", ["reflog", "show", "--format=%H", candidate.ref], {
+            cwd: worktree,
+            encoding: "utf8",
+          })
+            .trim()
+            .split("\n");
+          assert.ok(newIds.includes(before));
+          assert.ok(!newIds.includes(candidate.commit));
+        }
       }
       rmSync(trackerDown);
       rmSync(checkAction);
@@ -1240,7 +1261,7 @@ for (const recovery of [
       const recheck = await waitCard("请核对工作项和访问权限");
       assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), before);
       assert.equal(readFileSync(join(worktree, "file"), "utf8"), "verified edit");
-      if (recovery === "ambiguous split") {
+      if (ambiguous) {
         assert.match(recheck.text, /无法确认先前的提交是否曾经安装/);
         assert.equal(readFileSync(intentFile, "utf8"), pending);
       } else if (split) {

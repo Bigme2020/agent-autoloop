@@ -46,6 +46,7 @@ import {
   classifyCommitInstallOperation,
   installReflogMessage,
   proveLocalCommitInstall,
+  readReflogTransitions,
 } from "./local-install-proof.ts";
 import { preflight, protectedWorkspace } from "./launcher-preflight.ts";
 import { publishProgress, publishRealignmentProgress, retryPendingRealignmentProgress } from "./progress.ts";
@@ -1753,21 +1754,30 @@ try {
           createHash("sha256").update(JSON.stringify(route.materials)).digest("hex") === agreement.materialSnapshot &&
           !includedChildUnavailable(fresh.materials, agreement.text) &&
           !materialsChanged(route.materials, fresh.materials, agreement.text);
+        const verifyUninstalledIntent = (intent: { head: string; commit: string }) => {
+          refTransaction(intent.head);
+          try {
+            const transitions = readReflogTransitions(result.path, pinnedRef, (...args) => {
+              const git = spawnSync("git", args, { cwd: result.path, env: gitEnv, encoding: "utf8" });
+              if (git.error || git.status !== 0 || !git.stdout.trim()) throw new Error("Unable to locate reflog");
+              return git.stdout.trim();
+            });
+            const oid = new RegExp(`^[a-f0-9]{${intent.commit.length}}$`);
+            if (
+              transitions.every((line) => {
+                const [oldId, newId] = line.split(" ", 2);
+                return oid.test(oldId) && oid.test(newId) && oldId !== intent.commit && newId !== intent.commit;
+              })
+            )
+              return;
+          } catch {
+            // Unreadable evidence cannot establish that the candidate was never installed.
+          }
+          throw new Error("Commit installation is ambiguous");
+        };
         const invalidateUninstalledIntent = () => {
           const intent = JSON.parse(readFileSync(intentPath, "utf8"));
-          refTransaction(intent.head);
-          const reflog = spawnSync("git", ["reflog", "show", "--format=%H", pinnedRef], {
-            cwd: result.path,
-            env: gitEnv,
-            encoding: "utf8",
-          });
-          if (
-            reflog.error ||
-            reflog.status !== 0 ||
-            !reflog.stdout.trim() ||
-            reflog.stdout.split(/\s+/).includes(intent.commit)
-          )
-            throw new Error("Commit installation is ambiguous");
+          verifyUninstalledIntent(intent);
           const invalidatedDir = join(stateDir, "commit-intents-invalidated");
           mkdirSync(invalidatedDir, { recursive: true, mode: 0o700 });
           renameSync(intentPath, join(invalidatedDir, `${restoredIntentKey ?? turnKey}.json`));
@@ -1899,19 +1909,7 @@ try {
               )
                 throw error;
               if (pending.head !== pinnedHead) throw new Error("Commit installation is ambiguous");
-              refTransaction(pending.head);
-              const reflog = spawnSync("git", ["reflog", "show", "--format=%H", pinnedRef], {
-                cwd: result.path,
-                env: gitEnv,
-                encoding: "utf8",
-              });
-              if (
-                reflog.error ||
-                reflog.status !== 0 ||
-                !reflog.stdout.trim() ||
-                reflog.stdout.split(/\s+/).includes(pending.commit)
-              )
-                throw new Error("Commit installation is ambiguous");
+              verifyUninstalledIntent(pending);
               rejectChangedMaterials(result);
               const invalidatedDir = join(stateDir, "commit-intents-invalidated");
               mkdirSync(invalidatedDir, { recursive: true, mode: 0o700 });

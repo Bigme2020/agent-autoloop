@@ -19,6 +19,11 @@ export function installReflogMessage(transactionId: string): string {
   return `issue-tracker install ${transactionId}`;
 }
 
+export function readReflogTransitions(cwd: string, ref: string, gitOutput: (...args: string[]) => string): string[] {
+  const path = resolve(cwd, gitOutput("rev-parse", "--git-path", `logs/${ref}`));
+  return readFileSync(path, "utf8").trimEnd().split("\n");
+}
+
 export function hasAuthorizedInstallTransition(
   transitions: string[],
   intent: { head: string; commit: string; transactionId: string },
@@ -135,8 +140,7 @@ export function proveLocalCommitInstall(input: {
       `Complete ${intent.itemId}\n\nReceipt-SHA256: ${receiptHash}`
     )
       return { kind: "none" };
-    const reflogPath = resolve(cwd, output("rev-parse", "--git-path", `logs/${intent.ref}`));
-    const transitions = readFileSync(reflogPath, "utf8").trimEnd().split("\n");
+    const transitions = readReflogTransitions(cwd, intent.ref, output);
     const matchesTransition = (line: string) => {
       const [oldRef, newRef] = line.split(" ", 3);
       return oldRef === intent.head && newRef === intent.commit;
