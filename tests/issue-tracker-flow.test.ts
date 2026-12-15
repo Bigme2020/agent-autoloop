@@ -4246,6 +4246,15 @@ test("failed checks, changed content and lost eligibility never install a commit
       const run = (args: string[]) => spawnSync(process.execPath, args, { cwd: worktree, encoding: "utf8" });
       assert.notEqual(run(command).status, 0);
       const explicit = [...command, "--resume-stopped"];
+      writeFileSync(`${marker}.reported`, "reported\n");
+      const materialPath = join(stateDir, `${digest}.materials.json`);
+      const materialBaseline = readFileSync(materialPath, "utf8");
+      writeFileSync(itemPath, JSON.stringify({ ...next, description: "changed requirements after stop" }));
+      const changed = run(explicit);
+      assert.notEqual(changed.status, 0);
+      assert.equal(readFileSync(materialPath, "utf8"), materialBaseline);
+      assert.equal(readFileSync(marker, "utf8"), saved);
+      assert.equal(readFileSync(launchLog, "utf8"), beforeLaunch);
       writeFileSync(trackerDown, "denied");
       assert.notEqual(run(explicit).status, 0);
       rmSync(trackerDown);
@@ -4254,13 +4263,54 @@ test("failed checks, changed content and lost eligibility never install a commit
       assert.equal(readFileSync(marker, "utf8"), saved);
       assert.equal(readFileSync(launchLog, "utf8"), beforeLaunch);
       writeFileSync(itemPath, JSON.stringify(next));
-      const resumed = run(explicit);
+      const parkedLauncher = join(home, "parked-launcher");
+      const parked = join(home, "parked");
+      const parkedDone = join(home, "parked-done");
+      writeFileSync(
+        parkedLauncher,
+        `#!/bin/sh\nif [ "$1" = preflight ]; then exec '${launcher}' "$@"; fi\n: > '${parked}'\nwhile [ -e '${parked}' ]; do sleep 0.1; done\n: > '${parkedDone}'\nexit 6\n`,
+        { mode: 0o700 },
+      );
+      writeFileSync(configPath, JSON.stringify({ ...config, developmentLauncher: parkedLauncher }));
+      const opener = spawn(process.execPath, explicit, { cwd: worktree, stdio: "ignore" });
+      try {
+        for (let i = 0; i < 150 && !existsSync(parked); i++) await new Promise((r) => setTimeout(r, 20));
+        assert.ok(existsSync(parked));
+        const exited = new Promise((resolve) => opener.once("exit", resolve));
+        opener.kill("SIGKILL");
+        await exited;
+        writeFileSync(configPath, JSON.stringify(config));
+        assert.notEqual(run(explicit).status, 0, "a surviving launcher still owns admission");
+        assert.equal(readFileSync(marker, "utf8"), saved);
+      } finally {
+        rmSync(parked, { force: true });
+        writeFileSync(configPath, JSON.stringify(config));
+      }
+      for (let i = 0; i < 150 && !existsSync(parkedDone); i++) await new Promise((r) => setTimeout(r, 20));
+      assert.ok(existsSync(parkedDone));
+      let resumed = run(explicit);
+      for (let i = 0; i < 10 && /database is locked/.test(resumed.stderr); i++) {
+        await new Promise((r) => setTimeout(r, 20));
+        resumed = run(explicit);
+      }
       assert.equal(resumed.status, 0, resumed.stderr);
       assert.equal(existsSync(marker), false);
+      assert.equal(existsSync(`${marker}.reported`), false);
+      assert.equal(existsSync(`${marker}.notified`), false);
+      assert.equal(existsSync(`${marker}.cancelled`), false);
       assert.equal(readFileSync(launchLog, "utf8"), `${beforeLaunch}alignment\n`);
       const resumedArgs = JSON.parse(readFileSync(piLog, "utf8").trim().split("\n").at(-1)!);
       assert.equal(resumedArgs[resumedArgs.indexOf("--session-id") + 1], alignment.entry.session);
       assert.equal(readFileSync(join(worktree, "file"), "utf8"), "candidate");
+      writeFileSync(itemPath, JSON.stringify({ ...next, ownerId: "other" }));
+      assert.notEqual(run(command).status, 0);
+      assert.ok(existsSync(marker));
+      assert.equal(
+        JSON.parse(readFileSync(cmuxState, "utf8")).calls.filter(
+          (args: string[]) => args.includes("notify") && args.some((arg) => arg.includes("已停止")),
+        ).length,
+        2,
+      );
     }
     rmSync(checkAction);
   }

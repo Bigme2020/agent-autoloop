@@ -10,11 +10,9 @@ export function installedIntentKeys(stateDirectory: string, itemId: string): str
     if (!/^[a-f0-9]{64}\.json$/.test(name)) return [];
     const intent = JSON.parse(readFileSync(join(directory, name), "utf8"));
     if (intent.itemId !== itemId || !/^[a-f0-9]{40,64}$/.test(intent.commit)) return [];
-    const installed =
-      intent.installed === intent.commit ||
-      (intent.installState === "attempted" &&
-        proveLocalCommitInstall({ cwd: intent.path, stateDirectory, intent }).kind === "installed");
-    return installed ? [name.slice(0, -5)] : [];
+    // An attempted install may have completed before its checkpoint was written.
+    // Only the original intent may resolve that uncertainty, without starting fresh work.
+    return intent.installed === intent.commit || intent.installState === "attempted" ? [name.slice(0, -5)] : [];
   });
 }
 

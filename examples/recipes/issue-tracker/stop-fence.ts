@@ -12,6 +12,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
+import { lockStopNotification } from "./stop-notification.ts";
 import { lockWorkspace } from "./workspace-lock.ts";
 
 export const stopFencePath = (stateDirectory: string, itemId: string) =>
@@ -240,15 +241,21 @@ export function finishStopAttempt(
 }
 
 // Called under the stop fence after the verified original session has exited successfully.
-export function archiveRecoveredStop(path: string, contents: string): void {
-  if (readFileSync(path, "utf8") !== contents) throw new Error("Stop fence changed during recovery");
-  const archive = `${path}.recovered-${randomUUID()}`;
-  durableMarker(archive, contents);
-  for (const suffix of [".cancelled", ".notified"]) {
-    if (existsSync(`${path}${suffix}`)) renameSync(`${path}${suffix}`, `${archive}${suffix}`);
+export function archiveRecoveredStop(stateDirectory: string, itemId: string, path: string, contents: string): void {
+  const unlock = lockStopNotification(stateDirectory, itemId);
+  if (!unlock) throw new Error("工作项停止通知仍在处理中，请稍后重试。");
+  try {
+    if (readFileSync(path, "utf8") !== contents) throw new Error("Stop fence changed during recovery");
+    const archive = `${path}.recovered-${randomUUID()}`;
+    durableMarker(archive, contents);
+    for (const suffix of [".cancelled", ".notified", ".reported"]) {
+      if (existsSync(`${path}${suffix}`)) renameSync(`${path}${suffix}`, `${archive}${suffix}`);
+    }
+    unlinkSync(path);
+    syncDirectory(path);
+  } finally {
+    unlock();
   }
-  unlinkSync(path);
-  syncDirectory(path);
 }
 
 export class StopFencePausedError extends Error {

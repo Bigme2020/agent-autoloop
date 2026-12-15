@@ -24,7 +24,15 @@ import { materialsChanged } from "./material-comparison.ts";
 import { verifyDesign } from "./design-evidence.ts";
 
 const args = process.argv.slice(2);
-const recoverStopped = args.at(-1) === "--resume-stopped";
+const recoverStopped = ["--resume-stopped", "--resume-stopped-child"].includes(args.at(-1) ?? "");
+if (args.at(-1) === "--resume-stopped") {
+  // The child owns the workspace lock until the launcher exits, even if the terminal opener dies.
+  const run = spawnSync(process.execPath, [process.argv[1], ...args.slice(0, -1), "--resume-stopped-child"], {
+    stdio: "inherit",
+  });
+  if (run.error) throw run.error;
+  process.exit(run.status ?? 1);
+}
 if (recoverStopped) args.pop();
 const [configPath, adapter, stateDir, itemId, session, sessions, phase, hash, token, window, workspace] = args;
 if (!configPath || !adapter || !stateDir || !itemId || !session || !sessions)
@@ -203,7 +211,7 @@ try {
     );
     if (verify.error || verify.status !== 0 || !existsSync(output)) {
       const quote = (value: string) => `'${value.replace(/'/g, "'\\''")}'`;
-      const reopen = `cd ${quote(process.cwd())} && ${[process.execPath, ...process.argv.slice(1)].map(quote).join(" ")}`;
+      const reopen = `cd ${quote(process.cwd())} && ${[process.execPath, ...process.argv.slice(1, recoverStopped ? -1 : undefined), ...(recoverStopped ? ["--resume-stopped"] : [])].map(quote).join(" ")}`;
       throw new Error(`工作项核对失败，请恢复连接和权限后重试。打开会话：${reopen}`);
     }
     const result = JSON.parse(readFileSync(output, "utf8"));
@@ -223,18 +231,21 @@ try {
     const context = JSON.parse(readFileSync(materialPath, "utf8"));
     const changed =
       agreementPath && (!previousMaterials || materialsChanged(previousMaterials, result.materials, agreementText));
-    const temp = `${materialPath}.${process.pid}.tmp`;
-    writeFileSync(
-      temp,
-      JSON.stringify({
-        ...context,
-        ...(changed ? { previousTracker: previousMaterials } : {}),
-        ...(recoverStopped && !agreementPath && context.tracker ? { previousTracker: context.tracker } : {}),
-        tracker: result.materials,
-      }),
-      { mode: 0o600 },
-    );
-    renameSync(temp, materialPath);
+    if (recoverStopped && (!context.tracker || materialsChanged(context.tracker, result.materials) || changed))
+      throw new Error("需求资料已变化，需要重新确认。工作项仍保持停止。");
+    if (!recoverStopped) {
+      const temp = `${materialPath}.${process.pid}.tmp`;
+      writeFileSync(
+        temp,
+        JSON.stringify({
+          ...context,
+          ...(changed ? { previousTracker: previousMaterials } : {}),
+          tracker: result.materials,
+        }),
+        { mode: 0o600 },
+      );
+      renameSync(temp, materialPath);
+    }
     if (changed) {
       if (typeof alignmentSessionId !== "string" || !alignmentSessionId) throw new Error("缺少原需求对齐会话。");
       const quote = (value: string) => `'${value.replace(/'/g, "'\\''")}'`;
@@ -248,7 +259,6 @@ try {
         alignmentSessionId,
         sessions,
       ];
-      if (recoverStopped) alignmentArgs.push("--resume-stopped");
       const reopen = `cd ${quote(process.cwd())} && ${alignmentArgs.map(quote).join(" ")}`;
       throw new Error(`需求资料已变化，请回原会话只确认受影响的部分。打开需求对齐会话：${reopen}`);
     }
@@ -310,7 +320,12 @@ try {
     });
     if (status !== 0) process.exitCode = status ?? 1;
     else if (recoverStopped && initialStop)
-      withStopFence(stateDir, itemId, (path) => archiveRecoveredStop(path, initialStop.contents), true);
+      withStopFence(
+        stateDir,
+        itemId,
+        (path) => archiveRecoveredStop(stateDir, itemId, path, initialStop.contents),
+        true,
+      );
   } finally {
     closeSync(materialFd);
   }

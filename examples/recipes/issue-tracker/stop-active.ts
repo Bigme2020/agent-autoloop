@@ -292,6 +292,9 @@ export async function stopActiveRuns(deps: StopActiveDependencies): Promise<{ st
       continue;
     }
     try {
+      if (!existsSync(fence)) continue;
+      const binding = object(JSON.parse(readFileSync(fence, "utf8")));
+      if (binding?.id !== candidate.id || binding.run !== candidate.run.id) continue;
       const notified = `${fence}.notified`;
       if (!existsSync(notified)) {
         await deps.notify(candidate.id, current.item.title);
@@ -388,6 +391,15 @@ export async function stopActiveRuns(deps: StopActiveDependencies): Promise<{ st
         continue;
       }
       try {
+        if (!existsSync(fence)) continue;
+        const current = object(JSON.parse(readFileSync(fence, "utf8")));
+        if (
+          current?.run !== marker.run ||
+          current.id !== marker.id ||
+          !existsSync(receiptPath) ||
+          readFileSync(receiptPath, "utf8") !== receipt
+        )
+          continue;
         if (!existsSync(`${fence}.notified`)) {
           await deps.notify(marker.id, marker.title);
           writeFileSync(`${fence}.notified`, "notified\n", { flag: "wx", mode: 0o600 });
