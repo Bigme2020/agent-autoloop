@@ -2525,6 +2525,10 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
       (card: { title: string; state: string }) => card.title === conflict.ask[1].title && card.state === "open",
     );
     assert.ok(scopeConflict);
+    const conflictStatePath = join(repo, ".git", "issue-tracker-workspaces", "material-conflicts", `${digest}.json`);
+    const initialQuestions = JSON.parse(readFileSync(conflictStatePath, "utf8"));
+    const initialAcceptance = initialQuestions.find(({ key }: { key: string }) => key === conflict.ask[0].key);
+    assert.match(initialAcceptance?.about, /\nissue-material-conflict:acceptance\n[0-9a-f]{32}$/);
     const alignmentArgs = JSON.parse(readFileSync(piLog, "utf8").trim().split("\n")[0]);
     const prompt = alignmentArgs[alignmentArgs.indexOf("-p") + 1];
     assert.match(prompt, /逐项列出.*来源/);
@@ -2590,6 +2594,10 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
       ).length,
       1,
     );
+    const repeatedQuestions = JSON.parse(readFileSync(conflictStatePath, "utf8"));
+    const repeatedAcceptance = repeatedQuestions.find(({ key }: { key: string }) => key === conflict.ask[0].key);
+    assert.match(repeatedAcceptance?.about, /\nissue-material-conflict:acceptance\n[0-9a-f]{32}$/);
+    assert.notEqual(repeatedAcceptance.about, initialAcceptance.about);
     await owner.answer(repeatedConflict.id, { choice: 0 });
     writeFileSync(alignmentOutput, agreementOutput);
     for (let i = 0; i < 150; i++) {

@@ -816,14 +816,17 @@ try {
     const digest = createHash("sha256").update(itemId).digest("hex");
     const materialConflictsDir = join(stateDir, "material-conflicts");
     const materialConflictsPath = join(materialConflictsDir, `${digest}.json`);
-    const previousMaterialConflicts = existsSync(materialConflictsPath)
+    const savedConflicts: unknown = existsSync(materialConflictsPath)
       ? JSON.parse(readFileSync(materialConflictsPath, "utf8"))
       : [];
-    if (
-      !Array.isArray(previousMaterialConflicts) ||
-      previousMaterialConflicts.some((key: unknown) => typeof key !== "string")
-    )
-      throw new Error("Invalid unresolved material conflicts");
+    if (!Array.isArray(savedConflicts)) throw new Error("Invalid unresolved material conflicts");
+    const previousMaterialConflicts = new Map<string, string | null>();
+    for (const question of savedConflicts) {
+      if (typeof question === "string") previousMaterialConflicts.set(question, null);
+      else if (question && typeof question.key === "string" && typeof question.about === "string")
+        previousMaterialConflicts.set(question.key, question.about);
+      else throw new Error("Invalid unresolved material conflict");
+    }
     const conflictGenerationPath = join(stateDir, `${digest}.conflict-generation`);
     const conflictGeneration = existsSync(conflictGenerationPath)
       ? Number(readFileSync(conflictGenerationPath, "utf8"))
@@ -843,7 +846,7 @@ try {
           if (!route) return true;
           return !(
             (route.conflictGeneration ?? 0) !== conflictGeneration ||
-            previousMaterialConflicts.length > 0 ||
+            previousMaterialConflicts.size > 0 ||
             ((route.kind === "development" || route.kind === "screenshot") &&
               currentAgreement &&
               currentAgreement !== route.hash) ||
@@ -1223,7 +1226,7 @@ try {
               skill: selectedAnswer?.choice === 1 ? route.frontendSkill : config.developmentSkill,
             })
           : (route.binding ?? { mode: "logic", skill: config.developmentSkill });
-      if (previousMaterialConflicts.length > 0)
+      if (previousMaterialConflicts.size > 0)
         throw new Error("Material conflicts require adjudication before development");
       if ((route.conflictGeneration ?? 0) !== conflictGeneration && !installedProof)
         throw new Error("Agreement predates material conflict adjudication");
@@ -2200,35 +2203,45 @@ try {
       } else {
         const receipt = parsed.receipt ?? {};
         const asks = Array.isArray(receipt.ask) ? receipt.ask : [];
-        const answeredMaterialConflicts = new Set(
-          recovered.context.answers.flatMap(
-            (answer: { about?: unknown; choice?: unknown; options?: unknown; text?: unknown }) => {
-              if (typeof answer.about !== "string") return [];
-              const match = /\n(issue-material-conflict:[^\n]+)$/.exec(answer.about);
-              if (!match) return [];
-              const discussion =
-                Array.isArray(answer.options) &&
-                answer.options.at(-1) === "继续讨论" &&
-                answer.choice === answer.options.length - 1;
-              return discussion ? [] : [match[1]];
-            },
-          ),
-        );
-        const unresolvedMaterialConflicts = [
-          ...new Set([
-            ...previousMaterialConflicts.filter((key: string) => !answeredMaterialConflicts.has(key)),
-            ...asks.flatMap((ask: unknown) =>
-              !!ask &&
-              typeof ask === "object" &&
-              "key" in ask &&
-              typeof ask.key === "string" &&
-              ask.key.startsWith("issue-material-conflict:")
-                ? [ask.key]
-                : [],
-            ),
-          ]),
-        ];
-        const hasUnresolvedMaterialConflict = unresolvedMaterialConflicts.length > 0;
+        const unresolvedMaterialConflicts = new Map(previousMaterialConflicts);
+        for (const answer of recovered.context.answers) {
+          if (typeof answer.about !== "string") continue;
+          const match =
+            /^(issue-tracker-dispatch:[a-f0-9]{64})\n(issue-material-conflict:[^\n]+)(?:\n[0-9a-f]{32})?$/.exec(
+              answer.about,
+            );
+          if (!match) continue;
+          const [, dispatch, key] = match;
+          const expected = previousMaterialConflicts.get(key);
+          if (
+            expected !== answer.about &&
+            !(expected === null && recovered.references.includes(dispatch) && answer.about.endsWith(`\n${key}`))
+          )
+            continue;
+          if (
+            !Array.isArray(answer.options) ||
+            !Number.isInteger(answer.choice) ||
+            answer.choice < 0 ||
+            answer.choice >= answer.options.length
+          )
+            continue;
+          if (answer.options[answer.choice] === "继续讨论") unresolvedMaterialConflicts.set(key, "");
+          else unresolvedMaterialConflicts.delete(key);
+        }
+        const newQuestions = new Map<string, string>();
+        for (const ask of asks) {
+          if (typeof ask?.key !== "string" || !ask.key.startsWith("issue-material-conflict:")) continue;
+          const key = ask.key;
+          const pendingAbout = unresolvedMaterialConflicts.get(key);
+          const about =
+            newQuestions.get(key) ??
+            (pendingAbout === null
+              ? `${reference}\n${key}`
+              : pendingAbout || `${reference}\n${key}\n${randomBytes(16).toString("hex")}`);
+          newQuestions.set(key, about);
+          if (pendingAbout !== null) unresolvedMaterialConflicts.set(key, about);
+        }
+        const hasUnresolvedMaterialConflict = unresolvedMaterialConflicts.size > 0;
         const normalized = asks
           .filter(
             (ask: unknown) =>
@@ -2284,20 +2297,25 @@ try {
                   }
                 : {}),
               about:
-                typeof entry.key === "string" && entry.key.startsWith("issue-material-conflict:")
-                  ? `${reference}\n${entry.key}`
-                  : `${reference}\n核对资料后继续需求对齐。`,
+                (typeof entry.key === "string" && newQuestions.get(entry.key)) ||
+                `${reference}\n核对资料后继续需求对齐。`,
             };
           });
         mkdirSync(materialConflictsDir, { recursive: true, mode: 0o700 });
-        if (unresolvedMaterialConflicts.length) {
-          if (unresolvedMaterialConflicts.some((key) => !previousMaterialConflicts.includes(key))) {
+        if (hasUnresolvedMaterialConflict) {
+          if ([...unresolvedMaterialConflicts.keys()].some((key) => !previousMaterialConflicts.has(key))) {
             const generationTemp = `${conflictGenerationPath}.${process.pid}.tmp`;
             writeFileSync(generationTemp, String(conflictGeneration + 1), { mode: 0o600 });
             renameSync(generationTemp, conflictGenerationPath);
           }
           const temporary = `${materialConflictsPath}.${process.pid}.tmp`;
-          writeFileSync(temporary, JSON.stringify(unresolvedMaterialConflicts), { mode: 0o600 });
+          writeFileSync(
+            temporary,
+            JSON.stringify(
+              [...unresolvedMaterialConflicts].map(([key, about]) => (about === null ? key : { key, about })),
+            ),
+            { mode: 0o600 },
+          );
           renameSync(temporary, materialConflictsPath);
         } else {
           rmSync(materialConflictsPath, { force: true });
