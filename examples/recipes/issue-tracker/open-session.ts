@@ -10,20 +10,27 @@ import {
   renameSync,
   rmSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { lockWorkspace } from "./workspace-lock.ts";
 import { preflight, protectedWorkspace } from "./launcher-preflight.ts";
-import { stopWorkspace } from "./cmux.ts";
-import { stopFencePending, withStopFence } from "./stop-fence.ts";
+import { alignmentSession, stopWorkspace } from "./cmux.ts";
+import { stopFencePath, stopFencePending, withStopFence } from "./stop-fence.ts";
+import { issueResumeChallenge, resumeGeneration } from "./stopped-resume.ts";
+import { resumeDispatch } from "./resume.ts";
+import { prepareWorkspace, workspaceStateDir } from "./workspace.ts";
+import { installedIntentKeys } from "./local-install-proof.ts";
 import { conflictAgreementCurrent, conflictSnapshotForAgreement } from "./conflict-freshness.ts";
 import { includedChildUnavailable, materialsChanged, unresolvedScopeExpansion } from "./material-comparison.ts";
 import { verifyDesign } from "./design-evidence.ts";
 
-const [configPath, adapter, stateDir, itemId, session, sessions, phase, hash, token, window, workspace] =
-  process.argv.slice(2);
+const args = process.argv.slice(2);
+const requestChallenge = args.at(-1) === "--resume-challenge" || args.at(-1) === "--resume-stopped";
+if (requestChallenge) args.pop();
+const [configPath, adapter, stateDir, itemId, session, sessions, phase, hash, token, window, workspace] = args;
 if (!configPath || !adapter || !stateDir || !itemId || !session || !sessions)
   throw new Error("Missing session details");
 const config = JSON.parse(readFileSync(configPath, "utf8"));
@@ -43,16 +50,17 @@ if (
 const unlock = lockWorkspace(stateDir, `alignment:${itemId}`);
 try {
   const digest = createHash("sha256").update(itemId).digest("hex");
-  const stopped = join(stateDir, `${digest}.stopped.json`);
+  const stopped = stopFencePath(stateDir, itemId);
   const readStop = () => {
     if (!existsSync(stopped)) return undefined;
-    const value: unknown = JSON.parse(readFileSync(stopped, "utf8"));
+    const contents = readFileSync(stopped, "utf8");
+    const value: unknown = JSON.parse(contents);
     if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid stop fence");
     const saved = value as Record<string, unknown>;
     if (typeof saved.title !== "string") throw new Error("Invalid stop fence");
     if (saved.id !== undefined && saved.id !== itemId) throw new Error("Conflicting stop fence");
     if (saved.run !== undefined && !Number.isSafeInteger(saved.run)) throw new Error("Invalid stop fence");
-    return { title: saved.title, id: saved.id, pending: stopFencePending(saved) };
+    return { title: saved.title, id: saved.id, pending: stopFencePending(saved), attempt: saved.attempt, contents };
   };
   const rejectStop = (saved: NonNullable<ReturnType<typeof readStop>>) => {
     if (saved.pending) throw new Error("工作项停止请求待确认，请稍后重试。");
@@ -60,7 +68,34 @@ try {
     throw new Error("工作项已停止，已有改动和会话已保留。");
   };
   const initialStop = readStop();
-  if (initialStop) rejectStop(initialStop);
+  if (installedIntentKeys(stateDir, itemId).length) throw new Error("工作项已本地交付，新增范围请另开工作项。");
+  if (args.length !== 6 && args.length !== 11) throw new Error("Invalid session details");
+  if (initialStop && !requestChallenge) rejectStop(initialStop);
+  if (requestChallenge) {
+    if (!initialStop || initialStop.id !== itemId || initialStop.pending || initialStop.attempt !== undefined)
+      throw new Error("缺少已确认且与工作项匹配的停止记录。");
+    if (realpathSync(stateDir) !== realpathSync(workspaceStateDir(config.repo)))
+      throw new Error("工作项状态目录不匹配。");
+    const alignment = JSON.parse(readFileSync(join(stateDir, `${digest}.alignment.json`), "utf8"));
+    if (
+      alignment.entry?.session !== alignmentSession(itemId) ||
+      (phase === undefined && session !== alignment.entry.session) ||
+      realpathSync(alignment.path) !== realpathSync(process.cwd()) ||
+      realpathSync(prepareWorkspace(config.repo, itemId, initialStop.title, true)) !== realpathSync(process.cwd())
+    )
+      throw new Error("原工作区或会话不匹配。");
+    const context = JSON.parse(readFileSync(join(stateDir, `${digest}.materials.json`), "utf8"));
+    const saved = resumeDispatch(context, join(stateDir, "dispatches"));
+    const event = saved.context.events.find(
+      (entry: { source: string; type: string }) => entry.source === "issue-tracker" && entry.type === "issue.ready",
+    );
+    if (!event || JSON.parse(event.detail).id !== itemId) throw new Error("原派单记录不匹配。");
+    const challenge = issueResumeChallenge(stateDir, itemId, saved.reference);
+    if (!challenge) throw new Error("停止记录已变化，请重新核对。");
+    writeSync(1, `${challenge}\n`);
+    unlock();
+    process.exit(0);
+  }
   let agreementPath: string | undefined;
   let developmentSkill = config.developmentSkill;
   let previousMaterials: Parameters<typeof materialsChanged>[0] | undefined;
@@ -92,6 +127,7 @@ try {
       route.hash !== hash ||
       readFileSync(join(stateDir, `${digest}.agreement-current.json`), "utf8") !== hash ||
       !["agreement", "development"].includes(route.kind) ||
+      route.generation !== resumeGeneration(stateDir, itemId) ||
       route.session !== session ||
       entry.session !== session ||
       entry.window !== window ||
@@ -151,6 +187,7 @@ try {
   };
   delete env.ISSUE_TRACKER_SOURCE_KEY_FILE;
   delete env.ISSUE_TRACKER_PROGRESS_INPUT;
+  delete env.ISSUE_TRACKER_EXISTING_WORKTREE;
   const materialPath = join(stateDir, `${createHash("sha256").update(itemId).digest("hex")}.materials.json`);
   const dir = mkdtempSync(join(tmpdir(), "issue-manual-verify-"));
   try {
@@ -187,7 +224,7 @@ try {
     );
     if (verify.error || verify.status !== 0 || !existsSync(output)) {
       const quote = (value: string) => `'${value.replace(/'/g, "'\\''")}'`;
-      const reopen = `cd ${quote(process.cwd())} && ${[process.execPath, ...process.argv.slice(1)].map(quote).join(" ")}`;
+      const reopen = `cd ${quote(process.cwd())} && ${process.argv.slice(1).map(quote).join(" ")}`;
       throw new Error(`工作项核对失败，请恢复连接和权限后重试。打开会话：${reopen}`);
     }
     const result = JSON.parse(readFileSync(output, "utf8"));
@@ -225,7 +262,17 @@ try {
     if (changed) {
       if (typeof alignmentSessionId !== "string" || !alignmentSessionId) throw new Error("缺少原需求对齐会话。");
       const quote = (value: string) => `'${value.replace(/'/g, "'\\''")}'`;
-      const reopen = `cd ${quote(process.cwd())} && ${[process.execPath, process.argv[1], configPath, adapter, stateDir, itemId, alignmentSessionId, sessions].map(quote).join(" ")}`;
+      const alignmentArgs = [
+        process.execPath,
+        process.argv[1],
+        configPath,
+        adapter,
+        stateDir,
+        itemId,
+        alignmentSessionId,
+        sessions,
+      ];
+      const reopen = `cd ${quote(process.cwd())} && ${alignmentArgs.map(quote).join(" ")}`;
       throw new Error(`需求资料已变化，请回原会话只确认受影响的部分。打开需求对齐会话：${reopen}`);
     }
   } finally {

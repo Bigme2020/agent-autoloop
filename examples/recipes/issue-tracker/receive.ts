@@ -24,6 +24,7 @@ export async function receive(
   config: Config,
   tracker: Tracker,
   dependencies?: Parameters<typeof assessRequirements>[2],
+  existingOnly = false,
 ) {
   const event = context.events.filter((entry) => entry.source === "issue-tracker" && entry.type === "issue.ready");
   if (event.length !== 1) throw new Error("Missing claimed work item");
@@ -217,7 +218,7 @@ export async function receive(
     throw new Error("Tracker tree changed");
   const unlock = lockWorkspace(stateDir, item.id);
   try {
-    const path = prepareWorkspace(config.repo, item.id, item.title);
+    const path = prepareWorkspace(config.repo, item.id, item.title, existingOnly);
     const install = existsSync(join(path, "pnpm-lock.yaml"))
       ? ["pnpm", "install", "--frozen-lockfile", "--ignore-scripts"]
       : existsSync(join(path, "yarn.lock"))
@@ -226,7 +227,7 @@ export async function receive(
           ? ["npm", "ci", "--ignore-scripts"]
           : null;
     const restored = join(stateDir, `${createHash("sha256").update(item.id).digest("hex")}.restored`);
-    if (install && !existsSync(restored)) {
+    if (!existingOnly && install && !existsSync(restored)) {
       if (
         execFileSync("git", ["status", "--porcelain", "--untracked-files=all"], { cwd: path, encoding: "utf8" }).trim()
       )

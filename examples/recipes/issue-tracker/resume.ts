@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { durableMarker } from "./stop-fence.ts";
 
 type Event = { id: string; source: string; type: string; detail: string };
 type Context = { events: Event[]; answers: { about?: unknown }[] };
@@ -17,9 +18,7 @@ export function resumeDispatch<T extends Context>(
     const text = JSON.stringify(events[0]);
     const key = digest(text);
     const path = join(directory, `${key}.json`);
-    const tmp = `${path}.${process.pid}.tmp`;
-    writeFileSync(tmp, text, { mode: 0o600 });
-    renameSync(tmp, path);
+    durableMarker(path, text);
     const reference = prefix + key;
     return { context, reference, references: [reference] };
   }

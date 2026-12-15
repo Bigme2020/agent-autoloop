@@ -19,6 +19,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { readMessage, repairPrompt, resultFrom } from "../../../worker/contract.ts";
 import {
   alignmentEntry,
@@ -29,10 +30,20 @@ import {
   stopWorkspace,
 } from "./cmux.ts";
 import { resumeDispatch } from "./resume.ts";
-import { workspaceStateDir } from "./workspace.ts";
+import { prepareWorkspace, workspaceStateDir } from "./workspace.ts";
+import {
+  resumeEventId,
+  resumeGeneration,
+  resumeGenerationPath,
+  resumeSubject,
+  stoppedResume,
+  validChallenge,
+} from "./stopped-resume.ts";
 import { lockWorkspace } from "./workspace-lock.ts";
 import {
+  archiveRecoveredStop,
   clearStopFenceRef,
+  durableMarker,
   readStopFencePending,
   registerStopFenceRef,
   StopFencePausedError,
@@ -50,6 +61,7 @@ import { prepareRefTransaction } from "./ref-transaction.ts";
 import { cleanupOwnedIndex } from "./index-lock.ts";
 import {
   classifyCommitInstallOperation,
+  installedIntentKeys,
   installReflogMessage,
   proveLocalCommitInstall,
   readReflogTransitions,
@@ -107,24 +119,37 @@ const restoreRecoveredTimers = (recovered: unknown, timers: PendingTimer[]) => {
 let pendingDirectory = "";
 let continuationIndex = "";
 let currentTurn = "";
-const storePending = (token: string, data: unknown): PendingTimer => {
+const storePending = (token: string, data: object): PendingTimer => {
   mkdirSync(pendingDirectory, { recursive: true, mode: 0o700 });
   const path = join(pendingDirectory, `${token}.json`);
-  const temporary = `${path}.${process.pid}.tmp`;
-  writeFileSync(temporary, JSON.stringify(data), { mode: 0o600 });
-  renameSync(temporary, path);
+  durableMarker(path, data);
   const key = `issue-pending:${token}`;
   return { key, about: key, at: new Date().toISOString(), once: true };
 };
-const withPendingTimer = (text: string) => {
+const withPendingTimer = (text: string, cached = false) => {
   if (!pendingTimers.size && !pendingOperations.length) return text;
   const parsed = readMessage(text);
   if (parsed.outcome === "failed") return text;
-  const later = [...pendingOperations, ...(Array.isArray(parsed.receipt?.later) ? parsed.receipt.later : [])];
-  const other = later.slice();
-  if (other.some((item: { key?: string }) => item.key && pendingTimers.has(item.key)))
-    throw new Error("Pending dispatch timer conflicts with receipt");
-  let timers: PendingTimer[] = [...pendingTimers.values()].map((timer) => ({ ...timer, once: true }));
+  const summary = parsed.outcome === "nothing" ? `没事可做：${parsed.summary}` : parsed.summary;
+  const later = Array.isArray(parsed.receipt?.later) ? parsed.receipt.later : [];
+  const other = [...pendingOperations, ...later];
+  const included = new Set<string>();
+  for (const item of other) {
+    const timer = pendingTimers.get(item.key);
+    if (!timer) continue;
+    if (
+      !cached ||
+      pendingOperations.includes(item) ||
+      included.has(timer.key) ||
+      !isDeepStrictEqual(item, { ...timer, once: true })
+    )
+      throw new Error("Pending dispatch timer conflicts with receipt");
+    included.add(timer.key);
+  }
+  const timers: PendingTimer[] = [...pendingTimers.values()]
+    .filter((timer) => !included.has(timer.key))
+    .map((timer) => ({ ...timer, once: true }));
+  if (!timers.length && !pendingOperations.length) return text;
   if (timers.length > 10 - other.length) {
     if (other.length >= 10) {
       if (other.length !== 10) throw new Error("Too many pending timer operations");
@@ -147,7 +172,7 @@ const withPendingTimer = (text: string) => {
           )
             throw new Error("Pending dispatch continuation changed");
         }
-        const output = `${parsed.summary}\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ...parsed.receipt, later: other }).replace(/`/g, "\\u0060")}\n\`\`\`\n`;
+        const output = `${summary}\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ...parsed.receipt, later: other }).replace(/`/g, "\\u0060")}\n\`\`\`\n`;
         if (resultFrom(readMessage(output), {}).problem) throw new Error("Invalid pending dispatch receipt");
         return output;
       }
@@ -161,7 +186,7 @@ const withPendingTimer = (text: string) => {
         key: `issue-pending-card:${token}`,
         once: true,
       };
-      const output = `${parsed.summary}\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ...parsed.receipt, ask: [...asks, ask], later: other }).replace(/`/g, "\\u0060")}\n\`\`\`\n`;
+      const output = `${summary}\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ...parsed.receipt, ask: [...asks, ask], later: other }).replace(/`/g, "\\u0060")}\n\`\`\`\n`;
       if (resultFrom(readMessage(output), {}).problem) throw new Error("Invalid pending dispatch receipt");
       return output;
     } else {
@@ -174,11 +199,12 @@ const withPendingTimer = (text: string) => {
       timers.push(relay);
     }
   }
-  const output = `${parsed.summary}\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ...parsed.receipt, later: [...other, ...timers] }).replace(/`/g, "\\u0060")}\n\`\`\`\n`;
+  const output = `${summary}\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ...parsed.receipt, later: [...other, ...timers] }).replace(/`/g, "\\u0060")}\n\`\`\`\n`;
   if (resultFrom(readMessage(output), {}).problem) throw new Error("Invalid pending dispatch receipt");
   return output;
 };
 let continuation: { answers: unknown[]; reference: string; stateDir: string; intentKey?: string } | undefined;
+let resumeRetry = false;
 const cmux = process.env.ISSUE_TRACKER_CMUX ?? "cmux";
 try {
   const output = join(dir, "result.json");
@@ -188,6 +214,25 @@ try {
   if (!contextPath) throw new Error("Missing receiver context");
   const stateDir = workspaceStateDir(process.cwd());
   const original = JSON.parse(readFileSync(contextPath, "utf8"));
+  if (
+    process.argv.at(-1) !== "--resume-receiver-child" &&
+    original.events.some(
+      (event: { source?: unknown; type?: unknown }) =>
+        event.source === "issue-tracker" && event.type === "issue.resume",
+    )
+  ) {
+    // The lock-owning receiver survives an opener crash while remaining in the worker's process group.
+    const child = spawnSync(
+      process.execPath,
+      [...process.execArgv, ...process.argv.slice(1), "--resume-receiver-child"],
+      {
+        stdio: "inherit",
+      },
+    );
+    if (child.error) throw child.error;
+    rmSync(dir, { recursive: true, force: true });
+    process.exit(child.status ?? 1);
+  }
   const run = process.env.AGENT_AUTOLOOP_RUN;
   if (run !== undefined && (!/^[1-9][0-9]*$/.test(run) || !Number.isSafeInteger(Number(run))))
     throw new Error("Invalid run identity");
@@ -225,7 +270,8 @@ try {
     const turnsDir = join(stateDir, "turns");
     mkdirSync(turnsDir, { recursive: true, mode: 0o700 });
     const path = join(turnsDir, `${run}.json`);
-    if (existsSync(path)) {
+    const exists = existsSync(path);
+    if (exists) {
       const saved = JSON.parse(readFileSync(path, "utf8"));
       if (
         typeof saved.key !== "string" ||
@@ -240,9 +286,16 @@ try {
         throw new Error("Invalid run checkpoint");
       checkpoint = saved;
     } else {
-      const temporary = `${path}.${process.pid}.tmp`;
-      writeFileSync(temporary, JSON.stringify(selected), { mode: 0o600 });
-      renameSync(temporary, path);
+      durableMarker(path, selected);
+    }
+    // A previous process may have stopped just after renaming the checkpoint.
+    for (const entry of exists ? [path, turnsDir, stateDir] : [stateDir]) {
+      const fd = openSync(entry, "r");
+      try {
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
     }
   }
   if (checkpoint.pending) unlockPending = lockWorkspace(stateDir, `pending:${checkpoint.pending}`);
@@ -255,10 +308,21 @@ try {
   pendingDirectory = pendingDir;
   const trackerDispatch = (event: { source?: unknown; type?: unknown }) =>
     event.source === "issue-tracker" && event.type === "issue.ready";
+  const renewPendingTimer = (timer: PendingTimer) =>
+    addPendingTimer({
+      ...timer,
+      key: `issue-pending:${createHash("sha256").update(`${turnKey}:${timer.key}`).digest("hex")}`,
+    });
+  const firedDispatchTimers = new Map<string, PendingTimer>();
   const deferDispatch = (event: Parameters<typeof resumeDispatch>[0]["events"][number]) => {
     const saved = resumeDispatch({ events: [event], answers: [] }, dispatchDir);
-    const token = createHash("sha256").update(saved.reference).digest("hex");
-    addPendingTimer(storePending(token, { reference: saved.reference }));
+    const fired = firedDispatchTimers.get(saved.reference);
+    // Renew the one-shot key while keeping the original durable dispatch reference.
+    if (fired) renewPendingTimer(fired);
+    else {
+      const token = createHash("sha256").update(saved.reference).digest("hex");
+      addPendingTimer(storePending(token, { reference: saved.reference }));
+    }
     return saved.reference;
   };
   let dispatchPresent = original.events.some(trackerDispatch);
@@ -268,7 +332,11 @@ try {
     answers: original.answers.map((answer: { card: number }) => answer.card),
     timers: (original.timers ?? []).map((timer: { key: string }) => timer.key),
   };
-  const saveInventory = () => {
+  const saveInventory = (durable = false) => {
+    if (durable) {
+      durableMarker(inventoryPath, inventory);
+      return;
+    }
     const temporary = `${inventoryPath}.${process.pid}.tmp`;
     writeFileSync(temporary, JSON.stringify(inventory), { mode: 0o600 });
     renameSync(temporary, inventoryPath);
@@ -322,10 +390,7 @@ try {
         if (!handled.timers.includes(timer.key)) {
           if (!/^issue-pending:[a-f0-9]{64}$/.test(timer.key) || !/^issue-pending:[a-f0-9]{64}$/.test(timer.about))
             stopForInventory("cannot defer cached receipt timer");
-          addPendingTimer({
-            ...timer,
-            key: `issue-pending:${createHash("sha256").update(`${turnKey}:${timer.key}`).digest("hex")}`,
-          });
+          renewPendingTimer(timer);
         }
       }
     } catch {
@@ -477,10 +542,7 @@ try {
       continue;
     }
     if (dispatchPresent) {
-      addPendingTimer({
-        ...timer,
-        key: `issue-pending:${createHash("sha256").update(`${turnKey}:${timer.key}`).digest("hex")}`,
-      });
+      renewPendingTimer(timer);
       continue;
     }
     if (
@@ -514,6 +576,7 @@ try {
         original.answers.push(saved.answer);
     } else {
       const restored = resumeDispatch({ ...original, events: [], answers: [{ about: saved.reference }] }, dispatchDir);
+      firedDispatchTimers.set(saved.reference, timer);
       original.events.push(...restored.context.events);
     }
     dispatchPresent = true;
@@ -598,6 +661,31 @@ try {
     }
     return alignmentSession(`development:${itemId}:${hash}`);
   };
+  const resumeEvents = original.events.filter(
+    (event: { source?: unknown; type?: unknown }) => event.source === "issue-tracker" && event.type === "issue.resume",
+  );
+  let explicitResume: ReturnType<typeof stoppedResume>;
+  for (const event of resumeEvents) {
+    let request;
+    try {
+      request = JSON.parse(event.detail);
+    } catch {
+      continue;
+    }
+    if (
+      typeof request?.id === "string" &&
+      validChallenge(request.challenge) &&
+      event.subject === resumeSubject(request.id) &&
+      event.id === resumeEventId(request.id, request.challenge)
+    ) {
+      const binding = stoppedResume(stateDir, request.id);
+      if (binding?.challenge === request.challenge) {
+        explicitResume = binding;
+        resumeRetry = true;
+        break;
+      }
+    }
+  }
   const routeFor = (
     answer: { about?: unknown; title?: unknown; options?: unknown; choice?: unknown },
     itemId: string,
@@ -612,6 +700,7 @@ try {
     if (
       route.reference !== match[1] ||
       route.itemId !== itemId ||
+      (!includeDiscussion && route.generation !== resumeGeneration(stateDir, itemId)) ||
       typeof route.hash !== "string" ||
       !/^[a-f0-9]{64}$/.test(route.hash) ||
       (route.session !== developmentSessionFor(itemId, route.hash) &&
@@ -626,6 +715,10 @@ try {
             (!route.binding && route.frontendSkill && answer.choice === 1) ||
             (includeDiscussion && answer.choice === 1))) ||
         route.kind === "development" ||
+        (route.kind === "realign" &&
+          includeDiscussion &&
+          (Number.isSafeInteger(answer.choice) ||
+            (typeof route.conflictAbout === "string" && answer.choice === null))) ||
         (route.kind === "screenshot" && (answer.choice === 0 || answer.choice === 1))
       )
     )
@@ -737,6 +830,18 @@ try {
       };
     }
   }
+  if (
+    resumeEvents.length &&
+    !explicitResume &&
+    !recoveryContext.events.some(trackerDispatch) &&
+    !recoveryContext.answers.length
+  )
+    throw new Error("Resume request expired");
+  if (explicitResume && !earlyIntent) {
+    for (const event of recoveryContext.events.filter(trackerDispatch)) deferDispatch(event);
+    const saved = resumeDispatch({ events: [], answers: [{ about: explicitResume.reference }] }, dispatchDir);
+    recoveryContext = { ...recoveryContext, events: saved.context.events, answers: [] };
+  }
   const recovered = resumeDispatch(recoveryContext, dispatchDir);
   if (earlyIntent && recovered.reference !== earlyIntent.reference) throw new Error("Commit intent route changed");
   reference = recovered.reference;
@@ -837,7 +942,23 @@ try {
       true,
     );
   }
+  let resuming: ReturnType<typeof stoppedResume>;
   if (existsSync(stoppedPath)) {
+    const binding = stoppedResume(stateDir, stoppedItem);
+    if (
+      !earlyIntent &&
+      binding?.reference === reference &&
+      (explicitResume?.challenge === binding.challenge ||
+        (resumeGeneration(stateDir, stoppedItem) === binding.challenge &&
+          recovered.context.answers.some(
+            (answer: { about?: unknown }) => routeFor(answer, stoppedItem, true)?.generation === binding.challenge,
+          )))
+    ) {
+      resuming = binding;
+      resumeRetry = true;
+    }
+  }
+  if (existsSync(stoppedPath) && !resuming) {
     const saved = JSON.parse(readFileSync(stoppedPath, "utf8"));
     if (!saved || typeof saved !== "object" || saved.id !== stoppedItem || typeof saved.title !== "string")
       throw new Error("Invalid stop fence");
@@ -927,6 +1048,11 @@ try {
     }
     throw new Error("Work item no longer eligible");
   }
+  const rejectDelivered = () => {
+    const delivered = installedIntentKeys(stateDir, stoppedItem);
+    if (delivered.length && !delivered.includes(intentKey)) throw new Error("Work item already delivered");
+  };
+  rejectDelivered();
   continuationIndex = join(
     stateDir,
     "continuations",
@@ -991,15 +1117,29 @@ try {
         );
       }
     }
-    const cachedReceipt = withPendingTimer(readFileSync(receiptPath, "utf8"));
+    const cachedReceipt = withPendingTimer(readFileSync(receiptPath, "utf8"), true);
+    if (pendingTimers.size) {
+      // Persist directory entries created by the replay before returning its wake-up receipt.
+      for (const path of [stateDir, dirname(stateDir)]) {
+        const fd = openSync(path, "r");
+        try {
+          fsyncSync(fd);
+        } finally {
+          closeSync(fd);
+        }
+      }
+    }
     withStopFence(
       stateDir,
       stoppedItem,
       (path) => {
-        if (existsSync(path)) {
+        if (existsSync(path) && !resuming) {
           stoppedTitle = JSON.parse(readFileSync(path, "utf8")).title;
           throw new Error("Work item no longer eligible");
         }
+        if (resuming && stoppedResume(stateDir, stoppedItem)?.challenge !== resuming.challenge)
+          throw new Error("Stop fence changed during recovery");
+        rejectDelivered();
         process.stdout.write(cachedReceipt);
       },
       true,
@@ -1031,9 +1171,13 @@ try {
     const itemId: string = detail.id;
     unlock = lockWorkspace(stateDir, `alignment:${itemId}`);
     if (existsSync(stoppedPath)) {
-      stoppedTitle = JSON.parse(readFileSync(stoppedPath, "utf8")).title;
-      throw new Error("Work item no longer eligible");
-    }
+      if (resuming && stoppedResume(stateDir, itemId)?.challenge !== resuming.challenge)
+        throw new Error("Stop fence changed during recovery");
+      if (!resuming) {
+        stoppedTitle = JSON.parse(readFileSync(stoppedPath, "utf8")).title;
+        throw new Error("Work item no longer eligible");
+      }
+    } else if (resuming) throw new Error("Stop fence changed during recovery");
     const digest = createHash("sha256").update(itemId).digest("hex");
     const materialConflictsDir = join(stateDir, "material-conflicts");
     const materialConflictsPath = join(materialConflictsDir, `${digest}.json`);
@@ -1188,6 +1332,15 @@ try {
     };
     const currentAgreementPath = join(stateDir, `${digest}.agreement-current.json`);
     const currentAgreement = existsSync(currentAgreementPath) ? readFileSync(currentAgreementPath, "utf8") : undefined;
+    rejectDelivered();
+    const generation = resuming?.challenge ?? resumeGeneration(stateDir, itemId);
+    if (explicitResume && resuming && resumeGeneration(stateDir, itemId) === generation) {
+      const prior = join(stateDir, `${digest}.resume-receipt`);
+      if (existsSync(prior)) {
+        const saved = JSON.parse(readFileSync(prior, "utf8"));
+        if (saved.generation === generation) throw new Error("Resume request already handled");
+      }
+    }
     const replay = restoredIntentKey || existsSync(join(stateDir, "commit-intents", `${turnKey}.json`));
     if (!replay) {
       const answers = recovered.context.answers.filter(
@@ -1198,8 +1351,9 @@ try {
           const route = routeFor(answer, itemId, true);
           if (!route) return true;
           return !(
+            route.generation !== generation ||
             (route.conflictGeneration ?? 0) !== conflictGeneration ||
-            previousMaterialConflicts.size > 0 ||
+            (route.kind !== "realign" && previousMaterialConflicts.size > 0) ||
             ((route.kind === "development" || route.kind === "screenshot") &&
               currentAgreement &&
               currentAgreement !== route.hash) ||
@@ -1286,6 +1440,8 @@ try {
     };
     delete env.ISSUE_TRACKER_SOURCE_KEY_FILE;
     delete env.ISSUE_TRACKER_PROGRESS_INPUT;
+    delete env.ISSUE_TRACKER_EXISTING_WORKTREE;
+    if (resuming) env.ISSUE_TRACKER_EXISTING_WORKTREE = "1";
     const pi = process.env.ISSUE_TRACKER_PI ?? "pi";
     const verify = (extraEnv: NodeJS.ProcessEnv = {}) =>
       spawnSync(
@@ -1380,9 +1536,16 @@ try {
       }
       if (reopened) saveMaterialConflicts(previousMaterialConflicts, true);
     }
-    const currentConflictAnswer = (answer: { about?: unknown; title?: unknown; options?: unknown }) => {
-      const key = conflictKey(answer.about);
-      if (!key || typeof answer.about !== "string" || previousMaterialConflicts.get(key) !== answer.about) return false;
+    const conflictAnswerAbout = (answer: Parameters<typeof routeFor>[0]) => {
+      const recoveryRoute = routeFor(answer, itemId, true);
+      return recoveryRoute?.kind === "realign" && recoveryRoute.generation === generation
+        ? recoveryRoute.conflictAbout
+        : answer.about;
+    };
+    const currentConflictAnswer = (answer: Parameters<typeof routeFor>[0]) => {
+      const about = conflictAnswerAbout(answer);
+      const key = conflictKey(about);
+      if (!key || previousMaterialConflicts.get(key) !== about) return false;
       const question = questions.get(key);
       return question?.title === answer.title && JSON.stringify(question?.options) === JSON.stringify(answer.options);
     };
@@ -1489,14 +1652,28 @@ try {
     const protectedPaths = protectedWorkspace(result.path, stateDir);
     mkdirSync(sessions, { recursive: true, mode: 0o700 });
     openCommand = commandFor(result.path);
-    const entry = alignmentEntry({
-      command: cmux,
-      stateDir,
-      itemId: result.item.id,
-      title: result.item.title,
-      cwd: result.path,
-      openCommand,
-    });
+    const existingAlignment = resuming && JSON.parse(readFileSync(sessionState, "utf8"));
+    if (
+      resuming &&
+      (!existingAlignment ||
+        existingAlignment.entry?.session !== session ||
+        ![existingAlignment.entry.window, existingAlignment.entry.workspace, existingAlignment.entry.surface].every(
+          (part) => typeof part === "string" && part.length,
+        ) ||
+        realpathSync(existingAlignment.path) !== realpathSync(result.path) ||
+        realpathSync(prepareWorkspace(config.repo, itemId, result.item.title, true)) !== realpathSync(result.path))
+    )
+      throw new Error("Original alignment session or workspace changed");
+    const entry = existingAlignment
+      ? existingAlignment.entry
+      : alignmentEntry({
+          command: cmux,
+          stateDir,
+          itemId: result.item.id,
+          title: result.item.title,
+          cwd: result.path,
+          openCommand,
+        });
     cmuxEntry = entry;
     const sessionTemp = `${sessionState}.${process.pid}.tmp`;
     writeFileSync(sessionTemp, JSON.stringify({ path: result.path, entry }), { mode: 0o600 });
@@ -1523,11 +1700,41 @@ try {
             : {}),
         })),
     };
-    writeFileSync(materialTemp, JSON.stringify({ ...materialContext, tracker: result.materials }), { mode: 0o600 });
+    const baseline = resuming && existsSync(materialPath) ? JSON.parse(readFileSync(materialPath, "utf8")) : undefined;
+    const previousTracker = baseline?.previousTracker ?? baseline?.tracker;
+    writeFileSync(
+      materialTemp,
+      JSON.stringify({
+        ...materialContext,
+        ...(previousTracker ? { previousTracker } : {}),
+        tracker: result.materials,
+      }),
+      { mode: 0o600 },
+    );
     renameSync(materialTemp, materialPath);
     mkdirSync(agreementDir, { recursive: true, mode: 0o700 });
     const routesDir = join(stateDir, "agreement-routes");
     mkdirSync(routesDir, { recursive: true, mode: 0o700 });
+    const syncRecoveryFiles = (...paths: string[]) => {
+      for (const path of paths) {
+        const fd = openSync(path, "r");
+        try {
+          fsyncSync(fd);
+        } finally {
+          closeSync(fd);
+        }
+      }
+    };
+    const saveAlignmentReceipt = (text: string) => {
+      if (resuming) {
+        durableMarker(receiptPath, text);
+        syncRecoveryFiles(stateDir);
+      } else {
+        const temporary = `${receiptPath}.${process.pid}.tmp`;
+        writeFileSync(temporary, text, { mode: 0o600 });
+        renameSync(temporary, receiptPath);
+      }
+    };
     const issueRoute = (
       kind: string,
       hash: string,
@@ -1535,30 +1742,32 @@ try {
       options: unknown,
       binding?: { mode: string; skill: string; design?: { reference: string; revision: string } },
       screenshot?: { source: string; image: string; tree: string; head: string; nonce: string },
+      conflictAbout?: string,
     ) => {
       const token = randomBytes(32).toString("hex");
-      writeFileSync(
-        join(routesDir, `${token}.json`),
-        JSON.stringify({
-          kind,
-          hash,
-          reference,
-          itemId,
-          session: developmentSessionFor(itemId, hash),
-          title,
-          options,
-          materials: kind === "design" ? result.materials : (route?.materials ?? result.materials),
-          ...(kind === "design" ? { baseAgreement: currentAgreement ?? null } : {}),
-          conflictGeneration: route?.conflictGeneration ?? conflictGeneration,
-          ...(kind === "agreement" ? { baseAgreement: route?.baseAgreement ?? null } : {}),
-          ...(kind === "agreement" && typeof config.frontendSkill === "string" && config.frontendSkill
-            ? { frontendSkill: config.frontendSkill }
-            : {}),
-          ...(binding ? { binding } : {}),
-          ...(screenshot ? { screenshot } : {}),
-        }),
-        { mode: 0o600, flag: "wx" },
-      );
+      const path = join(routesDir, `${token}.json`);
+      const payload = {
+        kind,
+        ...(generation ? { generation } : {}),
+        conflictGeneration: route?.conflictGeneration ?? conflictGeneration,
+        hash,
+        reference,
+        itemId,
+        session: developmentSessionFor(itemId, hash),
+        title,
+        options,
+        materials: kind === "design" ? result.materials : (route?.materials ?? result.materials),
+        ...(kind === "design" ? { baseAgreement: currentAgreement ?? null } : {}),
+        ...(kind === "agreement" ? { baseAgreement: route?.baseAgreement ?? null } : {}),
+        ...(kind === "agreement" && typeof config.frontendSkill === "string" && config.frontendSkill
+          ? { frontendSkill: config.frontendSkill }
+          : {}),
+        ...(binding ? { binding } : {}),
+        ...(screenshot ? { screenshot } : {}),
+        ...(conflictAbout ? { conflictAbout } : {}),
+      };
+      if (resuming) durableMarker(path, payload);
+      else writeFileSync(path, JSON.stringify(payload), { mode: 0o600, flag: "wx" });
       return `${reference}\nissue-route:${token}`;
     };
     const routeAgreement =
@@ -1619,6 +1828,20 @@ try {
       result.path,
       protectedPaths,
     );
+    if (resuming) {
+      const binding = resuming;
+      withStopFence(
+        stateDir,
+        itemId,
+        (path) => {
+          if (stoppedResume(stateDir, itemId)?.challenge !== binding.challenge)
+            throw new Error("Stop fence changed during recovery");
+          if (installedIntentKeys(stateDir, itemId).length) throw new Error("Work item already delivered");
+          durableMarker(resumeGenerationPath(stateDir, itemId), binding.challenge);
+        },
+        true,
+      );
+    }
     if (restoredIntentKey && !route) throw new Error("Missing commit intent agreement");
     const alignmentRetry = (title: string, text: string, key: string) => ({
       title,
@@ -1692,12 +1915,19 @@ try {
       } else {
         writeFileSync(bindingPath, JSON.stringify(selected), { mode: 0o600, flag: "wx" });
       }
+      if (resuming) syncRecoveryFiles(acceptedPath, bindingPath, choicePath, agreementDir);
       const options = [mode === "frontend" ? "确认前端设计开发" : "确认逻辑开发", "继续讨论"];
       const confirmationText = finalAgreementText(acceptedAgreement);
       const ask =
         [...confirmationText].length > 4000 && !agreement.rulings?.length
           ? shorterAgreementQuestion()
           : {
+              ...(resuming
+                ? {
+                    key: `issue-recovery-agreement:${createHash("sha256").update(`${generation}:${turnKey}`).digest("hex")}`,
+                    once: true,
+                  }
+                : {}),
               title: agreement.title,
               text: agreementCardText(acceptedHash, confirmationText),
               options,
@@ -1707,10 +1937,8 @@ try {
         `待你处理：请确认需求范围\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [ask] }).replace(/`/g, "\\u0060")}\n\`\`\`\n`,
       );
       if (resultFrom(readMessage(outputText), {}).problem) throw new Error("Invalid confirmation receipt");
-      saveInventory();
-      const temporary = `${receiptPath}.${process.pid}.tmp`;
-      writeFileSync(temporary, outputText, { mode: 0o600 });
-      renameSync(temporary, receiptPath);
+      saveInventory(!!resuming);
+      saveAlignmentReceipt(outputText);
       notifyAlignment(cmux, entry);
       process.stdout.write(outputText);
     } else if (route) {
@@ -1792,7 +2020,24 @@ try {
           throw new Error("Invalid design evidence");
         verifyDesign(config, itemId, selected.design);
       }
-      if (!restoredIntentKey && !existsSync(join(stateDir, "commit-intents", `${turnKey}.json`))) {
+      if (resuming) {
+        const binding = resuming;
+        if (route.kind !== "agreement" || route.generation !== binding.challenge || !route.binding)
+          throw new Error("Fresh complete agreement required");
+        withStopFence(
+          stateDir,
+          itemId,
+          (path) => {
+            if (stoppedResume(stateDir, itemId)?.challenge !== binding.challenge)
+              throw new Error("Stop fence changed during confirmation");
+            syncRecoveryFiles(agreementPath, bindingPath, agreementDir);
+            durableMarker(currentAgreementPath, route.hash);
+            archiveRecoveredStop(stateDir, itemId, path, binding.contents);
+            resumeRetry = false;
+          },
+          true,
+        );
+      } else if (!restoredIntentKey && !existsSync(join(stateDir, "commit-intents", `${turnKey}.json`))) {
         if (route.kind === "agreement" || !currentAgreement) {
           const temporary = `${currentAgreementPath}.${process.pid}.tmp`;
           writeFileSync(temporary, route.hash, { mode: 0o600 });
@@ -3158,10 +3403,13 @@ try {
       } else {
         const receipt = parsed.receipt ?? {};
         const asks = Array.isArray(receipt.ask) ? receipt.ask : [];
+        if (resuming && stoppedResume(stateDir, itemId)?.challenge !== generation)
+          throw new Error("Stop fence changed during alignment");
+        if (resuming && !asks.length) throw new Error("Resume alignment did not return a question");
         const unresolvedMaterialConflicts = conflictsBeforeQuestions;
         for (const answer of recovered.context.answers) {
           if (!currentConflictAnswer(answer)) continue;
-          const key = conflictKey(answer.about);
+          const key = conflictKey(conflictAnswerAbout(answer));
           const question = key ? questions.get(key) : undefined;
           if (!key || !question) continue;
           if (
@@ -3266,8 +3514,15 @@ try {
               const agreementPath = join(agreementDir, `${digest}.${hash}.json`);
               if (!existsSync(agreementPath))
                 writeFileSync(agreementPath, JSON.stringify(agreement), { mode: 0o600, flag: "wx" });
+              if (resuming) syncRecoveryFiles(agreementPath, agreementDir);
               return {
                 ...entry,
+                ...(resuming
+                  ? {
+                      key: `issue-confirm:${createHash("sha256").update(`${generation}:${turnKey}`).digest("hex")}`,
+                      once: true,
+                    }
+                  : {}),
                 text: agreementCardText(hash, agreement.text),
                 options,
                 about: issueRoute("design", hash, entry.title, options),
@@ -3337,8 +3592,32 @@ try {
             ),
           );
         saveMaterialConflicts(unresolvedMaterialConflicts);
+        if (resuming) {
+          const conflictFiles = [materialConflictsPath, conflictGenerationPath].filter((path) => existsSync(path));
+          syncRecoveryFiles(...conflictFiles, materialConflictsDir, stateDir);
+        }
+        const publishedQuestions = resuming
+          ? normalized.map((question, index) =>
+              question.about.startsWith(`${reference}\nissue-route:`)
+                ? question
+                : {
+                    ...question,
+                    key: `issue-question:${turnKey}:${index}`,
+                    once: true,
+                    about: issueRoute(
+                      "realign",
+                      createHash("sha256").update(JSON.stringify(question)).digest("hex"),
+                      question.title,
+                      question.options,
+                      undefined,
+                      undefined,
+                      conflictKey(question.about) ? question.about : undefined,
+                    ),
+                  },
+            )
+          : normalized;
         const finalReceipt = withPendingTimer(
-          `${parsed.outcome === "nothing" ? `没事可做：${parsed.summary}` : parsed.summary || "待你处理：请确认需求范围"}\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ...receipt, ...(asks.length || normalized.length ? { ask: normalized } : {}) }).replace(/`/g, "\\u0060")}\n\`\`\`\n`,
+          `${parsed.outcome === "nothing" ? `没事可做：${parsed.summary}` : parsed.summary || "待你处理：请确认需求范围"}\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ...receipt, ...(asks.length || publishedQuestions.length ? { ask: publishedQuestions } : {}) }).replace(/`/g, "\\u0060")}\n\`\`\`\n`,
         );
         if (resultFrom(readMessage(finalReceipt), {}).problem) throw new Error("Invalid rewritten alignment receipt");
         if (normalized.length)
@@ -3347,10 +3626,8 @@ try {
             JSON.stringify({ itemId, title: result.item.title, cwd: result.path, openCommand }),
             { mode: 0o600 },
           );
-        saveInventory();
-        const temporary = `${receiptPath}.${process.pid}.tmp`;
-        writeFileSync(temporary, finalReceipt, { mode: 0o600 });
-        renameSync(temporary, receiptPath);
+        saveInventory(!!resuming);
+        saveAlignmentReceipt(finalReceipt);
         if (
           asks.some((ask: unknown) => !!ask && typeof ask === "object" && "key" in ask && ask.key === "issue-material")
         )
@@ -3389,18 +3666,28 @@ try {
             );
           }
         }
+        if (explicitResume && resuming) durableMarker(join(stateDir, `${digest}.resume-receipt`), { generation });
         process.stdout.write(finalReceipt);
       }
     }
   }
 } catch (error) {
-  if (error instanceof StopFencePausedError) {
+  if (error instanceof Error && error.message === "Resume request expired") {
+    process.stdout.write(withPendingTimer("没事可做：恢复请求已过期。\n"));
+  } else if (error instanceof Error && error.message === "Resume request already handled") {
+    process.stdout.write("没事可做：本次恢复请求已处理。\n");
+  } else if (resumeRetry && !(error instanceof Error && error.message === "Work item already delivered")) {
+    process.stderr.write(`issue receiver: ${error instanceof Error ? error.message : "resume failed"}\n`);
+    process.stdout.write("没跑成：恢复核对或原会话启动失败，工作项保持停止。\n");
+  } else if (error instanceof StopFencePausedError) {
     process.stderr.write("issue receiver: Git reference transaction is still active; paused\n");
     process.exitCode = 1;
   } else if (error instanceof Error && error.message === "Stopped commit index repaired") {
     // The stopped journal is repaired locally; publishing remains forbidden.
   } else if (!(error instanceof Error && error.message === "Work item no longer eligible") && confirmedStopped()) {
     process.stdout.write(withPendingTimer("工作项已停止，已有改动和会话已保留。\n"));
+  } else if (error instanceof Error && error.message === "Work item already delivered") {
+    process.stdout.write(withPendingTimer("没事可做：工作项已本地交付，新增范围请另开工作项。\n"));
   } else if (error instanceof Error && error.message === "Development agreement is no longer current") {
     process.stdout.write(withPendingTimer("旧卡片已失效，当前工作保持不变。\n"));
   } else if (error instanceof Error && error.message === "Work item no longer eligible" && stoppedPath) {

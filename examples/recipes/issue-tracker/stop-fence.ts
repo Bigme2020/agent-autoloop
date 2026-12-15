@@ -12,6 +12,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
+import { lockStopNotification } from "./stop-notification.ts";
 import { lockWorkspace } from "./workspace-lock.ts";
 
 export const stopFencePath = (stateDirectory: string, itemId: string) =>
@@ -96,7 +97,7 @@ function syncDirectory(target: string): void {
   }
 }
 
-function durableMarker(target: string, marker: object | string): void {
+export function durableMarker(target: string, marker: object | string): void {
   const temporary = `${target}.${process.pid}.${randomUUID()}.tmp`;
   const fd = openSync(temporary, "wx", 0o600);
   try {
@@ -239,6 +240,24 @@ export function finishStopAttempt(
   );
 }
 
+// Called under the stop fence after the verified original session has exited successfully.
+export function archiveRecoveredStop(stateDirectory: string, itemId: string, path: string, contents: string): void {
+  const unlock = lockStopNotification(stateDirectory, itemId);
+  if (!unlock) throw new Error("工作项停止通知仍在处理中，请稍后重试。");
+  try {
+    if (readFileSync(path, "utf8") !== contents) throw new Error("Stop fence changed during recovery");
+    const archive = `${path}.recovered-${randomUUID()}`;
+    durableMarker(archive, contents);
+    for (const suffix of [".cancelled", ".notified", ".reported", ".resume"]) {
+      if (existsSync(`${path}${suffix}`)) renameSync(`${path}${suffix}`, `${archive}${suffix}`);
+    }
+    unlinkSync(path);
+    syncDirectory(path);
+  } finally {
+    unlock();
+  }
+}
+
 export class StopFencePausedError extends Error {
   constructor() {
     super("Work item paused: a Git reference transaction may still be active");
@@ -322,12 +341,13 @@ export async function withStopFenceAsync<T>(
   stateDirectory: string,
   itemId: string,
   operation: (markerPath: string) => Promise<T>,
+  allowStopped = false,
 ): Promise<T> {
   const unlock = lockWorkspace(stateDirectory, `stop-fence:${itemId}`);
   try {
     const markerPath = stopFencePath(stateDirectory, itemId);
     guardRefTransaction(markerPath);
-    if (existsSync(markerPath)) throw new Error("Work item no longer eligible");
+    if (!allowStopped && existsSync(markerPath)) throw new Error("Work item no longer eligible");
     return await operation(markerPath);
   } finally {
     unlock();

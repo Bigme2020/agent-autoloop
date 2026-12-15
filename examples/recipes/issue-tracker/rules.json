@@ -26,7 +26,7 @@
     },
     {
       "name": "接收工作项",
-      "when": { "source": "issue-tracker", "types": ["issue.ready"] },
+      "when": { "source": "issue-tracker", "types": ["issue.ready", "issue.resume"] },
       "to": "issue-receiver",
       "cwd": "/REPLACE_WITH_TRUSTED_PILOT_REPOSITORY",
       "skill": "grill-with-docs",

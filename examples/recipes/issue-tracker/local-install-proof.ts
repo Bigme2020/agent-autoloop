@@ -1,7 +1,20 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFileSync, realpathSync } from "node:fs";
-import { resolve } from "node:path";
+import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { join, resolve } from "node:path";
+
+export function installedIntentKeys(stateDirectory: string, itemId: string): string[] {
+  const directory = join(stateDirectory, "commit-intents");
+  if (!existsSync(directory)) return [];
+  return readdirSync(directory).flatMap((name) => {
+    if (!/^[a-f0-9]{64}\.json$/.test(name)) return [];
+    const intent = JSON.parse(readFileSync(join(directory, name), "utf8"));
+    if (intent.itemId !== itemId || !/^[a-f0-9]{40,64}$/.test(intent.commit)) return [];
+    // An attempted install may have completed before its checkpoint was written.
+    // Only the original intent may resolve that uncertainty, without starting fresh work.
+    return intent.installed === intent.commit || intent.installState === "attempted" ? [name.slice(0, -5)] : [];
+  });
+}
 
 type CommitIntent = {
   itemId: string;
