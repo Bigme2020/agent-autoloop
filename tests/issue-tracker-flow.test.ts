@@ -1,3 +1,4 @@
+// Failure modes: a split found at the final eligibility check strands an uninstalled intent; a confirmed out-of-scope child's document blocks the parent.
 // Failure modes: operator reconciliation leaves a partial install permanently blocked or loses evidence; a design revision changes at the final pre-write check and leaves an intent that blocks realignment; a reopened unassigned terminal child allows partially installed commit recovery to alter the index or publish before scope is resolved; accepted parent scope changes are blocked before realignment or start duplicate child work; a snapshot-less frontend intent with stale screenshot evidence launches B, issues a new screenshot route, or completes a partially installed commit without approved material provenance; confirmed eligibility loss is mistaken for an access outage or replayed into new work; frontend selection can be forged or lost, or commit activity can bypass screenshot approval and actual installation; Git objects, refs or the real index are not hardened before the installed checkpoint; staged edits after an installed commit's lost writeback response are overwritten or block recovery; mixed and repeated wake-ups duplicate work or suppress unrelated questions; a completed claim loses wrapped pending timers; a pending bundle becomes unreachable after its claiming run expires while a late result remains valid; an old development answer restarts work after a newer agreement was accepted; distinct dispatches for one item lose recovery cards during an outage; a successful checked development result is rerun after a tracker outage; a failed development result is cached across hub retries; a cached receipt loses inputs merged into the same run; a claimed job loses its session or pending answers across separate outage turns and deferral; a fresh dispatch hides an agreement or development answer; batched dispatches are stranded or exceed the receipt timer limit; full receipts delay cancellation or moves of imminent timers; cached commit completions lack proof or use indirect HEAD refs.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -829,23 +830,39 @@ for (const variant of [
     }
   });
 
-for (const changedSection of ["outside", "acceptance"] as const)
+for (const changedSection of ["outside", "acceptance", "outside-child"] as const)
   test(`confirmed document scope is checked before installation: ${changedSection}`, async () => {
-    const id = changedSection === "outside" ? "ABC-598" : "ABC-698";
+    const id =
+      changedSection === "outside-child" ? "DOC-CHILD-598" : changedSection === "outside" ? "ABC-598" : "ABC-698";
     const docUrl = "https://example.invalid/prd";
     const documentPath = join(home, "scoped-document.txt");
+    const documentReads = join(home, "scoped-document-reads.log");
     const fakeLark = join(desktopBin, "lark-cli");
-    const next = { ...item, id, rootId: id, titleDocumentUrl: docUrl };
+    const child = {
+      ...item,
+      id: `${id}-child`,
+      rootId: id,
+      parentId: id,
+      type: "TASK",
+      ownerId: null,
+      titleDocumentUrl: docUrl,
+    };
+    const next = {
+      ...item,
+      id,
+      rootId: id,
+      ...(changedSection === "outside-child" ? { children: [child] } : { titleDocumentUrl: docUrl }),
+    };
     writeFileSync(itemPath, JSON.stringify(next));
     writeFileSync(documentPath, "# 头像\n显示头像\n# 支付\n旧内容");
     writeFileSync(
       fakeLark,
-      `#!${process.execPath}\nconst t=require('node:fs').readFileSync(${JSON.stringify(documentPath)},'utf8');const n=[...t].length;console.log(JSON.stringify({ok:true,identity:'user',data:{doc_id:'prd',markdown:t,has_more:false,offset:0,next_offset:n,total_length:n}}));\n`,
+      `#!${process.execPath}\nconst fs=require('node:fs');const t=fs.readFileSync(${JSON.stringify(documentPath)},'utf8');fs.appendFileSync(${JSON.stringify(documentReads)},JSON.stringify(t)+'\\n');const n=[...t].length;console.log(JSON.stringify({ok:true,identity:'user',data:{doc_id:'prd',markdown:t,has_more:false,offset:0,next_offset:n,total_length:n}}));\n`,
       { mode: 0o700 },
     );
     writeFileSync(
       alignmentOutput,
-      `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-confirm", title: `确认文档范围 ${id}`, text: `范围：头像〔文档范围：${docUrl} | # 头像〕\n验收项：显示头像\n待验项：无`, options: ["确认整份约定", "继续讨论"] }] })}\n\`\`\``,
+      `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-confirm", title: `确认文档范围 ${id}`, text: `范围：头像${changedSection === "outside-child" ? `〔范围外子项：${child.id}〕` : `〔文档范围：${docUrl} | # 头像〕`}\n验收项：显示头像\n待验项：无`, options: ["确认整份约定", "继续讨论"] }] })}\n\`\`\``,
     );
     writeFileSync(developmentOutput, "已完成开发");
     writeFileSync(developmentEdit, "verified edit");
@@ -863,7 +880,7 @@ for (const changedSection of ["outside", "acceptance"] as const)
         type: "issue.ready",
         subject: id,
         summary: "ready",
-        detail: JSON.stringify({ id, excluded: [], unassigned: [] }),
+        detail: JSON.stringify({ id, excluded: [], unassigned: changedSection === "outside-child" ? [child.id] : [] }),
       });
       for (let i = 0; i < 150; i++) {
         await worker.tick();
@@ -887,10 +904,17 @@ for (const changedSection of ["outside", "acceptance"] as const)
       assert.ok(existsSync(checkLog));
       const after = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
       assert.equal(after === before, changedSection === "acceptance");
+      if (changedSection === "outside-child")
+        assert.doesNotMatch(
+          readFileSync(documentReads, "utf8"),
+          /显示所有头像/,
+          "final recheck skips the child document",
+        );
     } finally {
       writeFileSync(itemPath, JSON.stringify(item));
       for (const path of [
         documentPath,
+        documentReads,
         fakeLark,
         alignmentOutput,
         developmentOutput,
@@ -905,7 +929,7 @@ for (const changedSection of ["outside", "acceptance"] as const)
     }
   });
 
-for (const scopeChange of ["parent", "owner", "child", "reopened"] as const)
+for (const scopeChange of ["parent", "owner", "child", "reopened", "new-split"] as const)
   test(`material changed during checks cannot be installed: ${scopeChange}`, async () => {
     const id =
       scopeChange === "owner"
@@ -914,7 +938,9 @@ for (const scopeChange of ["parent", "owner", "child", "reopened"] as const)
           ? "ABC-498"
           : scopeChange === "reopened"
             ? "REOPENED-598"
-            : "ABC-98";
+            : scopeChange === "new-split"
+              ? "SPLIT-598"
+              : "ABC-98";
     const child = {
       ...item,
       id: `${id}-child`,
@@ -925,7 +951,12 @@ for (const scopeChange of ["parent", "owner", "child", "reopened"] as const)
       title: "Child",
       ...(scopeChange === "reopened" ? { status: "COMPLETED" } : {}),
     };
-    const next = { ...item, id, rootId: id, ...(scopeChange !== "parent" ? { children: [child] } : {}) };
+    const next = {
+      ...item,
+      id,
+      rootId: id,
+      ...(!["parent", "new-split"].includes(scopeChange) ? { children: [child] } : {}),
+    };
     writeFileSync(itemPath, JSON.stringify(next));
     writeFileSync(
       alignmentOutput,
@@ -944,7 +975,9 @@ for (const scopeChange of ["parent", "owner", "child", "reopened"] as const)
               ? { ...next, children: [{ ...child, description: "changed acceptance criterion" }] }
               : scopeChange === "reopened"
                 ? { ...next, children: [{ ...child, ownerId: null, status: "TODO" }] }
-                : { ...next, description: "requirements changed during check" },
+                : scopeChange === "new-split"
+                  ? { ...next, children: [{ ...child, description: "父项头像工作拆到此子项" }] }
+                  : { ...next, description: "requirements changed during check" },
         ),
       }),
     );
@@ -957,7 +990,7 @@ for (const scopeChange of ["parent", "owner", "child", "reopened"] as const)
         detail: JSON.stringify({
           id: next.id,
           excluded: scopeChange === "reopened" ? [child.id] : [],
-          unassigned: scopeChange !== "parent" && scopeChange !== "reopened" ? [child.id] : [],
+          unassigned: !["parent", "reopened", "new-split"].includes(scopeChange) ? [child.id] : [],
         }),
       });
       for (let i = 0; i < 150; i++) {
@@ -1012,6 +1045,48 @@ for (const scopeChange of ["parent", "owner", "child", "reopened"] as const)
       assert.ok(existsSync(checkLog));
       assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), before);
       assert.equal(readFileSync(join(worktree, "file"), "utf8"), "verified edit");
+      if (scopeChange === "new-split") {
+        const hold = (await owner.state()).cards.find(
+          (c: { title: string; state: string }) => c.title === "请核对工作项和访问权限" && c.state === "open",
+        );
+        assert.ok(hold);
+        rmSync(checkAction);
+        const coordinationTitle = "确认头像拆分后的分工";
+        writeFileSync(
+          alignmentOutput,
+          `需要协调\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ title: coordinationTitle, text: `${child.id} 从父项拆出头像工作，当前未分配。父项工作区已有 file 改动，请决定保留在哪一单。`, options: ["保留在父项", "继续讨论"] }] })}\n\`\`\``,
+        );
+        await owner.answer(hold.id, { choice: 0 });
+        let coordination;
+        for (let i = 0; i < 150; i++) {
+          await worker.tick();
+          coordination = (await owner.state()).cards.find((c: { title: string }) => c.title === coordinationTitle);
+          if (coordination && worker.entries().length === 0) break;
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        assert.ok(coordination, "the last check must return to A for scope coordination");
+        assert.ok(coordination.text.includes(child.id));
+        assert.match(coordination.text, /未分配/);
+        assert.match(coordination.text, /file 改动/);
+        const digest = createHash("sha256").update(id).digest("hex");
+        const materials = JSON.parse(
+          readFileSync(join(repo, ".git", "issue-tracker-workspaces", `${digest}.materials.json`), "utf8"),
+        );
+        assert.deepEqual(materials.previousTracker.childAllocations, []);
+        assert.deepEqual(materials.tracker.childAllocations, [
+          { id: child.id, ownerId: null, parentId: id, active: true },
+        ]);
+        assert.ok(!readdirSync(home).some((name) => name.startsWith(`hasaki-worktree-${child.id}-`)));
+        const calls = readFileSync(piLog, "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line));
+        const original = calls[0];
+        const resumed = calls.at(-1);
+        assert.equal(resumed[resumed.indexOf("--session-id") + 1], original[original.indexOf("--session-id") + 1]);
+        assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), before);
+        assert.equal(readFileSync(join(worktree, "file"), "utf8"), "verified edit");
+      }
       if (scopeChange === "reopened") {
         const hold = (await owner.state()).cards.find(
           (c: { title: string; state: string }) => c.title === "请核对工作项和访问权限" && c.state === "open",

@@ -11,7 +11,7 @@ type Materials = {
   documents: unknown;
 };
 
-function childScope(agreement?: string) {
+export function childScope(agreement?: string) {
   const lines = agreement?.split(/\r?\n/).filter((line) => /^范围[：:]/.test(line)) ?? [];
   const scope = { inside: new Set<string>(), outside: new Set<string>() };
   if (lines.length !== 1) return scope;
@@ -69,6 +69,10 @@ export function materialContent(materials: Materials) {
   };
 }
 
+export function documentUrls(items: MaterialItem[]) {
+  return new Set(items.flatMap(({ titleDocumentUrl }) => titleDocumentUrl?.trim() || []));
+}
+
 export function materialsChanged(previous: Materials, current: Materials, agreement?: string) {
   const before = materialContent(previous);
   const after = materialContent(current);
@@ -76,7 +80,24 @@ export function materialsChanged(previous: Materials, current: Materials, agreem
   const relevant = (id: string) => !outside.has(id);
   const filter = (value: unknown) =>
     Array.isArray(value) && value.every((id) => typeof id === "string") ? value.filter(relevant) : value;
-  for (const snapshot of [before, after]) {
+  for (const [snapshot, source] of [
+    [before, previous],
+    [after, current],
+  ] as const) {
+    const children = source.children ?? [];
+    const outsideUrls = documentUrls(children.filter(({ id }) => !relevant(id)));
+    const retainedUrls = documentUrls([source.item, ...source.parents, ...children.filter(({ id }) => relevant(id))]);
+    if (outsideUrls.size && Array.isArray(snapshot.documents))
+      snapshot.documents = snapshot.documents.filter(
+        (document: unknown) =>
+          !document ||
+          typeof document !== "object" ||
+          !("url" in document) ||
+          typeof document.url !== "string" ||
+          !outsideUrls.has(document.url) ||
+          retainedUrls.has(document.url) ||
+          agreement?.includes(`〔文档范围：${document.url} | `),
+      );
     snapshot.excluded = filter(snapshot.excluded);
     snapshot.unassigned = filter(snapshot.unassigned);
     snapshot.eligibleChildren = filter(snapshot.eligibleChildren);

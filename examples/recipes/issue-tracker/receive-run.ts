@@ -1774,6 +1774,23 @@ try {
           restoredIntentKey = undefined;
           restoredIntentRequired = false;
         };
+        const rejectExpandedScope = (fresh: typeof result, canInvalidate: boolean) => {
+          if (!unresolvedScopeExpansion(fresh.scopeExpansion, agreement.text)) return;
+          const originalAllocations = route?.materials?.childAllocations;
+          // Keep the existing recovery hold when a previously inactive child reopens.
+          if (
+            canInvalidate &&
+            Array.isArray(originalAllocations) &&
+            !originalAllocations.some(
+              (child: { id: string; active: boolean }) =>
+                !child.active &&
+                fresh.scopeExpansion.includes(child.id) &&
+                unresolvedScopeExpansion([child.id], agreement.text),
+            )
+          )
+            invalidateUninstalledIntent();
+          throw new Error("Work item scope expansion requires coordination");
+        };
         const rejectChangedMaterials = (fresh: typeof result) => {
           if (approvedMaterials(fresh)) return;
           invalidateUninstalledIntent();
@@ -1966,8 +1983,8 @@ try {
             throw new Error("Eligibility recheck failed");
           const fresh = checkEligibility();
           if (fresh?.item?.id !== itemId || fresh.path !== result.path) throw new Error("Eligibility recheck failed");
-          if (intent.installed !== intent.commit && unresolvedScopeExpansion(fresh.scopeExpansion, agreement.text))
-            throw new Error("Work item scope expansion requires coordination");
+          if (intent.installed !== intent.commit)
+            rejectExpandedScope(fresh, current === intent.head && intent.installState === "unattempted");
           if (current === intent.head) {
             rejectChangedMaterials(fresh);
           } else if (intent.installed !== intent.commit && !approvedMaterials(fresh))
@@ -2443,8 +2460,7 @@ try {
                 const fresh = checkEligibility();
                 if (fresh?.item?.id !== itemId || fresh.path !== result.path)
                   throw new Error("Eligibility recheck failed");
-                if (unresolvedScopeExpansion(fresh.scopeExpansion, agreement.text))
-                  throw new Error("Work item scope expansion requires coordination");
+                rejectExpandedScope(fresh, true);
                 rejectChangedMaterials(fresh);
                 git("add", "-A");
                 if (git("write-tree") !== tree) throw new Error("Checked content changed");

@@ -1,11 +1,12 @@
 import { createHash } from "node:crypto";
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { execFileSync, spawnSync } from "node:child_process";
 import { join } from "node:path";
 import type { Tracker } from "./poll.ts";
 import type { WorkItem } from "./eligibility.ts";
 import { assessRequirements } from "./requirements.ts";
 import { classifier, documentReader } from "./materials.ts";
+import { childScope, documentUrls } from "./material-comparison.ts";
 import { lockWorkspace } from "./workspace-lock.ts";
 import { prepareWorkspace, workspaceStateDir } from "./workspace.ts";
 
@@ -134,15 +135,29 @@ export async function receive(
     (entry) =>
       entry.id !== item.id && entry.rootId === item.rootId && parents(entry).some((parent) => parent.id === item.id),
   );
-  const established = existsSync(
-    join(
-      workspaceStateDir(config.repo),
-      `${createHash("sha256").update(item.id).digest("hex")}.agreement-current.json`,
-    ),
-  );
+  const stateDir = workspaceStateDir(config.repo);
+  const digest = createHash("sha256").update(item.id).digest("hex");
+  const currentPath = join(stateDir, `${digest}.agreement-current.json`);
+  const established = existsSync(currentPath);
+  let agreementText: string | undefined;
+  if (established) {
+    const hash = readFileSync(currentPath, "utf8");
+    if (/^[a-f0-9]{64}$/.test(hash)) {
+      const path = join(stateDir, "agreements", `${digest}.${hash}.json`);
+      if (existsSync(path)) {
+        const raw = readFileSync(path, "utf8");
+        if (createHash("sha256").update(raw).digest("hex") === hash) {
+          const agreement: unknown = JSON.parse(raw);
+          if (agreement && typeof agreement === "object" && "text" in agreement && typeof agreement.text === "string")
+            agreementText = agreement.text;
+        }
+      }
+    }
+  }
+  const { outside } = childScope(agreementText);
   const eligibleChildren: string[] = [];
   for (const child of descendants) {
-    if (!eligible(child)) continue;
+    if (outside.has(child.id) || !eligible(child)) continue;
     const qualification = await assessRequirements(child, parents(child), deps);
     if (qualification === "unknown") throw new Error("Work item requirements unavailable");
     if (qualification === "yes") eligibleChildren.push(child.id);
@@ -177,9 +192,14 @@ export async function receive(
           !parents(entry).some((parent) => excluded.includes(parent.id))),
     )
     .sort((a, b) => a.id.localeCompare(b.id));
-  for (const child of children) {
-    const url = child.titleDocumentUrl?.trim();
-    if (url && !documents.some((document) => document.url === url)) documents.push({ url, text: await deps.read(url) });
+  for (const url of documentUrls(children)) {
+    if (documents.some((document) => document.url === url)) continue;
+    if (
+      !children.some((child) => child.titleDocumentUrl?.trim() === url && !outside.has(child.id)) &&
+      !agreementText?.includes(`〔文档范围：${url} | `)
+    )
+      continue;
+    documents.push({ url, text: await deps.read(url) });
   }
   eligibleChildren.sort();
   const equal = (a: string[], b: string[]) => a.length === b.length && b.every((id) => a.includes(id));
@@ -195,7 +215,6 @@ export async function receive(
     freshRoot.treeVersion !== treeVersion
   )
     throw new Error("Tracker tree changed");
-  const stateDir = workspaceStateDir(config.repo);
   const unlock = lockWorkspace(stateDir, item.id);
   try {
     const path = prepareWorkspace(config.repo, item.id, item.title);
