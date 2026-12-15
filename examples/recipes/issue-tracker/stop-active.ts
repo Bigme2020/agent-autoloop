@@ -30,7 +30,7 @@ type Fact = { type?: string; meta?: unknown; changes: { table: string; key: stri
 export type StopActiveDependencies = {
   state(): Promise<{ runs: ActiveRun[] }>;
   why(run: number): Promise<Fact[]>;
-  detail(id: string): Promise<WorkItem | null>;
+  detail(id: string): Promise<unknown>;
   cancel(run: number, condition: CancelCondition, attempt: string): Promise<unknown>;
   // This callback sends the notification itself; it must not call stopWorkspace.
   notify(id: string, title: string): void | Promise<void>;
@@ -131,7 +131,7 @@ function isWorkItem(value: unknown): value is WorkItem {
     (row.ownerId === null || typeof row.ownerId === "string") &&
     typeof row.status === "string" &&
     ["TODO", "IN_PROGRESS", "COMPLETED", "CANCELLED"].includes(row.status) &&
-    (row.deletedAt === null || typeof row.deletedAt === "number") &&
+    (row.deletedAt === null || (typeof row.deletedAt === "number" && Number.isFinite(row.deletedAt))) &&
     Array.isArray(row.collaborators) &&
     row.collaborators.every((member) => typeof member === "string")
   );

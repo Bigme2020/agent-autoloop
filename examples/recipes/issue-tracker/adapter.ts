@@ -32,7 +32,7 @@ export function parseWorkItem(value: unknown): WorkItem {
     !(row.titleDocumentUrl === null || typeof row.titleDocumentUrl === "string") ||
     typeof row.status !== "string" ||
     !["TODO", "IN_PROGRESS", "COMPLETED", "CANCELLED"].includes(row.status) ||
-    !(row.deletedAt === null || typeof row.deletedAt === "number") ||
+    !(row.deletedAt === null || (typeof row.deletedAt === "number" && Number.isFinite(row.deletedAt))) ||
     !Array.isArray(row.collaborators) ||
     !row.collaborators.every((x) => typeof x === "string")
   )

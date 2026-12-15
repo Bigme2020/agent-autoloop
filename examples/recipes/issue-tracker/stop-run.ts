@@ -60,7 +60,11 @@ async function main(configPath: string) {
       return parseWorkItem(JSON.parse(stdout));
     },
     async notify(id, title) {
-      renameStoppedWorkspace(cmux, stateDirectory, id, title);
+      try {
+        renameStoppedWorkspace(cmux, stateDirectory, id, title);
+      } catch {
+        process.stderr.write("工作项已停止，但更新 cmux 标签失败。\n");
+      }
       await execute(
         notify,
         [

@@ -95,7 +95,7 @@ const run = {
     },
   ],
 };
-function deps(directory: string, detail: (id: string) => Promise<WorkItem | null>, cancel = async () => {}) {
+function deps(directory: string, detail: (id: string) => Promise<unknown>, cancel = async () => {}) {
   const calls: string[] = [];
   const fence = join(directory, `${createHash("sha256").update(item.id).digest("hex")}.stopped.json`);
   const dependencies: StopActiveDependencies = {
@@ -677,10 +677,15 @@ test("unknown or still-eligible tracker results never fence or cancel", async ()
     const unknown = deps(dir, async () => null);
     assert.deepEqual(await stopActiveRuns(unknown.dependencies), { stopped: [], paused: ["A-13"] });
     assert.deepEqual(unknown.calls, []);
-    const malformed = deps(dir, async () => JSON.parse(JSON.stringify({ ...item, status: ["IN_PROGRESS"] })));
-    assert.deepEqual(await stopActiveRuns(malformed.dependencies), { stopped: [], paused: ["A-13"] });
-    assert.deepEqual(malformed.calls, []);
-    assert.equal(existsSync(stopFencePath(dir, item.id)), false);
+    for (const detail of [
+      { ...item, status: ["IN_PROGRESS"] },
+      { ...item, deletedAt: Infinity },
+    ]) {
+      const malformed = deps(dir, async () => detail);
+      assert.deepEqual(await stopActiveRuns(malformed.dependencies), { stopped: [], paused: ["A-13"] });
+      assert.deepEqual(malformed.calls, []);
+      assert.equal(existsSync(stopFencePath(dir, item.id)), false);
+    }
     const eligible = deps(dir, async () => item);
     assert.deepEqual(await stopActiveRuns(eligible.dependencies), { stopped: [], paused: [] });
     assert.deepEqual(eligible.calls, []);
