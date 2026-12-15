@@ -1,4 +1,4 @@
-// Failure modes: operator reconciliation leaves a partial install permanently blocked or loses evidence; material conflicts prematurely start B before every ruling is included in an explicitly confirmed agreement; a design revision changes at the final pre-write check and leaves an intent that blocks realignment; a reopened unassigned terminal child allows partially installed commit recovery to alter the index or publish before scope is resolved; accepted parent scope changes are blocked before realignment or start duplicate child work; a snapshot-less frontend intent with stale screenshot evidence launches B, issues a new screenshot route, or completes a partially installed commit without approved material provenance; confirmed eligibility loss is mistaken for an access outage or replayed into new work; frontend selection can be forged or lost, or commit activity can bypass screenshot approval and actual installation; Git objects, refs or the real index are not hardened before the installed checkpoint; staged edits after an installed commit's lost writeback response are overwritten or block recovery; mixed and repeated wake-ups duplicate work or suppress unrelated questions; a completed claim loses wrapped pending timers; a pending bundle becomes unreachable after its claiming run expires while a late result remains valid; an old development answer restarts work after a newer agreement was accepted; distinct dispatches for one item lose recovery cards during an outage; a successful checked development result is rerun after a tracker outage; a failed development result is cached across hub retries; a cached receipt loses inputs merged into the same run; a claimed job loses its session or pending answers across separate outage turns and deferral; a fresh dispatch hides an agreement or development answer; batched dispatches are stranded or exceed the receipt timer limit; full receipts delay cancellation or moves of imminent timers; cached commit completions lack proof or use indirect HEAD refs.
+// Failure modes: rejected receipts and legacy conflicts can leave A permanently blocked or let a stale confirmation start B; operator reconciliation leaves a partial install permanently blocked or loses evidence; material conflicts prematurely start B before every ruling is included in an explicitly confirmed agreement; a design revision changes at the final pre-write check and leaves an intent that blocks realignment; a reopened unassigned terminal child allows partially installed commit recovery to alter the index or publish before scope is resolved; accepted parent scope changes are blocked before realignment or start duplicate child work; a snapshot-less frontend intent with stale screenshot evidence launches B, issues a new screenshot route, or completes a partially installed commit without approved material provenance; confirmed eligibility loss is mistaken for an access outage or replayed into new work; frontend selection can be forged or lost, or commit activity can bypass screenshot approval and actual installation; Git objects, refs or the real index are not hardened before the installed checkpoint; staged edits after an installed commit's lost writeback response are overwritten or block recovery; mixed and repeated wake-ups duplicate work or suppress unrelated questions; a completed claim loses wrapped pending timers; a pending bundle becomes unreachable after its claiming run expires while a late result remains valid; an old development answer restarts work after a newer agreement was accepted; distinct dispatches for one item lose recovery cards during an outage; a successful checked development result is rerun after a tracker outage; a failed development result is cached across hub retries; a cached receipt loses inputs merged into the same run; a claimed job loses its session or pending answers across separate outage turns and deferral; a fresh dispatch hides an agreement or development answer; batched dispatches are stranded or exceed the receipt timer limit; full receipts delay cancellation or moves of imminent timers; cached commit completions lack proof or use indirect HEAD refs.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
@@ -2499,8 +2499,13 @@ test("a first malformed conflict survives fallback for an invalid ordinary quest
   materialConflictFlow("mixed"));
 test("ruling on an unrelated conflict leaves a malformed conflict pending until its own card is repaired", () =>
   materialConflictFlow("unrelated"));
+test("a legacy material conflict needs an occurrence-specific adjudication in A", () => materialConflictFlow("legacy"));
+test("a material conflict with an invalid card body needs an occurrence-specific adjudication in A", () =>
+  materialConflictFlow("body"));
+test("a parse-rejected receipt with a material conflict still blocks old confirmation", () =>
+  materialConflictFlow("parse"));
 
-async function materialConflictFlow(scenario: "full" | "mixed" | "unrelated") {
+async function materialConflictFlow(scenario: "full" | "mixed" | "unrelated" | "legacy" | "body" | "parse") {
   const id = `CONFLICT-${scenario}`;
   const next = { ...item, id, rootId: id, description: "PRD 原要求：显示所有头像。" };
   const priorConfig = readFileSync(configPath);
@@ -2606,8 +2611,11 @@ async function materialConflictFlow(scenario: "full" | "mixed" | "unrelated") {
     const agreementsDir = join(repo, ".git", "issue-tracker-workspaces", "agreements");
     const preConflictAgreements = readdirSync(agreementsDir).filter((name: string) => name.startsWith(`${digest}.`));
     const missingKey = { ...conflict.ask[0], key: "issue-material-conflict:" };
-    const emitConflictTurn = async (eventId: string, ask: typeof conflict.ask) => {
-      writeFileSync(alignmentOutput, `发现资料分歧\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask })}\n\`\`\`\n`);
+    const emitConflictTurn = async (eventId: string, ask: typeof conflict.ask, extra: Record<string, unknown> = {}) => {
+      writeFileSync(
+        alignmentOutput,
+        `发现资料分歧\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask, ...extra })}\n\`\`\`\n`,
+      );
       await source.event({
         id: `${scenario}-${eventId}`,
         type: "issue.ready",
@@ -2617,6 +2625,93 @@ async function materialConflictFlow(scenario: "full" | "mixed" | "unrelated") {
       });
       await drain();
     };
+    if (scenario === "legacy" || scenario === "body" || scenario === "parse") {
+      const cardState = async (): Promise<
+        { id: number; title: string; text: string; state: string; options: string[] }[]
+      > => (await owner.state()).cards;
+      const open = async (title: string) =>
+        (await cardState()).find((card) => card.title === title && card.state === "open");
+      const draft = {
+        ...conflict.ask[2],
+        title: `确认新约定 ${scenario}`,
+        text: "范围：头像预览\n验收项：在头像预览中按工单显示头像\n待验项：无",
+      };
+      const writeDraft = () =>
+        writeFileSync(
+          alignmentOutput,
+          `确认约定\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [draft] })}\n\`\`\`\n`,
+        );
+      if (scenario === "legacy") {
+        const conflictsDir = join(repo, ".git", "issue-tracker-workspaces", "material-conflicts");
+        mkdirSync(conflictsDir, { recursive: true });
+        writeFileSync(
+          join(conflictsDir, `${digest}.json`),
+          JSON.stringify([{ kind: "missing-conflict-key" }, { kind: "missing-conflict-key" }]),
+        );
+        await emitConflictTurn("legacy", [draft]);
+      } else if (scenario === "body") {
+        const invalidBody = { ...missingKey, title: "冲".repeat(201) };
+        const identity = createHash("sha256")
+          .update(JSON.stringify([invalidBody.title, invalidBody.text, invalidBody.options]))
+          .digest("hex");
+        const conflictsDir = join(repo, ".git", "issue-tracker-workspaces", "material-conflicts");
+        mkdirSync(conflictsDir, { recursive: true });
+        writeFileSync(
+          join(conflictsDir, `${digest}.json`),
+          JSON.stringify([{ kind: "missing-conflict-key", identity: `missing-material-conflict:${identity}` }]),
+        );
+        await emitConflictTurn("body", [invalidBody]);
+      } else {
+        await emitConflictTurn("parse", [missingKey, draft], { unauthorized: true });
+        assert.ok((await cardState()).some((card) => card.title === "请核对需求对齐会话"));
+        assert.ok(!(await open(draft.title)));
+      }
+      writeDraft();
+      await owner.answer(preConflictConfirmation.id, { choice: 0 });
+      await drain();
+      assert.doesNotMatch(readFileSync(launchLog, "utf8"), /development/);
+      await emitConflictTurn("sibling", [conflict.ask[1], draft]);
+      assert.ok(!(await open(draft.title)), "the unresolved occurrence must block a new confirmation");
+      const sibling = await open(conflict.ask[1].title);
+      assert.ok(sibling);
+      writeDraft();
+      await owner.answer(sibling.id, { choice: 0 });
+      await drain();
+      assert.ok(!(await open(draft.title)), "a sibling ruling must leave the occurrence pending");
+      if (scenario === "parse") {
+        await emitConflictTurn("exact-replacement", [conflict.ask[0], draft]);
+      }
+      writeFileSync(
+        pi,
+        readFileSync(pi, "utf8").replace(
+          "if(!process.argv.includes('rpc'))",
+          `if(process.argv.includes('--no-session') && process.argv.includes('-p')) {
+          console.log(JSON.parse(readFileSync(3, 'utf8')).digest);
+          process.exit(0);
+        } if(!process.argv.includes('rpc'))`,
+        ),
+      );
+      const adjudications =
+        scenario === "parse"
+          ? [await open(conflict.ask[0].title)].filter((card) => card !== undefined)
+          : (await cardState()).filter(
+              (card) => card.state === "open" && card.title.startsWith("请裁定未能发卡的资料分歧"),
+            );
+      assert.equal(adjudications.length, scenario === "legacy" ? 2 : 1);
+      for (const [index, card] of adjudications.entries()) {
+        writeDraft();
+        await owner.answer(card.id, { choice: 0 });
+        await drain();
+        assert.equal(Boolean(await open(draft.title)), index === adjudications.length - 1);
+        assert.doesNotMatch(readFileSync(launchLog, "utf8"), /development/);
+      }
+      const newDraft = await open(draft.title);
+      assert.ok(newDraft);
+      const confirmation = await chooseDesign(newDraft, false);
+      assert.match((await cardState()).find((card) => card.id === confirmation.id)?.text ?? "", /已确认的裁定/);
+      assert.doesNotMatch(readFileSync(launchLog, "utf8"), /development/);
+      return;
+    }
     if (scenario === "mixed") {
       await emitConflictTurn("mixed-first-conflict", [
         missingKey,

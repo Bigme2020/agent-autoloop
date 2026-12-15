@@ -88,7 +88,7 @@ function fit(text: string, limit: number) {
 }
 
 /** How the run ended is on the first line; what it wants of the hub in its last receipt. */
-export function readMessage(said: string): Message {
+export function readMessage(said: string, onRejectedAsks?: (asks: unknown[]) => void): Message {
   const blocks = [...said.matchAll(BLOCK)];
   const lines = said.replace(BLOCK, "").split("\n");
   const firstLine = lines.map((line) => line.trim()).find(Boolean) ?? "";
@@ -115,7 +115,10 @@ export function readMessage(said: string): Message {
     return { ...message, problem: "回执要是一个 JSON 对象" };
   }
   const unknown = Object.keys(receipt).find((name) => !RECEIPT_FIELDS.includes(name));
-  if (unknown) return { ...message, problem: `回执里有不认识的字段 ${unknown}，只能是 ${RECEIPT_FIELDS.join("、")}` };
+  if (unknown) {
+    if ("ask" in receipt && Array.isArray(receipt.ask)) onRejectedAsks?.(receipt.ask);
+    return { ...message, problem: `回执里有不认识的字段 ${unknown}，只能是 ${RECEIPT_FIELDS.join("、")}` };
+  }
   return { ...message, receipt: receipt as Record<string, unknown> };
 }
 
