@@ -2733,8 +2733,67 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
     assert.equal(savedRuling?.card, repeatedConflict.id);
     assert.equal(savedRuling?.snapshot, initialAcceptance.snapshot);
     await owner.answer(scopeConflict.id, { choice: 0 });
+    const rejectedDraft = async (inputCard?: number) => {
+      const previousCards = new Set((await owner.state()).cards.map((card: { id: number }) => card.id));
+      if (inputCard) await owner.answer(inputCard, { choice: 0 });
+      for (let i = 0; i < 150; i++) {
+        await worker.tick();
+        if (!worker.entries().length) break;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      const newCards = (await owner.state()).cards.filter((card: { id: number }) => !previousCards.has(card.id));
+      assert.ok(!newCards.some((card: { title: string }) => card.title === "确认裁定后的需求"));
+      const retry = newCards.find((card: { title: string }) => card.title === "请核对约定和裁定");
+      assert.ok(retry);
+      return retry.id;
+    };
+    writeFileSync(
+      pi,
+      readFileSync(pi, "utf8").replace(
+        "if(!process.argv.includes('rpc'))",
+        `if(process.argv.includes('--no-session') && process.argv.includes('-p')) {
+          const input = JSON.parse(readFileSync(3, 'utf8'));
+          if (input.draft.includes('购买入口')) console.log('不一致');
+          process.exit(0);
+        } if(!process.argv.includes('rpc'))`,
+      ),
+    );
+    writeFileSync(alignmentOutput, agreementOutput.replace("范围：头像预览", "范围：头像预览和购买入口"));
+    const inconsistent = await rejectedDraft();
     writeFileSync(alignmentOutput, agreementOutput);
+    const missingVerdict = await rejectedDraft(inconsistent);
+    writeFileSync(alignmentOutput, agreementOutput.replace("范围：头像预览", `范围：${"头像".repeat(2050)}`));
+    await owner.answer(missingVerdict, { choice: 0 });
+    let shortening;
+    for (let i = 0; i < 150; i++) {
+      await worker.tick();
+      shortening = (await owner.state()).cards.find(
+        (card: { title: string; state: string }) => card.title === "请精简需求约定" && card.state === "open",
+      );
+      if (shortening && !worker.entries().length) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok(shortening);
+    writeFileSync(alignmentOutput, agreementOutput);
+    writeFileSync(
+      pi,
+      priorPi
+        .replaceAll(
+          "process.argv.includes('/ship-logic')",
+          "(process.argv.includes('/ship-logic') || process.argv.includes('/ship-frontend'))",
+        )
+        .replace(
+          "if(!process.argv.includes('rpc'))",
+          `if(process.argv.includes('--no-session') && process.argv.includes('-p')) {
+          const input = JSON.parse(readFileSync(3, 'utf8'));
+          if (!input.draft.includes('头像预览') || input.rulings.length !== 2) process.exit(19);
+          console.log(input.digest);
+          process.exit(0);
+        } if(!process.argv.includes('rpc'))`,
+        ),
+    );
     let agreement;
+    await owner.answer(shortening.id, { choice: 0 });
     for (let i = 0; i < 150; i++) {
       await worker.tick();
       agreement = (await owner.state()).cards.find(
@@ -2751,12 +2810,8 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
       readFileSync(join(repo, ".git", "issue-tracker-workspaces", `${digest}.materials.json`), "utf8"),
     );
     assert.equal(materials.tracker.item.titleDocumentUrl, next.titleDocumentUrl);
-    assert.deepEqual(readFileSync(launchLog, "utf8").trim().split("\n"), [
-      "alignment",
-      "alignment",
-      "alignment",
-      "alignment",
-    ]);
+    const alignmentLaunches = Array<string>(10).fill("alignment");
+    assert.deepEqual(readFileSync(launchLog, "utf8").trim().split("\n"), alignmentLaunches);
     await owner.answer(agreement.id, { choice: 0 });
     let confirmation;
     for (let i = 0; i < 150; i++) {
@@ -2771,12 +2826,7 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
     assert.deepEqual(confirmation.options, ["确认前端设计开发", "继续讨论"]);
     assert.match(confirmation.text, /design:\/\/CONFLICT-1/);
     assert.match(confirmation.text, /fixture-revision/);
-    assert.deepEqual(readFileSync(launchLog, "utf8").trim().split("\n"), [
-      "alignment",
-      "alignment",
-      "alignment",
-      "alignment",
-    ]);
+    assert.deepEqual(readFileSync(launchLog, "utf8").trim().split("\n"), alignmentLaunches);
     const staleAgreementPath = join(repo, ".git", "issue-tracker-workspaces", `${digest}.agreement-current.json`);
     const agreementBeforeStaleAnswer = existsSync(staleAgreementPath)
       ? readFileSync(staleAgreementPath, "utf8")
@@ -2787,12 +2837,7 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
       if (worker.entries().length === 0) break;
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
-    assert.deepEqual(readFileSync(launchLog, "utf8").trim().split("\n"), [
-      "alignment",
-      "alignment",
-      "alignment",
-      "alignment",
-    ]);
+    assert.deepEqual(readFileSync(launchLog, "utf8").trim().split("\n"), alignmentLaunches);
     assert.equal(
       existsSync(staleAgreementPath) ? readFileSync(staleAgreementPath, "utf8") : undefined,
       agreementBeforeStaleAnswer,
@@ -2804,9 +2849,51 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
     const launches = readFileSync(launchLog, "utf8").trim().split("\n");
-    assert.deepEqual(launches, ["alignment", "alignment", "alignment", "alignment", "development"]);
+    assert.deepEqual(launches, [...alignmentLaunches, "development"]);
     assert.equal(JSON.parse(readFileSync(join(home, "agreement.json"), "utf8")).text, agreement.text);
     assert.ok(existsSync(join(repo, ".git", "issue-tracker-workspaces", "agreements")));
+    const updatedConfig = JSON.parse(readFileSync(configPath, "utf8"));
+    updatedConfig.designVerifier[2] = "process.stdout.write('changed-revision')";
+    writeFileSync(configPath, JSON.stringify(updatedConfig));
+    const beforeDrift = new Set((await owner.state()).cards.map((card: { id: number }) => card.id));
+    // Simulate the resumed Pi repeating its previous draft from session history.
+    await source.event({
+      id: "design-only-conflict-drift",
+      type: "issue.ready",
+      subject: id,
+      summary: "ready",
+      detail: JSON.stringify({ id, title: next.title, excluded: [], unassigned: [] }),
+    });
+    for (let i = 0; i < 150; i++) {
+      await worker.tick();
+      if (!worker.entries().length) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok(
+      !(await owner.state()).cards.some(
+        (card: { id: number; title: string }) => !beforeDrift.has(card.id) && card.title === "确认裁定后的需求",
+      ),
+    );
+    const changedMaterials = JSON.parse(
+      readFileSync(join(repo, ".git", "issue-tracker-workspaces", `${digest}.materials.json`), "utf8"),
+    );
+    assert.deepEqual(changedMaterials.tracker, materials.tracker);
+    assert.deepEqual(changedMaterials.materialRulings, []);
+    assert.deepEqual(
+      changedMaterials.unresolvedMaterialConflicts.sort(),
+      conflict.ask
+        .slice(0, 2)
+        .map(({ key }) => key)
+        .sort(),
+    );
+    assert.equal(changedMaterials.designEvidence.revision, "changed-revision");
+    const aSessions = readFileSync(piLog, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line))
+      .filter((args: string[]) => args.includes("--session-id") && args.some((arg) => arg.includes("整篇正文")))
+      .map((args) => args[args.indexOf("--session-id") + 1]);
+    assert.equal(new Set(aSessions).size, 1);
   } finally {
     if (priorAlignment === undefined) rmSync(alignmentOutput, { force: true });
     else writeFileSync(alignmentOutput, priorAlignment);
