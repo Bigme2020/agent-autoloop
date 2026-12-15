@@ -1094,7 +1094,7 @@ try {
       if (!isConflictKey(key)) continue;
       if (key.startsWith(adjudicationPrefix) && typeof question?.adjudication === "string") {
         adjudications.set(key, question.adjudication);
-        if (typeof question.about !== "string") {
+        if (typeof question.about !== "string" && question.kind !== "ruling") {
           previousMaterialConflicts.set(key, null);
           continue;
         }
@@ -1139,7 +1139,47 @@ try {
         : undefined;
     };
     const conflictGenerationPath = join(stateDir, `${digest}.conflict-generation`);
-    const conflictGeneration = conflictGenerationAt(conflictGenerationPath);
+    let conflictGeneration = conflictGenerationAt(conflictGenerationPath);
+    let generationAdvanced = false;
+    const saveMaterialConflicts = (unresolved: Map<string, string | null>, reopened = false) => {
+      mkdirSync(materialConflictsDir, { recursive: true, mode: 0o700 });
+      if (!unresolved.size && !materialRulings.size) {
+        rmSync(materialConflictsPath, { force: true });
+        return;
+      }
+      if (
+        !generationAdvanced &&
+        (reopened ||
+          hasAnonymousLegacyHold ||
+          [...unresolved.keys()].some((key) => !previousMaterialConflicts.has(key)))
+      ) {
+        const generationTemp = `${conflictGenerationPath}.${process.pid}.tmp`;
+        writeFileSync(generationTemp, String(conflictGeneration + 1), { mode: 0o600 });
+        renameSync(generationTemp, conflictGenerationPath);
+        conflictGeneration++;
+        generationAdvanced = true;
+      }
+      const temporary = `${materialConflictsPath}.${process.pid}.tmp`;
+      writeFileSync(
+        temporary,
+        JSON.stringify([
+          ...[...unresolved].map(([key, about]) => {
+            if (key.startsWith(missingConflictPrefix)) return { kind: "missing-conflict-key", identity: key };
+            const adjudication = adjudications.get(key);
+            return about || adjudication
+              ? { key, ...(about ? { about, once: true, ...questions.get(key) } : {}), adjudication }
+              : key;
+          }),
+          ...[...materialRulings.values()].map((ruling) => ({
+            kind: "ruling",
+            ...ruling,
+            adjudication: adjudications.get(ruling.key),
+          })),
+        ]),
+        { mode: 0o600 },
+      );
+      renameSync(temporary, materialConflictsPath);
+    };
     const currentAgreementPath = join(stateDir, `${digest}.agreement-current.json`);
     const currentAgreement = existsSync(currentAgreementPath) ? readFileSync(currentAgreementPath, "utf8") : undefined;
     const replay = restoredIntentKey || existsSync(join(stateDir, "commit-intents", `${turnKey}.json`));
@@ -1300,14 +1340,19 @@ try {
       return checkedConflictSnapshot;
     };
     if (!replay) {
+      let reopened = false;
       for (const [key, ruling] of materialRulings) {
         if (ruling.snapshot === conflictSnapshot()) continue;
         materialRulings.delete(key);
         previousMaterialConflicts.set(key, null);
+        reopened = true;
       }
       for (const [key, question] of questions) {
-        if (question.snapshot !== conflictSnapshot()) previousMaterialConflicts.set(key, null);
+        if (question.snapshot === conflictSnapshot()) continue;
+        previousMaterialConflicts.set(key, null);
+        reopened = true;
       }
+      if (reopened) saveMaterialConflicts(previousMaterialConflicts, true);
     }
     const currentConflictAnswer = (answer: { about?: unknown; title?: unknown; options?: unknown }) => {
       const key = conflictKey(answer.about);
@@ -2869,39 +2914,6 @@ try {
       );
       closeSync(materialFd);
       if (agent.error || agent.status !== 0) throw new Error("Alignment session failed");
-      let generationAdvanced = false;
-      const saveMaterialConflicts = (unresolved: Map<string, string | null>) => {
-        mkdirSync(materialConflictsDir, { recursive: true, mode: 0o700 });
-        if (!unresolved.size && !materialRulings.size) {
-          rmSync(materialConflictsPath, { force: true });
-          return;
-        }
-        if (
-          !generationAdvanced &&
-          (hasAnonymousLegacyHold || [...unresolved.keys()].some((key) => !previousMaterialConflicts.has(key)))
-        ) {
-          const generationTemp = `${conflictGenerationPath}.${process.pid}.tmp`;
-          writeFileSync(generationTemp, String(conflictGeneration + 1), { mode: 0o600 });
-          renameSync(generationTemp, conflictGenerationPath);
-          generationAdvanced = true;
-        }
-        const temporary = `${materialConflictsPath}.${process.pid}.tmp`;
-        writeFileSync(
-          temporary,
-          JSON.stringify([
-            ...[...unresolved].map(([key, about]) => {
-              if (key.startsWith(missingConflictPrefix)) return { kind: "missing-conflict-key", identity: key };
-              const adjudication = adjudications.get(key);
-              return about || adjudication
-                ? { key, ...(about ? { about, once: true, ...questions.get(key) } : {}), adjudication }
-                : key;
-            }),
-            ...[...materialRulings.values()].map((ruling) => ({ kind: "ruling", ...ruling })),
-          ]),
-          { mode: 0o600 },
-        );
-        renameSync(temporary, materialConflictsPath);
-      };
       const verifyRulingDraft = (title: string, draft: string, rulings: ConflictRuling[]) => {
         const payload = {
           title,
@@ -2949,16 +2961,22 @@ try {
       };
       const malformedConflicts = new Set<string>();
       const replacedHistoricalHolds = new Map<string, number>();
+      const conflictsBeforeQuestions = new Map(previousMaterialConflicts);
+      const invalidConflictCard = (entry: object) =>
+        Boolean(
+          resultFrom({ outcome: "done", receipt: { ask: [{ ...entry, key: "issue-conflict-check" }] } }, {}).problem,
+        );
       const recordRejectedConflict = (entry: unknown, index: number) => {
         if (
           !entry ||
           typeof entry !== "object" ||
           !("key" in entry) ||
           typeof entry.key !== "string" ||
-          !entry.key.startsWith(conflictPrefix) ||
-          entry.key.startsWith(adjudicationPrefix)
+          !entry.key.startsWith(conflictPrefix)
         )
           return;
+        const invalidCard = invalidConflictCard(entry);
+        if (!invalidCard && entry.key.startsWith(adjudicationPrefix)) return;
         const title = "title" in entry ? entry.title : undefined;
         const text = "text" in entry ? entry.text : undefined;
         const options = "options" in entry ? entry.options : undefined;
@@ -2970,6 +2988,7 @@ try {
           options: Array.isArray(options) ? options.map(normalizeConflictText) : options,
         };
         if (
+          !invalidCard &&
           [evidence, normalized].some((body) => !resultFrom({ outcome: "done", receipt: { ask: [body] } }, {}).problem)
         ) {
           malformedConflicts.add(identity);
@@ -3008,7 +3027,11 @@ try {
         if (!Array.isArray(asks)) return resultFrom(message, {}).problem;
         // The hub limit applies to the published replacement card.
         const ask = asks.map((entry, index) => {
-          if (malformedConflict(entry)) {
+          if (
+            typeof entry?.key === "string" &&
+            entry.key.startsWith(conflictPrefix) &&
+            (malformedConflict(entry) || invalidConflictCard(entry))
+          ) {
             if (message.outcome !== "failed") recordRejectedConflict(entry, index);
             return { ...entry, key: "issue-invalid-conflict-key" };
           }
@@ -3018,9 +3041,22 @@ try {
         });
         return resultFrom({ ...message, receipt: { ...message.receipt, ask } }, {}).problem;
       };
+      const persistRejectedConflicts = () => {
+        let changed = false;
+        for (const identity of replacedHistoricalHolds.keys()) {
+          if (conflictsBeforeQuestions.delete(identity)) changed = true;
+        }
+        for (const identity of malformedConflicts) {
+          if (conflictsBeforeQuestions.has(identity)) continue;
+          conflictsBeforeQuestions.set(identity, null);
+          changed = true;
+        }
+        if (changed) saveMaterialConflicts(conflictsBeforeQuestions);
+      };
       const originalMessage = readAlignmentMessage(agent.stdout);
       let parsed = originalMessage;
       let problem = alignmentProblem(parsed);
+      persistRejectedConflicts();
       for (let attempt = 0; problem && attempt < 2; attempt++) {
         const repaired = spawnSync(
           config.developmentLauncher,
@@ -3057,14 +3093,8 @@ try {
         if (revised.outcome === "failed" && originalMessage.outcome !== "failed") break;
         parsed = revised;
         problem = alignmentProblem(parsed);
+        persistRejectedConflicts();
       }
-      const conflictsBeforeQuestions = new Map(previousMaterialConflicts);
-      for (const identity of replacedHistoricalHolds.keys()) conflictsBeforeQuestions.delete(identity);
-      for (const identity of malformedConflicts) {
-        if (!conflictsBeforeQuestions.has(identity)) conflictsBeforeQuestions.set(identity, null);
-      }
-      if ([...malformedConflicts].some((identity) => !previousMaterialConflicts.has(identity)))
-        saveMaterialConflicts(conflictsBeforeQuestions);
       if (problem) {
         parsed = {
           ...originalMessage,

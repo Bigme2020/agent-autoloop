@@ -2504,8 +2504,14 @@ test("a material conflict with an invalid card body needs an occurrence-specific
   materialConflictFlow("body"));
 test("a parse-rejected receipt with a material conflict still blocks old confirmation", () =>
   materialConflictFlow("parse"));
+test("a valid conflict key with an invalid body blocks old confirmation and gets a recovery card", () =>
+  materialConflictFlow("valid-key-body"));
+test("a resolved recovery card reopens after verified materials drift and requires fresh confirmation", () =>
+  materialConflictFlow("recovery-drift"));
 
-async function materialConflictFlow(scenario: "full" | "mixed" | "unrelated" | "legacy" | "body" | "parse") {
+async function materialConflictFlow(
+  scenario: "full" | "mixed" | "unrelated" | "legacy" | "body" | "parse" | "valid-key-body" | "recovery-drift",
+) {
   const id = `CONFLICT-${scenario}`;
   const next = { ...item, id, rootId: id, description: "PRD 原要求：显示所有头像。" };
   const priorConfig = readFileSync(configPath);
@@ -2625,7 +2631,13 @@ async function materialConflictFlow(scenario: "full" | "mixed" | "unrelated" | "
       });
       await drain();
     };
-    if (scenario === "legacy" || scenario === "body" || scenario === "parse") {
+    if (
+      scenario === "legacy" ||
+      scenario === "body" ||
+      scenario === "parse" ||
+      scenario === "valid-key-body" ||
+      scenario === "recovery-drift"
+    ) {
       const cardState = async (): Promise<
         { id: number; title: string; text: string; state: string; options: string[] }[]
       > => (await owner.state()).cards;
@@ -2661,6 +2673,9 @@ async function materialConflictFlow(scenario: "full" | "mixed" | "unrelated" | "
           JSON.stringify([{ kind: "missing-conflict-key", identity: `missing-material-conflict:${identity}` }]),
         );
         await emitConflictTurn("body", [invalidBody]);
+      } else if (scenario === "valid-key-body" || scenario === "recovery-drift") {
+        const entry = scenario === "valid-key-body" ? conflict.ask[0] : missingKey;
+        await emitConflictTurn("invalid-body", [{ ...entry, title: "冲".repeat(201) }]);
       } else {
         await emitConflictTurn("parse", [missingKey, draft], { unauthorized: true });
         assert.ok((await cardState()).some((card) => card.title === "请核对需求对齐会话"));
@@ -2710,6 +2725,47 @@ async function materialConflictFlow(scenario: "full" | "mixed" | "unrelated" | "
       const confirmation = await chooseDesign(newDraft, false);
       assert.match((await cardState()).find((card) => card.id === confirmation.id)?.text ?? "", /已确认的裁定/);
       assert.doesNotMatch(readFileSync(launchLog, "utf8"), /development/);
+      if (scenario === "recovery-drift") {
+        writeFileSync(
+          configPath,
+          JSON.stringify({
+            ...JSON.parse(readFileSync(configPath, "utf8")),
+            designVerifier: [process.execPath, "-e", "process.stdout.write('changed-revision')", "--"],
+          }),
+        );
+        await emitConflictTurn("drift", [conflict.ask[1], draft]);
+        const reopenedSibling = await open(conflict.ask[1].title);
+        assert.ok(reopenedSibling);
+        assert.notEqual(reopenedSibling.id, sibling.id);
+        const reopened = (await cardState()).find(
+          (card) => card.state === "open" && card.title === adjudications[0].title,
+        );
+        assert.ok(reopened, "verified drift must reopen the same recovery occurrence");
+        assert.notEqual(reopened.id, adjudications[0].id);
+        writeDraft();
+        await owner.answer(confirmation.id, { choice: 0 });
+        await drain();
+        assert.doesNotMatch(readFileSync(launchLog, "utf8"), /development/);
+        assert.ok(!(await open(draft.title)));
+        await owner.answer(reopened.id, { choice: 0 });
+        await drain();
+        assert.ok(!(await open(draft.title)), "both drifted rulings need fresh answers");
+        await owner.answer(reopenedSibling.id, { choice: 0 });
+        await drain();
+        const fresh = await open(draft.title);
+        assert.ok(fresh);
+        assert.notEqual(fresh.id, newDraft.id);
+        const freshConfirmation = await chooseDesign(fresh, false);
+        assert.doesNotMatch(readFileSync(launchLog, "utf8"), /development/);
+        await owner.answer(freshConfirmation.id, { choice: 0 });
+        await drain();
+        assert.equal(
+          readFileSync(launchLog, "utf8")
+            .split("\n")
+            .filter((line) => line === "development").length,
+          1,
+        );
+      }
       return;
     }
     if (scenario === "mixed") {
