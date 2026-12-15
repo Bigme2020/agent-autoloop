@@ -31,8 +31,24 @@ import {
 import { resumeDispatch } from "./resume.ts";
 import { workspaceStateDir } from "./workspace.ts";
 import { lockWorkspace } from "./workspace-lock.ts";
+import {
+  clearStopFenceRef,
+  readStopFencePending,
+  registerStopFenceRef,
+  StopFencePausedError,
+  withStopFence,
+  writeStopFence,
+} from "./stop-fence.ts";
+import { installCommitUnderStopFence, installUnattemptedCommitUnderStopFence } from "./commit-install-fence.ts";
+import { prepareRefTransaction } from "./ref-transaction.ts";
+import { cleanupOwnedIndex } from "./index-lock.ts";
+import {
+  classifyCommitInstallOperation,
+  installReflogMessage,
+  proveLocalCommitInstall,
+} from "./local-install-proof.ts";
 import { preflight, protectedWorkspace } from "./launcher-preflight.ts";
-import { publishProgress, publishRealignmentProgress } from "./progress.ts";
+import { publishProgress, publishRealignmentProgress, retryPendingRealignmentProgress } from "./progress.ts";
 import { readableScreenshot } from "./screenshot.ts";
 import { materialsChanged } from "./material-comparison.ts";
 import { designEvidence, verifyDesign } from "./design-evidence.ts";
@@ -49,6 +65,14 @@ let recoveryCardOpen = false;
 let stoppedPath = "";
 let stoppedItem = "";
 let stoppedTitle = "";
+const confirmedStopped = () => {
+  try {
+    const marker = JSON.parse(readFileSync(stoppedPath, "utf8"));
+    return marker?.id === stoppedItem && typeof marker.title === "string" && !readStopFencePending(stoppedPath);
+  } catch {
+    return false;
+  }
+};
 type PendingTimer = { key: string; at: string; about: string; once?: boolean };
 const pendingTimers = new Map<string, PendingTimer>();
 const recoveredTimerKeys = new Set<string>();
@@ -713,9 +737,187 @@ try {
   if (typeof recoveredDetail?.id !== "string" || !recoveredDetail.id) throw new Error("Invalid tracker dispatch");
   stoppedItem = recoveredDetail.id;
   stoppedPath = join(stateDir, `${createHash("sha256").update(stoppedItem).digest("hex")}.stopped.json`);
+  const indexAttemptsDir = join(stateDir, "index-attempts");
+  const indexAttemptPath = join(indexAttemptsDir, `${intentKey}.json`);
+  const persistIndexAttempt = (token: string) => {
+    mkdirSync(indexAttemptsDir, { recursive: true, mode: 0o700 });
+    const temporary = `${indexAttemptPath}.${process.pid}.tmp`;
+    const fd = openSync(temporary, "wx", 0o600);
+    try {
+      writeFileSync(fd, token);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(temporary, indexAttemptPath);
+    const directory = openSync(dirname(indexAttemptPath), "r");
+    try {
+      fsyncSync(directory);
+    } finally {
+      closeSync(directory);
+    }
+  };
+  if (earlyIntent && existsSync(indexAttemptPath)) {
+    const digest = createHash("sha256").update(stoppedItem).digest("hex");
+    const identityPath = join(stateDir, `${digest}.json`);
+    const identity = JSON.parse(readFileSync(identityPath, "utf8"));
+    if (
+      identity.id !== stoppedItem ||
+      typeof identity.key !== "string" ||
+      !/^[A-Za-z0-9_-]+$/.test(identity.key) ||
+      typeof identity.slug !== "string" ||
+      !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(identity.slug)
+    )
+      throw new Error("Invalid workspace identity");
+    const suffix = `${identity.key}-${identity.slug}`;
+    const ownerPath = join(stateDir, `owner-${createHash("sha256").update(suffix).digest("hex")}`);
+    const workspace = join(dirname(resolve(process.cwd())), `${process.cwd().split("/").at(-1)}-worktree-${suffix}`);
+    const route = recovered.context.answers
+      .map((answer: { about?: unknown }) => routeFor(answer, stoppedItem))
+      .find(
+        (candidate: { reference?: unknown; hash?: unknown } | undefined) =>
+          candidate?.reference === reference && candidate.hash === earlyIntent.agreement,
+      );
+    if (
+      readFileSync(ownerPath, "utf8") !== digest ||
+      earlyIntent.itemId !== stoppedItem ||
+      earlyIntent.reference !== reference ||
+      earlyIntent.ref !== `refs/heads/feature/jy/${suffix}` ||
+      realpathSync(earlyIntent.path) !== realpathSync(workspace) ||
+      !route
+    )
+      throw new Error("Invalid commit intent");
+    const attemptToken = readFileSync(indexAttemptPath, "utf8");
+    withStopFence(
+      stateDir,
+      stoppedItem,
+      () => {
+        if (
+          readFileSync(earlyIntentPath, "utf8") !== JSON.stringify(earlyIntent) ||
+          readFileSync(identityPath, "utf8") !== JSON.stringify(identity)
+        )
+          throw new Error("Invalid commit intent");
+        const token = readFileSync(indexAttemptPath, "utf8");
+        if (token !== attemptToken) throw new Error("Invalid index attempt");
+        const gitEnv = { PATH: process.env.PATH, HOME: dir, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
+        const git = spawnSync("git", ["rev-parse", "--git-common-dir", "--git-path", "index"], {
+          cwd: workspace,
+          env: gitEnv,
+          encoding: "utf8",
+        });
+        const [common, index] = git.stdout.trim().split("\n");
+        const registered = spawnSync("git", ["worktree", "list", "--porcelain", "-z"], {
+          cwd: process.cwd(),
+          env: gitEnv,
+          encoding: "utf8",
+        });
+        if (
+          git.error ||
+          git.status !== 0 ||
+          !common ||
+          !index ||
+          realpathSync(resolve(workspace, common)) !== realpathSync(dirname(stateDir)) ||
+          registered.error ||
+          registered.status !== 0 ||
+          !registered.stdout.split("\0").includes(`worktree ${realpathSync(workspace)}`) ||
+          readFileSync(earlyIntentPath, "utf8") !== JSON.stringify(earlyIntent) ||
+          readFileSync(indexAttemptPath, "utf8") !== token ||
+          readFileSync(ownerPath, "utf8") !== digest
+        )
+          throw new Error("Invalid workspace index");
+        cleanupOwnedIndex(resolve(workspace, index), token);
+      },
+      true,
+    );
+  }
   if (existsSync(stoppedPath)) {
     const saved = JSON.parse(readFileSync(stoppedPath, "utf8"));
+    if (!saved || typeof saved !== "object" || saved.id !== stoppedItem || typeof saved.title !== "string")
+      throw new Error("Invalid stop fence");
     stoppedTitle = saved.title;
+    if (earlyIntent && !readStopFencePending(stoppedPath)) {
+      const journal = readFileSync(earlyIntentPath, "utf8");
+      const intent = JSON.parse(journal);
+      const digest = createHash("sha256").update(stoppedItem).digest("hex");
+      const identityPath = join(stateDir, `${digest}.json`);
+      const identity = JSON.parse(readFileSync(identityPath, "utf8"));
+      const suffix = `${identity.key}-${identity.slug}`;
+      const ownerPath = join(stateDir, `owner-${createHash("sha256").update(suffix).digest("hex")}`);
+      const workspace = join(dirname(resolve(process.cwd())), `${process.cwd().split("/").at(-1)}-worktree-${suffix}`);
+      const authenticated = () => {
+        const route = recovered.context.answers
+          .map((answer: { about?: unknown }) => routeFor(answer, stoppedItem))
+          .find(
+            (candidate: { reference?: unknown; hash?: unknown } | undefined) =>
+              candidate?.reference === reference && candidate.hash === intent.agreement,
+          );
+        return (
+          identity.id === stoppedItem &&
+          typeof identity.key === "string" &&
+          /^[A-Za-z0-9_-]+$/.test(identity.key) &&
+          typeof identity.slug === "string" &&
+          /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(identity.slug) &&
+          readFileSync(ownerPath, "utf8") === digest &&
+          intent.itemId === stoppedItem &&
+          intent.reference === reference &&
+          realpathSync(intent.path) === realpathSync(workspace) &&
+          intent.ref === `refs/heads/feature/jy/${suffix}` &&
+          !!route &&
+          intent.installState === "attempted" &&
+          intent.installed === undefined &&
+          /^[a-f0-9]{64}$/.test(intent.indexDigest ?? "") &&
+          readFileSync(identityPath, "utf8") === JSON.stringify(identity) &&
+          proveLocalCommitInstall({ cwd: workspace, stateDirectory: stateDir, intent }).kind === "repairable"
+        );
+      };
+      if (authenticated()) {
+        const env = {
+          PATH: process.env.PATH,
+          HOME: dir,
+          GIT_CONFIG_NOSYSTEM: "1",
+          GIT_CONFIG_GLOBAL: "/dev/null",
+          GIT_NO_LAZY_FETCH: "1",
+          GIT_NO_REPLACE_OBJECTS: "1",
+        };
+        const git = (index: string | undefined, ...args: string[]) => {
+          const result = spawnSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", ...args], {
+            cwd: workspace,
+            env: { ...env, GIT_INDEX_FILE: index },
+            encoding: "utf8",
+          });
+          if (result.error || result.status !== 0) throw new Error("Stopped commit repair failed");
+          return result.stdout.trim();
+        };
+        const index = resolve(workspace, git(undefined, "rev-parse", "--git-path", "index"));
+        const digestIndex = createHash("sha256").update(readFileSync(index)).digest("hex");
+        if (digestIndex !== intent.indexDigest) throw new Error("Workspace index changed");
+        const candidate = join(dir, "stopped-repair-index");
+        git(candidate, "read-tree", intent.commit);
+        const repaired = installCommitUnderStopFence({
+          stateDirectory: stateDir,
+          itemId: stoppedItem,
+          head: intent.head,
+          commit: intent.commit,
+          mode: "install",
+          expectedRef: intent.commit,
+          journalUnchanged: () => readFileSync(earlyIntentPath, "utf8") === journal,
+          currentRef: () => git(undefined, "rev-parse", "--verify", intent.ref),
+          advanceRef: () => {
+            throw new Error("Stopped commit cannot advance ref");
+          },
+          validateRecoveryIndex: () => {
+            if (!authenticated()) throw new Error("Invalid stopped commit repair");
+          },
+          proveInstalled: () => false,
+          markInstalled: () => {
+            throw new Error("Stopped commit cannot mark installed");
+          },
+          freshIndex: { index, digest: digestIndex, prepared: readFileSync(candidate) },
+          persistIndexAttempt,
+        });
+        if (repaired) throw new Error("Stopped commit index repaired");
+      }
+    }
     throw new Error("Work item no longer eligible");
   }
   continuationIndex = join(
@@ -782,7 +984,19 @@ try {
         );
       }
     }
-    process.stdout.write(withPendingTimer(readFileSync(receiptPath, "utf8")));
+    const cachedReceipt = withPendingTimer(readFileSync(receiptPath, "utf8"));
+    withStopFence(
+      stateDir,
+      stoppedItem,
+      (path) => {
+        if (existsSync(path)) {
+          stoppedTitle = JSON.parse(readFileSync(path, "utf8")).title;
+          throw new Error("Work item no longer eligible");
+        }
+        process.stdout.write(cachedReceipt);
+      },
+      true,
+    );
   } else {
     if (!adapter || !configPath) throw new Error("Missing receiver configuration");
     const config = JSON.parse(readFileSync(configPath, "utf8"));
@@ -995,8 +1209,7 @@ try {
       if (fresh?.ineligible === true && fresh.item?.id === itemId && typeof fresh.item?.title === "string") {
         stoppedTitle = fresh.item.title;
         if (!unlock) unlock = lockWorkspace(stateDir, `alignment:${itemId}`);
-        if (!existsSync(stoppedPath))
-          writeFileSync(stoppedPath, JSON.stringify({ title: stoppedTitle }), { mode: 0o600, flag: "wx" });
+        writeStopFence(stateDir, { id: itemId, title: stoppedTitle, verified: true });
         throw new Error("Work item no longer eligible");
       }
       return fresh;
@@ -1031,6 +1244,41 @@ try {
         return route ? [route] : [];
       },
     );
+    const agreementDir = join(stateDir, "agreements");
+    const authenticatedAgreementFor = (candidate: { kind: string; hash: string; materials?: unknown }) => {
+      if (candidate.kind === "design") return undefined;
+      const path = join(agreementDir, `${digest}.${candidate.hash}.json`);
+      if (!existsSync(path)) return undefined;
+      const agreement = JSON.parse(readFileSync(path, "utf8"));
+      return createHash("sha256").update(JSON.stringify(agreement)).digest("hex") === candidate.hash &&
+        agreement.materialSnapshot !== undefined &&
+        candidate.materials &&
+        createHash("sha256").update(JSON.stringify(candidate.materials)).digest("hex") === agreement.materialSnapshot
+        ? agreement.text
+        : undefined;
+    };
+    const acceptedAgreementCards = new Set<number>();
+    for (const answer of recovered.context.answers as {
+      card?: unknown;
+      about?: unknown;
+      title?: unknown;
+      options?: unknown;
+      choice?: unknown;
+    }[]) {
+      if (typeof answer.card !== "number" || !Number.isSafeInteger(answer.card)) continue;
+      const reference = typeof answer.about === "string" ? answer.about.split("\n", 1)[0] : undefined;
+      const candidate = routeFor(answer, itemId);
+      if (
+        typeof reference === "string" &&
+        recovered.references.includes(reference) &&
+        candidate?.kind === "agreement" &&
+        authenticatedAgreementFor(candidate) !== undefined
+      )
+        acceptedAgreementCards.add(answer.card);
+    }
+    for (const card of acceptedAgreementCards)
+      retryPendingRealignmentProgress(stateDir, itemId, `card:${card}`, publish);
+
     let route = routed[0];
     if (route && routed.some((answerRoute: { hash: string }) => answerRoute.hash !== route.hash)) {
       cmuxEntry = undefined;
@@ -1079,7 +1327,6 @@ try {
     };
     writeFileSync(materialTemp, JSON.stringify({ ...materialContext, tracker: result.materials }), { mode: 0o600 });
     renameSync(materialTemp, materialPath);
-    const agreementDir = join(stateDir, "agreements");
     mkdirSync(agreementDir, { recursive: true, mode: 0o700 });
     const routesDir = join(stateDir, "agreement-routes");
     mkdirSync(routesDir, { recursive: true, mode: 0o700 });
@@ -1120,14 +1367,7 @@ try {
       route && route.kind !== "design"
         ? JSON.parse(readFileSync(join(agreementDir, `${digest}.${route.hash}.json`), "utf8"))
         : undefined;
-    const authenticatedAgreement =
-      routeAgreement &&
-      createHash("sha256").update(JSON.stringify(routeAgreement)).digest("hex") === route.hash &&
-      routeAgreement.materialSnapshot !== undefined &&
-      route.materials &&
-      createHash("sha256").update(JSON.stringify(route.materials)).digest("hex") === routeAgreement.materialSnapshot
-        ? routeAgreement.text
-        : undefined;
+    const authenticatedAgreement = route ? authenticatedAgreementFor(route) : undefined;
     if (
       route &&
       !restoredIntentKey &&
@@ -1145,16 +1385,23 @@ try {
       route = undefined;
     }
     const verificationIntentPath = join(stateDir, "commit-intents", `${restoredIntentKey ?? turnKey}.json`);
-    const verificationIntent = existsSync(verificationIntentPath)
-      ? JSON.parse(readFileSync(verificationIntentPath, "utf8"))
+    const verificationIntentJournal = existsSync(verificationIntentPath)
+      ? readFileSync(verificationIntentPath, "utf8")
       : undefined;
-    const installedProof =
+    const verificationIntent = verificationIntentJournal ? JSON.parse(verificationIntentJournal) : undefined;
+    const markerlessInstallJournal =
       verificationIntent &&
-      typeof verificationIntent.commit === "string" &&
-      verificationIntent.installed === verificationIntent.commit;
+      verificationIntent.installed !== verificationIntent.commit &&
+      proveLocalCommitInstall({ cwd: result.path, stateDirectory: stateDir, intent: verificationIntent }).kind ===
+        "installed"
+        ? verificationIntentJournal
+        : undefined;
+    const installedProof =
+      !!verificationIntent &&
+      (verificationIntent.installed === verificationIntent.commit || markerlessInstallJournal !== undefined);
     if (route?.binding?.mode === "frontend") {
       const pending = verificationIntent;
-      if (!pending || pending.installed !== pending.commit) {
+      if (!installedProof) {
         try {
           verifyDesign(config, itemId, route.binding.design);
         } catch (error) {
@@ -1317,7 +1564,24 @@ try {
         const previousAgreement = JSON.parse(
           readFileSync(join(agreementDir, `${digest}.${route.baseAgreement}.json`), "utf8"),
         );
-        publishRealignmentProgress(stateDir, itemId, previousAgreement.text, agreement.text, publish);
+        const previousBindingPath = join(agreementDir, `${digest}.${route.baseAgreement}.binding.json`);
+        const previousBinding = existsSync(previousBindingPath)
+          ? JSON.parse(readFileSync(previousBindingPath, "utf8"))
+          : undefined;
+        const confirmation = recovered.context.answers.find(
+          (answer: { about?: unknown }) => JSON.stringify(routeFor(answer, itemId)) === JSON.stringify(route),
+        );
+        if (!Number.isSafeInteger(confirmation?.card)) throw new Error("Missing confirmed agreement card");
+        publishRealignmentProgress(
+          stateDir,
+          itemId,
+          `card:${confirmation.card}`,
+          previousAgreement.text,
+          agreement.text,
+          previousBinding?.design,
+          selected.design,
+          publish,
+        );
       } else {
         publishProgress(stateDir, itemId, "agreement", `需求已确认\n${agreement.text}`, publish);
       }
@@ -1358,6 +1622,83 @@ try {
           GIT_CONFIG_GLOBAL: "/dev/null",
         };
         const hardenGit = ["-c", "core.fsync=objects,reference,index", "-c", "core.fsyncMethod=fsync"];
+        const prepareInstalledRef = async (
+          markerPath: string,
+          expected: string,
+          next: string,
+          transactionId: string,
+        ) => {
+          const common = spawnSync("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], {
+            cwd: result.path,
+            env: gitEnv,
+            encoding: "utf8",
+          });
+          if (common.error || common.status !== 0) throw new Error("Invalid Git common directory");
+          registerStopFenceRef(markerPath, {
+            worktree: result.path,
+            commonDirectory: common.stdout.trim(),
+            ref: pinnedRef,
+          });
+          const transaction = await prepareRefTransaction({
+            cwd: result.path,
+            env: gitEnv,
+            ref: pinnedRef,
+            expected,
+            next,
+            reflogMessage: installReflogMessage(transactionId),
+          });
+          let reflogDigest: string;
+          try {
+            const reflog = spawnSync(
+              "git",
+              ["rev-parse", "--path-format=absolute", "--git-path", `logs/${pinnedRef}`],
+              { cwd: result.path, env: gitEnv, encoding: "utf8" },
+            );
+            if (reflog.error || reflog.status !== 0) throw new Error("Invalid ref reflog");
+            reflogDigest = createHash("sha256").update(readFileSync(reflog.stdout.trim())).digest("hex");
+          } catch (error) {
+            await transaction.abort();
+            clearStopFenceRef(markerPath);
+            throw error;
+          }
+          const close = async (operation: () => Promise<void>) => {
+            await operation();
+            clearStopFenceRef(markerPath);
+          };
+          return { reflogDigest, commit: () => close(transaction.commit), abort: () => close(transaction.abort) };
+        };
+        const prepareIndex = (head: string, candidate: string) => {
+          const indexPathResult = spawnSync("git", [...hardenGit, "rev-parse", "--git-path", "index"], {
+            cwd: result.path,
+            env: gitEnv,
+            encoding: "utf8",
+          });
+          if (indexPathResult.error || indexPathResult.status !== 0) throw new Error("Workspace index changed");
+          const index = resolve(result.path, indexPathResult.stdout.trim());
+          const preimage = readFileSync(index);
+          const digest = createHash("sha256").update(preimage).digest("hex");
+          const validationIndex = join(dir, "validation-index");
+          writeFileSync(validationIndex, preimage, { mode: 0o600 });
+          const validation = spawnSync(
+            "git",
+            [
+              ...hardenGit,
+              "diff-index",
+              "--cached",
+              "--quiet",
+              "--ita-visible-in-index",
+              "--ignore-submodules=none",
+              head,
+              "--",
+            ],
+            {
+              cwd: result.path,
+              env: { ...gitEnv, GIT_INDEX_FILE: validationIndex },
+            },
+          );
+          if (validation.error || validation.status !== 0) throw new Error("Workspace index changed");
+          return { index, digest, prepared: readFileSync(candidate) };
+        };
         const directRef = () => {
           const symbolic = spawnSync("git", ["symbolic-ref", "-q", pinnedRef], { cwd: result.path, env: gitEnv });
           if (symbolic.error || symbolic.status !== 1) throw new Error("Task ref changed");
@@ -1465,11 +1806,15 @@ try {
           };
           check(expected);
           if (next) {
-            const command = spawnSync("git", [...hardenGit, "update-ref", "--no-deref", pinnedRef, next, expected], {
-              cwd: result.path,
-              env: gitEnv,
-              encoding: "utf8",
-            });
+            const command = spawnSync(
+              "git",
+              [...hardenGit, "update-ref", "--create-reflog", "--no-deref", pinnedRef, next, expected],
+              {
+                cwd: result.path,
+                env: gitEnv,
+                encoding: "utf8",
+              },
+            );
             if (command.error || command.status !== 0) throw new Error("Task ref changed");
           }
           check(next ?? expected);
@@ -1520,6 +1865,22 @@ try {
             throw error;
           }
         };
+        const writeAttemptedIntent = (temporary: string, attempted: string) => {
+          writeFileSync(temporary, attempted, { mode: 0o600 });
+          const file = openSync(temporary, "r");
+          try {
+            fsyncSync(file);
+          } finally {
+            closeSync(file);
+          }
+          renameSync(temporary, intentPath);
+          const directory = openSync(intentsDir, "r");
+          try {
+            fsyncSync(directory);
+          } finally {
+            closeSync(directory);
+          }
+        };
         const markInstalled = () => {
           const temporary = `${intentPath}.${process.pid}.installed.tmp`;
           const intent = JSON.parse(readFileSync(intentPath, "utf8"));
@@ -1553,7 +1914,10 @@ try {
           }
         }
         if (existsSync(intentPath)) {
-          const pending = JSON.parse(readFileSync(intentPath, "utf8"));
+          const pendingJournal = readFileSync(intentPath, "utf8");
+          const pending = JSON.parse(pendingJournal);
+          if (markerlessInstallJournal !== undefined && markerlessInstallJournal !== pendingJournal)
+            throw new Error("Commit installation is ambiguous");
           if (selected.mode === "frontend" && approvedScreenshot) {
             if (
               pending.reference !== reference ||
@@ -1595,7 +1959,8 @@ try {
               throw new Error("Commit installation is ambiguous");
             try {
               // Installed intents retry tracker writeback without inspecting later edits.
-              if (pending.installed !== pending.commit) checkScreenshot(approvedScreenshot);
+              if (pending.installed !== pending.commit && markerlessInstallJournal !== pendingJournal)
+                checkScreenshot(approvedScreenshot);
             } catch (error) {
               if (
                 !existsSync(screenshotCurrentPath) ||
@@ -1628,11 +1993,13 @@ try {
           }
         }
         if (existsSync(intentPath)) {
-          const intent = JSON.parse(readFileSync(intentPath, "utf8"));
+          let intentJournal = readFileSync(intentPath, "utf8");
+          const intent = JSON.parse(intentJournal);
           if (selected.mode === "frontend") {
             if (!approvedScreenshot || JSON.stringify(intent.screenshot) !== JSON.stringify(approvedScreenshot))
               throw new Error("Frontend screenshot approval required");
-            if (intent.installed !== intent.commit) checkScreenshot(approvedScreenshot);
+            if (intent.installed !== intent.commit && markerlessInstallJournal !== intentJournal)
+              checkScreenshot(approvedScreenshot);
           }
           const intentMessage = typeof intent.receipt === "string" ? readMessage(intent.receipt) : undefined;
           if (
@@ -1719,33 +2086,131 @@ try {
           refTransaction(current);
           if (intent.installed !== undefined && intent.installed !== intent.commit)
             throw new Error("Invalid commit intent");
-          if (intent.installed === intent.commit) {
-            if (current !== intent.commit) throw new Error("Task ref changed");
-          } else {
-            if ((route?.conflictGeneration ?? 0) !== conflictGeneration)
+          if (intent.installed === intent.commit && current !== intent.commit) throw new Error("Task ref changed");
+          const operationCurrent = directRef();
+          const latestProof =
+            markerlessInstallJournal !== undefined ||
+            (intent.installed !== intent.commit && operationCurrent === intent.commit)
+              ? proveLocalCommitInstall({ cwd: result.path, stateDirectory: stateDir, intent })
+              : undefined;
+          const operation = classifyCommitInstallOperation({
+            markerlessIntentJournal: markerlessInstallJournal,
+            currentIntentJournal: intentJournal,
+            current: operationCurrent,
+            commit: intent.commit,
+            journalInstalled: intent.installed === intent.commit,
+            latestProof,
+          });
+          if (operation === "install" && (route?.conflictGeneration ?? 0) !== conflictGeneration)
+            throw new Error("Development agreement is no longer current");
+          if (operation === "install" && operationCurrent === intent.head) {
+            workspace("read-tree", intent.head);
+            workspace("add", "-A");
+            if (workspace("write-tree") !== intent.tree) throw new Error("Checked content changed");
+            if (readFileSync(currentAgreementPath, "utf8") !== intent.agreement)
               throw new Error("Development agreement is no longer current");
-            if (current === intent.head) {
-              workspace("read-tree", intent.head);
-              workspace("add", "-A");
-              if (workspace("write-tree") !== intent.tree) throw new Error("Checked content changed");
-              if (readFileSync(currentAgreementPath, "utf8") !== intent.agreement)
-                throw new Error("Development agreement is no longer current");
-              if (approvedScreenshot) checkScreenshot(approvedScreenshot);
-            }
-            const indexTree = git("write-tree");
-            if (indexTree !== git("rev-parse", `${intent.head}^{tree}`) && indexTree !== intent.tree)
-              throw new Error("Workspace index changed");
-            verifyDesignBeforeInstall(current === intent.head);
-            if (current === intent.head && intent.installState === "unattempted") {
-              const temporary = `${intentPath}.${process.pid}.tmp`;
-              writeFileSync(temporary, JSON.stringify({ ...intent, installState: "attempted" }), { mode: 0o600 });
-              renameSync(temporary, intentPath);
-            }
-            refTransaction(current, current === intent.head ? intent.commit : undefined);
-            git("read-tree", intent.commit);
-            refTransaction(intent.commit);
-            markInstalled();
+            if (approvedScreenshot) checkScreenshot(approvedScreenshot);
           }
+          if (operation === "install" && operationCurrent !== intent.commit) {
+            const matchesIndex = (tree: string) => {
+              const check = spawnSync(
+                "git",
+                [
+                  ...hardenGit,
+                  "-c",
+                  "core.fsmonitor=false",
+                  "diff-index",
+                  "--cached",
+                  "--quiet",
+                  "--ita-visible-in-index",
+                  "--ignore-submodules=none",
+                  tree,
+                  "--",
+                ],
+                { cwd: result.path, env: { ...gitEnv, GIT_OPTIONAL_LOCKS: "0" } },
+              );
+              if (check.error || (check.status !== 0 && check.status !== 1)) throw new Error("Workspace index changed");
+              return check.status === 0;
+            };
+            if (!matchesIndex(intent.head) && !matchesIndex(intent.tree)) throw new Error("Workspace index changed");
+          }
+          if (operation === "install") verifyDesignBeforeInstall(operationCurrent === intent.head);
+          let freshIndex: ReturnType<typeof prepareIndex> | undefined;
+          if (operation === "install" && operationCurrent === intent.head && intent.installState === "unattempted") {
+            freshIndex = prepareIndex(intent.head, checkIndex);
+          }
+          if (operation === "install" && operationCurrent === intent.head && intent.installState === "attempted") {
+            if (!/^[a-f0-9]{64}$/.test(intent.indexDigest ?? "") || !/^[a-f0-9]{64}$/.test(intent.reflogDigest ?? ""))
+              throw new Error("Unsafe commit index installation");
+            freshIndex = prepareIndex(intent.head, checkIndex);
+            if (freshIndex.digest !== intent.indexDigest) throw new Error("Workspace index changed");
+          }
+          if (operation === "install" && operationCurrent === intent.commit) {
+            if (intent.installState !== "attempted" || !/^[a-f0-9]{64}$/.test(intent.indexDigest ?? ""))
+              throw new Error("Unsafe commit index repair");
+            workspace("read-tree", intent.head);
+            workspace("add", "-A");
+            if (workspace("write-tree") !== intent.tree) throw new Error("Checked content changed");
+            freshIndex = prepareIndex(intent.head, checkIndex);
+            if (freshIndex.digest !== intent.indexDigest) throw new Error("Workspace index changed");
+          }
+          const transactionId = randomBytes(32).toString("hex");
+          const installInput = {
+            stateDirectory: stateDir,
+            itemId,
+            head: intent.head,
+            commit: intent.commit,
+            mode: operation,
+            expectedRef: operationCurrent,
+            beforeAdvance: (reflogDigest: string) => {
+              if (
+                !freshIndex ||
+                (intent.installState !== "unattempted" &&
+                  (intent.installState !== "attempted" || reflogDigest !== intent.reflogDigest))
+              )
+                throw new Error("Unsafe commit index installation");
+              const temporary = `${intentPath}.${process.pid}.tmp`;
+              const attempted = JSON.stringify({
+                ...intent,
+                installState: "attempted",
+                indexDigest: freshIndex.digest,
+                reflogDigest,
+                transactionId,
+              });
+              writeAttemptedIntent(temporary, attempted);
+              intentJournal = attempted;
+            },
+            journalUnchanged: () => readFileSync(intentPath, "utf8") === intentJournal,
+            currentRef: directRef,
+            advanceRef: (expected: string, next: string) => refTransaction(expected, next),
+            validateRecoveryIndex: () => {
+              if (proveLocalCommitInstall({ cwd: result.path, stateDirectory: stateDir, intent }).kind !== "repairable")
+                throw new Error("Workspace index changed during recovery");
+            },
+            proveInstalled: () =>
+              intent.installed === intent.commit ||
+              proveLocalCommitInstall({ cwd: result.path, stateDirectory: stateDir, intent }).kind === "installed",
+            markInstalled,
+            persistIndexAttempt,
+            freshIndex,
+          };
+          const stoppedRepair =
+            operation === "install" && operationCurrent === intent.head && freshIndex
+              ? await installUnattemptedCommitUnderStopFence({
+                  ...installInput,
+                  freshIndex,
+                  currentRef: () => {
+                    const value = directRef();
+                    refTransaction(value);
+                    return value;
+                  },
+                  prepareRef: (markerPath) => {
+                    refTransaction(intent.head);
+                    return prepareInstalledRef(markerPath, intent.head, intent.commit, transactionId);
+                  },
+                })
+              : installCommitUnderStopFence({ ...installInput, beforeAdvance: undefined });
+          if (stoppedRepair) throw new Error("Stopped commit index repaired");
           publishCommit(intent.commit);
           refTransaction(intent.commit);
           completeWorkspace(cmux, entry, `${itemId} · ${result.item.title}`);
@@ -1908,7 +2373,15 @@ try {
                 encoding: "utf8",
               });
               if (filters.error || filters.status !== 1) throw new Error("Git filters are not allowed");
-              realIndex("diff", "--cached", "--quiet");
+              realIndex(
+                "diff-index",
+                "--cached",
+                "--quiet",
+                "--ita-visible-in-index",
+                "--ignore-submodules=none",
+                "HEAD",
+                "--",
+              );
               if (git("symbolic-ref", "--no-recurse", "HEAD") !== pinnedRef) throw new Error("Task ref changed");
               if (directRef() !== pinnedHead) throw new Error("Task ref changed");
               const head = pinnedHead;
@@ -1989,7 +2462,15 @@ try {
                 )
                   throw new Error("Checked content changed");
                 if (tree === git("rev-parse", `${head}^{tree}`)) throw new Error("No changes to commit");
-                realIndex("diff", "--cached", "--quiet");
+                realIndex(
+                  "diff-index",
+                  "--cached",
+                  "--quiet",
+                  "--ita-visible-in-index",
+                  "--ignore-submodules=none",
+                  "HEAD",
+                  "--",
+                );
                 if (approvedScreenshot) {
                   checkScreenshot(approvedScreenshot);
                   if (approvedScreenshot.head !== head || approvedScreenshot.tree !== tree)
@@ -2043,23 +2524,56 @@ try {
                 rejectChangedMaterials(fresh);
                 git("add", "-A");
                 if (git("write-tree") !== tree) throw new Error("Checked content changed");
-                realIndex("diff", "--cached", "--quiet");
+                realIndex(
+                  "diff-index",
+                  "--cached",
+                  "--quiet",
+                  "--ita-visible-in-index",
+                  "--ignore-submodules=none",
+                  "HEAD",
+                  "--",
+                );
                 if (approvedScreenshot) {
                   checkScreenshot(approvedScreenshot);
                   if (readFileSync(currentAgreementPath, "utf8") !== route.hash)
                     throw new Error("Development agreement is no longer current");
                 }
                 verifyDesignBeforeInstall(true);
-                const installing = JSON.parse(readFileSync(intentPath, "utf8"));
-                const installingTemp = `${intentPath}.${process.pid}.tmp`;
-                writeFileSync(installingTemp, JSON.stringify({ ...installing, installState: "attempted" }), {
-                  mode: 0o600,
+                const freshIndex = prepareIndex(head, index);
+                let installingJournal = readFileSync(intentPath, "utf8");
+                const transactionId = randomBytes(32).toString("hex");
+                const stoppedRepair = await installUnattemptedCommitUnderStopFence({
+                  stateDirectory: stateDir,
+                  itemId,
+                  head,
+                  commit,
+                  beforeAdvance: (reflogDigest) => {
+                    const installingTemp = `${intentPath}.${process.pid}.tmp`;
+                    const attempted = JSON.stringify({
+                      ...JSON.parse(installingJournal),
+                      installState: "attempted",
+                      indexDigest: freshIndex.digest,
+                      reflogDigest,
+                      transactionId,
+                    });
+                    writeAttemptedIntent(installingTemp, attempted);
+                    installingJournal = attempted;
+                  },
+                  journalUnchanged: () => readFileSync(intentPath, "utf8") === installingJournal,
+                  currentRef: () => {
+                    const value = directRef();
+                    refTransaction(value);
+                    return value;
+                  },
+                  prepareRef: (markerPath) => {
+                    refTransaction(head);
+                    return prepareInstalledRef(markerPath, head, commit, transactionId);
+                  },
+                  markInstalled,
+                  persistIndexAttempt,
+                  freshIndex,
                 });
-                renameSync(installingTemp, intentPath);
-                refTransaction(head, commit);
-                realIndex("read-tree", commit);
-                refTransaction(commit);
-                markInstalled();
+                if (stoppedRepair) throw new Error("Stopped commit index repaired");
                 publishCommit(commit);
                 refTransaction(commit);
                 completeWorkspace(cmux, entry, `${itemId} · ${result.item.title}`);
@@ -2445,16 +2959,27 @@ try {
     }
   }
 } catch (error) {
-  if (error instanceof Error && error.message === "Development agreement is no longer current") {
+  if (error instanceof StopFencePausedError) {
+    process.stderr.write("issue receiver: Git reference transaction is still active; paused\n");
+    process.exitCode = 1;
+  } else if (error instanceof Error && error.message === "Stopped commit index repaired") {
+    // The stopped journal is repaired locally; publishing remains forbidden.
+  } else if (!(error instanceof Error && error.message === "Work item no longer eligible") && confirmedStopped()) {
+    process.stdout.write(withPendingTimer("工作项已停止，已有改动和会话已保留。\n"));
+  } else if (error instanceof Error && error.message === "Development agreement is no longer current") {
     process.stdout.write(withPendingTimer("旧卡片已失效，当前工作保持不变。\n"));
   } else if (error instanceof Error && error.message === "Work item no longer eligible" && stoppedPath) {
-    if (!unlock) unlock = lockWorkspace(dirname(stoppedPath), `alignment:${stoppedItem}`);
-    try {
-      stopWorkspace(cmux, dirname(stoppedPath), stoppedItem, stoppedTitle);
-    } catch {
-      process.stderr.write("issue receiver: cmux workspace update failed\n");
+    if (readStopFencePending(stoppedPath)) {
+      process.stdout.write("没跑成：工作项停止请求待确认，请稍后重试。\n");
+    } else {
+      if (!unlock) unlock = lockWorkspace(dirname(stoppedPath), `alignment:${stoppedItem}`);
+      try {
+        stopWorkspace(cmux, dirname(stoppedPath), stoppedItem, stoppedTitle);
+      } catch {
+        process.stderr.write("issue receiver: cmux workspace update failed\n");
+      }
+      process.stdout.write(withPendingTimer("工作项已停止，已有改动和会话已保留。\n"));
     }
-    process.stdout.write(withPendingTimer("工作项已停止，已有改动和会话已保留。\n"));
   } else {
     process.stderr.write(`issue receiver: ${error instanceof Error ? error.message : "unknown error"}\n`);
     if (cmuxEntry) {

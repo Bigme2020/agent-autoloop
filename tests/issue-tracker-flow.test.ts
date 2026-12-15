@@ -2,7 +2,17 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  linkSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { after, test } from "node:test";
@@ -10,6 +20,10 @@ import { setup } from "./helpers.ts";
 import { hubClient } from "../protocol/client.ts";
 import { readMessage, resultFrom } from "../worker/contract.ts";
 import { alignmentSession } from "../examples/recipes/issue-tracker/cmux.ts";
+import { proveLocalCommitInstall } from "../examples/recipes/issue-tracker/local-install-proof.ts";
+import { publishRealignmentProgress } from "../examples/recipes/issue-tracker/progress.ts";
+import { resumeDispatch } from "../examples/recipes/issue-tracker/resume.ts";
+import { stopFencePath } from "../examples/recipes/issue-tracker/stop-fence.ts";
 
 const home = setup("issue-receiver-flow");
 const repo = join(home, "hasaki");
@@ -82,12 +96,12 @@ writeFileSync(
 );
 writeFileSync(
   pi,
-  `#!${process.execPath}\nimport {readFileSync,appendFileSync,existsSync,writeFileSync,rmSync} from 'node:fs'; import extension from ${JSON.stringify(new URL("../examples/recipes/issue-tracker/receive-extension.ts", import.meta.url).href)}; if(!process.argv.includes('rpc')) {if(!process.argv.includes('/ship-logic') && JSON.parse(readFileSync(3,'utf8')).tracker.item.description!=='requirements') process.exit(8); appendFileSync(process.env.FAKE_PI_LOG,JSON.stringify(process.argv)+'\\n'); console.log(process.argv.includes('/ship-logic') ? process.env.FAKE_DEVELOPMENT_OUTPUT ?? '需要确认开发细节\\n\\n\\x60\\x60\\x60agent-autoloop\\n{"ask":[{"title":"开发问题","text":"请选择","options":["继续","稍后"]}]}\\n\\x60\\x60\\x60' : process.env.FAKE_PI_OUTPUT ?? '范围已整理\\n\\n\\x60\\x60\\x60agent-autoloop\\n{"ask":[{"title":"请确认","text":"核对范围","options":["继续","稍后"]}]}\\n\\x60\\x60\\x60'); } else {if(existsSync(${JSON.stringify(trackerDown)})) process.exit(7); const item=JSON.parse(readFileSync(process.env.FAKE_ITEM,'utf8')); let start; extension({events:{emit(_n,r){if(r.tool==='issue_tracker_publish_activity') { appendFileSync(${JSON.stringify(progressLog)},JSON.stringify(r.args)+'\\n'); const ledger=${JSON.stringify(join(home, "progress-ledger.json"))}; const entries=existsSync(ledger)?JSON.parse(readFileSync(ledger,'utf8')):{}; entries[r.args.metadata.idempotencyKey] ??= r.args; writeFileSync(ledger,JSON.stringify(entries)); const lost=${JSON.stringify(join(home, "lose-progress"))}; if(existsSync(lost) && ((readFileSync(lost,'utf8')==='commit' && r.args.data.activity.content.startsWith('本地提交：')) || (readFileSync(lost,'utf8')==='realignment' && r.args.data.activity.content.startsWith('需求已更新')))) { rmSync(lost); r.result=Promise.resolve({ok:false,error:new Error('response lost')}); return; }} const rows=item.children ? [item,...item.children] : [item]; const offset=r.args.metadata?.page?.offset; const body=r.tool==='issue_tracker_search'?{metadata:{page:{offset,total:1,nextOffset:null}},data:{items:[item],treeItems:rows}}:{data:rows.find(row=>row.id===r.args.data.target.id)}; r.result=Promise.resolve({ok:true,result:{details:{mcpResult:{structuredContent:body}}}})}},on(_n,fn){start=fn}}); await start({}, {shutdown(){}});}`,
+  `#!${process.execPath}\nimport {readFileSync,appendFileSync,existsSync,writeFileSync,rmSync} from 'node:fs'; import extension from ${JSON.stringify(new URL("../examples/recipes/issue-tracker/receive-extension.ts", import.meta.url).href)}; if(!process.argv.includes('rpc')) {if(!process.argv.includes('/ship-logic') && JSON.parse(readFileSync(3,'utf8')).tracker.item.description!=='requirements') process.exit(8); appendFileSync(process.env.FAKE_PI_LOG,JSON.stringify(process.argv)+'\\n'); console.log(process.argv.includes('/ship-logic') ? process.env.FAKE_DEVELOPMENT_OUTPUT ?? '需要确认开发细节\\n\\n\\x60\\x60\\x60agent-autoloop\\n{"ask":[{"title":"开发问题","text":"请选择","options":["继续","稍后"]}]}\\n\\x60\\x60\\x60' : process.env.FAKE_PI_OUTPUT ?? '范围已整理\\n\\n\\x60\\x60\\x60agent-autoloop\\n{"ask":[{"title":"请确认","text":"核对范围","options":["继续","稍后"]}]}\\n\\x60\\x60\\x60'); } else {if(existsSync(${JSON.stringify(trackerDown)})) process.exit(7); const item=JSON.parse(readFileSync(process.env.FAKE_ITEM,'utf8')); let start; extension({events:{emit(_n,r){if(r.tool==='issue_tracker_publish_activity') { appendFileSync(process.env.FAKE_PROGRESS_LOG ?? ${JSON.stringify(progressLog)},JSON.stringify(r.args)+'\\n'); const ledger=process.env.FAKE_PROGRESS_LEDGER ?? ${JSON.stringify(join(home, "progress-ledger.json"))}; const entries=existsSync(ledger)?JSON.parse(readFileSync(ledger,'utf8')):{}; entries[r.args.metadata.idempotencyKey] ??= r.args; writeFileSync(ledger,JSON.stringify(entries)); const lost=${JSON.stringify(join(home, "lose-progress"))}; if(existsSync(lost) && ((readFileSync(lost,'utf8')==='commit' && r.args.data.activity.content.startsWith('本地提交：')) || (readFileSync(lost,'utf8')==='realignment' && r.args.data.activity.content.startsWith('需求已更新')))) { rmSync(lost); r.result=Promise.resolve({ok:false,error:new Error('response lost')}); return; }} const rows=item.children ? [item,...item.children] : [item]; const offset=r.args.metadata?.page?.offset; const body=r.tool==='issue_tracker_search'?{metadata:{page:{offset,total:1,nextOffset:null}},data:{items:[item],treeItems:rows}}:{data:rows.find(row=>row.id===r.args.data.target.id)}; r.result=Promise.resolve({ok:true,result:{details:{mcpResult:{structuredContent:body}}}})}},on(_n,fn){start=fn}}); await start({}, {shutdown(){}});}`,
   { mode: 0o700 },
 );
 writeFileSync(
   launcher,
-  `#!${process.execPath}\nimport {spawnSync} from 'node:child_process'; import {existsSync,readFileSync,writeFileSync,appendFileSync} from 'node:fs'; if(process.env.ISSUE_TRACKER_RECEIVER_CONFIG || process.env.ISSUE_TRACKER_SOURCE_KEY_FILE) process.exit(9); const phase=process.argv[2]; if(phase==='preflight') {console.log(JSON.stringify({uid:process.getuid()+1,writable:[]})); process.exit(0);} appendFileSync(${JSON.stringify(launchLog)},phase+'\\n'); appendFileSync(${JSON.stringify(itemLaunchLog)},JSON.stringify({phase,cwd:process.cwd()})+'\\n'); if(phase==='development') {writeFileSync(${JSON.stringify(join(home, "agreement.json"))},readFileSync(3)); writeFileSync(${JSON.stringify(developmentContext)},readFileSync(4)); if(existsSync(${JSON.stringify(developmentEdit)})) writeFileSync('file',readFileSync(${JSON.stringify(developmentEdit)})); if(existsSync(${JSON.stringify(developmentRefAction)})) {const a=JSON.parse(readFileSync(${JSON.stringify(developmentRefAction)},'utf8')); const r=spawnSync('git',['update-ref',a.ref,a.next,a.old]); if(r.status!==0) process.exit(10);}} const output=${JSON.stringify(alignmentOutput)}; const r=spawnSync(process.argv[3],process.argv.slice(4),{stdio:phase==='development'?['inherit','inherit','inherit',3,4]:phase==='alignment'?['inherit','inherit','inherit',3]:['inherit','inherit','inherit',3],env:{...process.env,FAKE_PI_LOG:${JSON.stringify(piLog)},...(existsSync(output)?{FAKE_PI_OUTPUT:readFileSync(output,'utf8')}:{}),...(existsSync(${JSON.stringify(developmentOutput)})?{FAKE_DEVELOPMENT_OUTPUT:readFileSync(${JSON.stringify(developmentOutput)},'utf8')}:{})}}); process.exit(r.status ?? 1);`,
+  `#!${process.execPath}\nimport {spawnSync} from 'node:child_process'; import {existsSync,readFileSync,writeFileSync,appendFileSync} from 'node:fs'; if(process.env.ISSUE_TRACKER_RECEIVER_CONFIG || process.env.ISSUE_TRACKER_SOURCE_KEY_FILE) process.exit(9); const phase=process.argv[2]; if(phase==='preflight') {console.log(JSON.stringify({uid:process.getuid()+1,writable:[]})); process.exit(0);} appendFileSync(process.env.FAKE_LAUNCH_LOG ?? ${JSON.stringify(launchLog)},phase+'\\n'); appendFileSync(${JSON.stringify(itemLaunchLog)},JSON.stringify({phase,cwd:process.cwd()})+'\\n'); if(phase==='development') {writeFileSync(${JSON.stringify(join(home, "agreement.json"))},readFileSync(3)); writeFileSync(${JSON.stringify(developmentContext)},readFileSync(4)); if(existsSync(${JSON.stringify(developmentEdit)})) writeFileSync('file',readFileSync(${JSON.stringify(developmentEdit)})); if(existsSync(${JSON.stringify(developmentRefAction)})) {const a=JSON.parse(readFileSync(${JSON.stringify(developmentRefAction)},'utf8')); const r=spawnSync('git',['update-ref',a.ref,a.next,a.old]); if(r.status!==0) process.exit(10);}} const output=${JSON.stringify(alignmentOutput)}; const r=spawnSync(process.argv[3],process.argv.slice(4),{stdio:phase==='development'?['inherit','inherit','inherit',3,4]:phase==='alignment'?['inherit','inherit','inherit',3]:['inherit','inherit','inherit',3],env:{...process.env,FAKE_PI_LOG:${JSON.stringify(piLog)},...(existsSync(output)?{FAKE_PI_OUTPUT:readFileSync(output,'utf8')}:{}),...(existsSync(${JSON.stringify(developmentOutput)})?{FAKE_DEVELOPMENT_OUTPUT:readFileSync(${JSON.stringify(developmentOutput)},'utf8')}:{})}}); process.exit(r.status ?? 1);`,
   { mode: 0o700 },
 );
 writeFileSync(
@@ -122,11 +136,13 @@ for (const command of ["osascript", "notify-send"]) {
 }
 process.env.PATH = `${desktopBin}:${process.env.PATH}`;
 const recoveryMarker = join(home, "fail-after-update-ref");
+const lockMarker = join(home, "lock-at-index-validation");
+const rewindMarker = join(home, "rewind-at-index-validation");
 mkdirSync(recoveryBin, { recursive: true });
 const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
 writeFileSync(
   join(recoveryBin, "git"),
-  `#!${process.execPath}\nimport {spawnSync} from 'node:child_process'; import {existsSync,rmSync} from 'node:fs'; const r=spawnSync(${JSON.stringify(realGit)},process.argv.slice(2),{stdio:'inherit',env:process.env}); if(r.status===0 && process.argv.includes('update-ref') && existsSync(${JSON.stringify(recoveryMarker)})) {rmSync(${JSON.stringify(recoveryMarker)}); process.exit(1);} process.exit(r.status ?? 1);`,
+  `#!${process.execPath}\nimport {spawnSync} from 'node:child_process'; import {existsSync,rmSync,writeFileSync,readFileSync} from 'node:fs'; const r=spawnSync(${JSON.stringify(realGit)},process.argv.slice(2),{stdio:'inherit',env:process.env}); if(r.status===0 && process.argv.includes('diff-index') && process.env.GIT_INDEX_FILE?.endsWith('/validation-index') && existsSync(${JSON.stringify(lockMarker)})) {writeFileSync(readFileSync(${JSON.stringify(lockMarker)},'utf8'), 'foreign'); rmSync(${JSON.stringify(lockMarker)});} if(r.status===0 && process.argv.includes('diff-index') && process.env.GIT_INDEX_FILE?.endsWith('/validation-index') && existsSync(${JSON.stringify(rewindMarker)})) {const a=JSON.parse(readFileSync(${JSON.stringify(rewindMarker)},'utf8')); const x=spawnSync(${JSON.stringify(realGit)},['update-ref',a.ref,a.head,a.commit],{env:process.env}); if(x.status!==0) process.exit(11); rmSync(${JSON.stringify(rewindMarker)});} if(r.status===0 && process.argv.includes('update-ref') && existsSync(${JSON.stringify(recoveryMarker)})) {rmSync(${JSON.stringify(recoveryMarker)}); process.exit(1);} process.exit(r.status ?? 1);`,
   { mode: 0o700 },
 );
 const rules = {
@@ -309,6 +325,7 @@ test("closed workspace rebuilds B with its original session and invalidates the 
     }
     throw new Error(`Missing card ${title}`);
   };
+  let receiverSettled = false;
   try {
     await source.event({
       id: "closed-workspace-198",
@@ -327,12 +344,28 @@ test("closed workspace rebuilds B with its original session and invalidates the 
     fake.workspaces = [];
     writeFileSync(cmuxState, JSON.stringify(fake));
     await owner.answer(question.id, { choice: 0 });
+    let replaced = false;
     for (let i = 0; i < 200; i++) {
       await worker.tick();
-      const current = JSON.parse(readFileSync(currentPath, "utf8"));
-      if (current.entry.workspace !== old.entry.workspace && worker.entries().length === 0) break;
+      let current;
+      try {
+        current = JSON.parse(readFileSync(currentPath, "utf8"));
+      } catch (error) {
+        if (error instanceof Error && "code" in error && error.code === "ENOENT") {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          continue;
+        }
+        throw error;
+      }
+      if (current.entry.workspace !== old.entry.workspace) {
+        replaced = true;
+        break;
+      }
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
+    assert.ok(replaced, "development route was not replaced");
+    await drain();
+    receiverSettled = true;
     const current = JSON.parse(readFileSync(currentPath, "utf8"));
     assert.notEqual(current.entry.workspace, old.entry.workspace);
     assert.equal(current.entry.session, old.entry.session);
@@ -362,6 +395,7 @@ test("closed workspace rebuilds B with its original session and invalidates the 
     assert.notEqual(stale.status, 0);
     assert.match(stale.stderr, /Development route changed/);
   } finally {
+    if (!receiverSettled) await drain();
     writeFileSync(cmux, originalCmux);
     writeFileSync(itemPath, JSON.stringify(item));
     for (const path of [alignmentOutput, cmuxState, piLog, launchLog]) rmSync(path, { force: true });
@@ -396,6 +430,8 @@ for (const variant of ["normal", "snapshotless", "unbound", "child-owner", "chil
     const next = { ...item, id, rootId: id, ...(childVariant ? { children: [child] } : {}) };
     const title = "确认变更前的需求";
     const originalPi = readFileSync(pi, "utf8");
+    const originalConfig = readFileSync(configPath);
+    const originalItem = readFileSync(itemPath);
     writeFileSync(
       pi,
       originalPi.replace(
@@ -546,7 +582,11 @@ for (const variant of ["normal", "snapshotless", "unbound", "child-owner", "chil
       }
       const updated = (await owner.state()).cards.find((c: { title: string }) => c.title === "确认变更后的需求");
       assert.ok(updated);
-      if (variant === "normal") writeFileSync(join(home, "lose-progress"), "realignment");
+      if (variant === "normal") {
+        const currentConfig = JSON.parse(readFileSync(configPath, "utf8"));
+        writeFileSync(configPath, JSON.stringify({ ...currentConfig, frontendSkill: "/ship-logic-frontend" }));
+        writeFileSync(join(home, "lose-progress"), "realignment");
+      }
       if (variant === "unbound") {
         const confirmation = await chooseDesign(updated);
         const routes = join(repo, ".git", "issue-tracker-workspaces", "agreement-routes");
@@ -583,7 +623,8 @@ for (const variant of ["normal", "snapshotless", "unbound", "child-owner", "chil
         assert.equal(readFileSync(join(worktree, "file"), "utf8"), "unfinished edit");
         await approveAgreement(fresh);
       } else {
-        await approveAgreement(updated);
+        if (variant === "normal") await approveAgreement(updated, true, undefined, "revision-1");
+        else await approveAgreement(updated);
       }
       if (variant === "normal") {
         let recovery;
@@ -603,7 +644,63 @@ for (const variant of ["normal", "snapshotless", "unbound", "child-owner", "chil
           .filter((entry) => entry.data.target.id === id && entry.data.activity.content.startsWith("需求已更新"));
         assert.equal(attempts.length, 1);
         assert.match(attempts[0].data.activity.content, /范围变化：头像 → 头像和购买按钮/);
+        writeFileSync(itemPath, JSON.stringify({ ...next, description: "requirements: recovery drift" }));
+        const currentConfig = JSON.parse(readFileSync(configPath, "utf8"));
+        writeFileSync(
+          configPath,
+          JSON.stringify({
+            ...currentConfig,
+            designVerifier: [process.execPath, "-e", "process.stdout.write('revision-2')", "--"],
+          }),
+        );
+        const beforeRetryLaunches = readFileSync(launchLog, "utf8");
+        const beforeRetryHead = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
         await owner.answer(recovery.id, { choice: 0 });
+        for (let i = 0; i < 150; i++) {
+          await worker.tick();
+          if (
+            (await owner.state()).cards.some(
+              (c: { title: string; state: string }) => c.title === "请核对工作项和访问权限" && c.state === "open",
+            ) &&
+            worker.entries().length === 0
+          )
+            break;
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        const replayAttempts = readFileSync(progressLog, "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line))
+          .filter((entry) => entry.data.target.id === id && entry.data.activity.content.startsWith("需求已更新"));
+        assert.equal(replayAttempts.length, 2);
+        assert.deepEqual(
+          replayAttempts[1],
+          replayAttempts[0],
+          "receiver must retry identical request after both material and design drift",
+        );
+        const ledger: Record<string, unknown> = JSON.parse(readFileSync(join(home, "progress-ledger.json"), "utf8"));
+        assert.equal(
+          Object.values(ledger).filter(
+            (entry: any) => entry.data.target.id === id && entry.data.activity.content.startsWith("需求已更新"),
+          ).length,
+          1,
+        );
+        assert.equal(
+          readFileSync(launchLog, "utf8")
+            .split("\n")
+            .filter((phase) => phase === "development").length,
+          beforeRetryLaunches.split("\n").filter((phase) => phase === "development").length,
+          "recovery drift must not launch stale B",
+        );
+        assert.equal(
+          execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(),
+          beforeRetryHead,
+        );
+        assert.equal(
+          execFileSync("git", ["status", "--porcelain"], { cwd: worktree, encoding: "utf8" }).trim(),
+          "M file",
+        );
+        return;
       }
       for (let i = 0; i < 150; i++) {
         await worker.tick();
@@ -658,8 +755,10 @@ for (const variant of ["normal", "snapshotless", "unbound", "child-owner", "chil
       }
     } finally {
       writeFileSync(pi, originalPi);
-      writeFileSync(itemPath, JSON.stringify(item));
-      for (const path of [alignmentOutput, cmuxState, piLog, launchLog]) rmSync(path, { force: true });
+      writeFileSync(configPath, originalConfig);
+      writeFileSync(itemPath, originalItem);
+      for (const path of [alignmentOutput, cmuxState, piLog, launchLog, join(home, "lose-progress")])
+        rmSync(path, { force: true });
     }
   });
 
@@ -1099,7 +1198,8 @@ test("a full receipt keeps its timers and continues through a real hub card", as
     const card = (await owner.state()).cards.find((entry: { title: string }) => entry.title === "继续处理排队工作项");
     assert.ok(card);
     await owner.answer(card.id, { choice: 0 });
-    const nextJob = hub.claimNext("receiver", "hub-batch-next", now + 4000);
+    const nextNow = Math.max(now + 4000, Date.now());
+    const nextJob = hub.claimNext("receiver", "hub-batch-next", nextNow);
     assert.ok(nextJob);
     claimed = nextJob;
     assert.deepEqual(
@@ -1111,18 +1211,18 @@ test("a full receipt keeps its timers and continues through a real hub card", as
     writeFileSync(alignmentOutput, "完成");
     const nextReceipt = run(nextJob);
     assert.equal(nextReceipt.outcome, "done");
-    hub.finish(nextJob.run, nextJob.token, nextReceipt, now + 4000);
+    hub.finish(nextJob.run, nextJob.token, nextReceipt, nextNow);
     claimed = undefined;
     assert.equal(nextReceipt.later?.length, 1);
-    hub.tick(now + 5000);
-    const pending = hub.claimNext("receiver", "hub-batch-pending", now + 5000);
+    hub.tick(nextNow + 1000);
+    const pending = hub.claimNext("receiver", "hub-batch-pending", nextNow + 1000);
     assert.ok(pending);
     claimed = pending;
     assert.equal(pending.context.timers[0]?.key, nextReceipt.later?.[0].key);
     const pendingReceipt = run(pending);
     assert.equal(pendingReceipt.outcome, "done");
     assert.equal(pendingReceipt.later?.length ?? 0, 0);
-    hub.finish(pending.run, pending.token, pendingReceipt, now + 5000);
+    hub.finish(pending.run, pending.token, pendingReceipt, nextNow + 1000);
     claimed = undefined;
   } finally {
     if (claimed) hub.finish(claimed.run, claimed.token, { outcome: "cancelled" });
@@ -3084,11 +3184,19 @@ test("old screenshot cannot approve identical agreement after material changes",
 
 async function screenshotRecovery(
   installState:
+    | "rewind-drift"
+    | "foreign-lock"
     | "attempted"
+    | "stopped-partial"
+    | "hidden-ita"
+    | "hidden-gitlink"
     | "ambiguous"
     | "writeback"
+    | "installed-writeback"
+    | "installed-staged-writeback"
     | "legacy-material"
     | "legacy-partial"
+    | "legacy-index"
     | "design-partial"
     | "late-new"
     | "late-recovery"
@@ -3096,25 +3204,41 @@ async function screenshotRecovery(
     | undefined,
 ) {
   const id =
-    installState === "late-ambiguous"
-      ? "SHOT-10"
-      : installState === "late-new"
-        ? "SHOT-8"
-        : installState === "late-recovery"
-          ? "SHOT-9"
-          : installState === "design-partial"
-            ? "SHOT-7"
-            : installState === "legacy-partial"
-              ? "SHOT-6"
-              : installState === "legacy-material"
-                ? "SHOT-5"
-                : installState === "writeback"
-                  ? "SHOT-4"
-                  : installState === "ambiguous"
-                    ? "SHOT-3"
-                    : installState
-                      ? "SHOT-1"
-                      : "SHOT-2";
+    installState === "hidden-ita"
+      ? "SHOT-17"
+      : installState === "hidden-gitlink"
+        ? "SHOT-18"
+        : installState === "rewind-drift"
+          ? "SHOT-16"
+          : installState === "foreign-lock"
+            ? "SHOT-15"
+            : installState === "stopped-partial"
+              ? "SHOT-14"
+              : installState === "legacy-index"
+                ? "SHOT-13"
+                : installState === "late-ambiguous"
+                  ? "SHOT-10"
+                  : installState === "late-new"
+                    ? "SHOT-8"
+                    : installState === "late-recovery"
+                      ? "SHOT-9"
+                      : installState === "design-partial"
+                        ? "SHOT-7"
+                        : installState === "legacy-partial"
+                          ? "SHOT-6"
+                          : installState === "legacy-material"
+                            ? "SHOT-5"
+                            : installState === "installed-staged-writeback"
+                              ? "SHOT-12"
+                              : installState === "installed-writeback"
+                                ? "SHOT-11"
+                                : installState === "writeback"
+                                  ? "SHOT-4"
+                                  : installState === "ambiguous"
+                                    ? "SHOT-3"
+                                    : installState
+                                      ? "SHOT-1"
+                                      : "SHOT-2";
   const title = `确认截图需求 ${id}`;
   const next = { ...item, id, rootId: id };
   const originalPi = readFileSync(pi, "utf8");
@@ -3191,7 +3315,7 @@ async function screenshotRecovery(
     await owner.answer(invalidImage.id, { choice: 0 });
     const screenshot = await waitCard("验收截图");
     const revisionFile = join(home, `design-revision-${id}`);
-    if (installState === "design-partial" || installState === "writeback") {
+    if (installState === "design-partial" || installState === "writeback" || installState === "installed-writeback") {
       writeFileSync(revisionFile, "fixture-revision");
       const currentConfig = JSON.parse(readFileSync(configPath, "utf8"));
       currentConfig.designVerifier = [
@@ -3240,6 +3364,22 @@ async function screenshotRecovery(
     assertAgreementOnly();
     assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), before);
     writeFileSync(developmentOutput, "已完成开发");
+    if (installState === "hidden-ita" || installState === "hidden-gitlink") {
+      const git = (...args: string[]) => execFileSync(realGit, args, { cwd: worktree, encoding: "utf8" }).trim();
+      if (installState === "hidden-ita") git("add", "-N", "screenshot.png");
+      else {
+        git("config", "diff.ignoreSubmodules", "all");
+        git("update-index", "--add", "--cacheinfo", `160000,${before},hidden-submodule`);
+      }
+      const indexPath = git("rev-parse", "--path-format=absolute", "--git-path", "index");
+      const index = readFileSync(indexPath);
+      await owner.answer(replacement.id, { choice: 0 });
+      await waitCard("请核对工作项和访问权限");
+      assert.equal(git("rev-parse", "HEAD"), before);
+      assert.deepEqual(readFileSync(indexPath), index);
+      assertAgreementOnly();
+      return;
+    }
     if (installState === "late-new" || installState === "late-recovery" || installState === "late-ambiguous") {
       const localGit = (...args: string[]) => execFileSync(realGit, args, { cwd: worktree, encoding: "utf8" }).trim();
       const stateDir = join(repo, ".git", "issue-tracker-workspaces");
@@ -3311,7 +3451,10 @@ async function screenshotRecovery(
       assert.notEqual(fresh.id, replacement.id);
       assert.equal(localGit("rev-parse", "HEAD"), before);
       assert.equal(localGit("write-tree"), index);
-      assertAgreementOnly();
+      const writes = activities();
+      assert.equal(writes.length, 2);
+      assert.match(writes[1].data.activity.content, /设计版本变化：fixture-revision → fixture-revision-2/);
+      assert.notEqual(writes[0].metadata.idempotencyKey, writes[1].metadata.idempotencyKey);
       return;
     }
     writeFileSync(checkAction, JSON.stringify({ path: trackerDown, value: "down" }));
@@ -3328,7 +3471,36 @@ async function screenshotRecovery(
     const pending = JSON.parse(readFileSync(pendingPath, "utf8"));
     assertAgreementOnly();
     assert.equal(pending.installed, undefined);
-    if (installState === "writeback" || installState === "legacy-partial" || installState === "design-partial") {
+    if (installState === "foreign-lock") {
+      const localGit = (...args: string[]) => execFileSync(realGit, args, { cwd: worktree, encoding: "utf8" }).trim();
+      const index = localGit("rev-parse", "--path-format=absolute", "--git-path", "index");
+      writeFileSync(lockMarker, `${index}.lock`);
+      await owner.answer(outage.id, { choice: 0 });
+      const blocked = await waitCard("请核对工作项和访问权限");
+      assert.equal(localGit("rev-parse", pending.ref), before);
+      assert.equal(readFileSync(`${index}.lock`, "utf8"), "foreign");
+      assert.equal(JSON.parse(readFileSync(pendingPath, "utf8")).installState, "unattempted");
+      rmSync(`${index}.lock`);
+      await owner.answer(blocked.id, { choice: 0 });
+      for (let i = 0; i < 250; i++) {
+        await worker.tick();
+        if (activities().length === 2 && worker.entries().length === 0) break;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      assert.equal(localGit("rev-parse", pending.ref), pending.commit);
+      assert.equal(activities().length, 2);
+      return;
+    }
+    if (
+      installState === "rewind-drift" ||
+      installState === "stopped-partial" ||
+      installState === "writeback" ||
+      installState === "installed-writeback" ||
+      installState === "installed-staged-writeback" ||
+      installState === "legacy-partial" ||
+      installState === "legacy-index" ||
+      installState === "design-partial"
+    ) {
       const localGit = (...args: string[]) => execFileSync(realGit, args, { cwd: worktree, encoding: "utf8" }).trim();
       const commit = pending.commit;
       writeFileSync(recoveryMarker, "1");
@@ -3339,6 +3511,170 @@ async function screenshotRecovery(
       assert.equal(localGit("write-tree"), localGit("rev-parse", `${before}^{tree}`));
       assert.equal(JSON.parse(readFileSync(pendingPath, "utf8")).installed, undefined);
       assertAgreementOnly();
+      if (installState === "rewind-drift") {
+        const journal = readFileSync(pendingPath, "utf8");
+        const index = localGit("write-tree");
+        writeFileSync(rewindMarker, JSON.stringify(pending));
+        await owner.answer(partial.id, { choice: 0 });
+        await waitCard("请核对工作项和访问权限");
+        assert.equal(existsSync(rewindMarker), false);
+        assert.equal(localGit("rev-parse", pending.ref), pending.head);
+        assert.equal(localGit("write-tree"), index);
+        assert.equal(readFileSync(pendingPath, "utf8"), journal);
+        assertAgreementOnly();
+        return;
+      }
+      if (installState === "stopped-partial") {
+        const stateDir = join(repo, ".git", "issue-tracker-workspaces");
+        const marker = join(stateDir, `${createHash("sha256").update(id).digest("hex")}.stopped.json`);
+        const stopped = JSON.stringify({ id, title, verified: true });
+        writeFileSync(marker, stopped);
+        const progress = readFileSync(progressLog, "utf8");
+        const launches = readFileSync(launchLog, "utf8");
+        const journal = readFileSync(pendingPath, "utf8");
+        const reflog = localGit("reflog", "show", "--format=%H", pending.ref);
+        await owner.answer(partial.id, { choice: 0 });
+        const job = hub.claimNext("receiver", `stopped-probe-${id}`, Date.now());
+        assert.ok(job);
+        const context = join(home, `stopped-probe-${id}.json`);
+        writeFileSync(context, JSON.stringify(job.context));
+        const receiver = join(
+          dirname(fileURLToPath(import.meta.url)),
+          "../examples/recipes/issue-tracker/receive-run.ts",
+        );
+        const index = localGit("rev-parse", "--path-format=absolute", "--git-path", "index");
+        const preimage = readFileSync(index);
+        const cmuxBefore = readFileSync(cmuxState, "utf8");
+        const ownerPath = join(
+          stateDir,
+          `owner-${createHash("sha256").update(pending.ref.slice("refs/heads/feature/jy/".length)).digest("hex")}`,
+        );
+        const ownerBefore = readFileSync(ownerPath, "utf8");
+        for (const scenario of ["owner", "digest", "lock"]) {
+          if (scenario === "owner") writeFileSync(ownerPath, "foreign");
+          else if (scenario === "digest") localGit("update-index", "--index-version", "4");
+          else writeFileSync(`${index}.lock`, "foreign");
+          const refused = spawnSync(process.execPath, [receiver], {
+            cwd: repo,
+            env: { ...process.env, AGENT_AUTOLOOP_CONTEXT: context, AGENT_AUTOLOOP_RUN: String(job.run) },
+            encoding: "utf8",
+          });
+          assert.match(refused.stdout, /工作项已停止/);
+          assert.doesNotMatch(refused.stdout, /请核对工作项和访问权限/);
+          const receipt = resultFrom(readMessage(refused.stdout), {});
+          assert.equal(receipt.problem, undefined);
+          assert.deepEqual(receipt.result.ask ?? [], []);
+          assert.deepEqual(receipt.result.notice ?? [], []);
+          assert.equal(readFileSync(cmuxState, "utf8"), cmuxBefore);
+          assert.equal(readFileSync(progressLog, "utf8"), progress);
+          assert.equal(readFileSync(pendingPath, "utf8"), journal);
+          if (scenario === "owner") writeFileSync(ownerPath, ownerBefore);
+          if (scenario === "lock") {
+            assert.equal(readFileSync(`${index}.lock`, "utf8"), "foreign");
+            rmSync(`${index}.lock`);
+          }
+          writeFileSync(index, preimage);
+        }
+        const repaired = spawnSync(process.execPath, [receiver], {
+          cwd: repo,
+          env: { ...process.env, AGENT_AUTOLOOP_CONTEXT: context, AGENT_AUTOLOOP_RUN: String(job.run) },
+          encoding: "utf8",
+        });
+        assert.equal(repaired.status, 0, repaired.stderr);
+        hub.finish(job.run, job.token, { outcome: "done" });
+        assert.equal(localGit("write-tree"), localGit("rev-parse", `${commit}^{tree}`));
+        assert.equal(localGit("rev-parse", pending.ref), commit);
+        assert.equal(localGit("reflog", "show", "--format=%H", pending.ref), reflog);
+        assert.equal(readFileSync(marker, "utf8"), stopped);
+        assert.equal(readFileSync(pendingPath, "utf8"), journal);
+        assert.equal(readFileSync(progressLog, "utf8"), progress);
+        assert.equal(readFileSync(launchLog, "utf8"), launches);
+        return;
+      }
+      if (installState === "installed-writeback" || installState === "installed-staged-writeback") {
+        localGit("read-tree", commit);
+        writeFileSync(revisionFile, "fixture-revision-2");
+        const installedIndex = localGit("write-tree");
+        const installedRef = localGit("rev-parse", "HEAD");
+        const installedObjects = localGit(
+          "cat-file",
+          "--batch-all-objects",
+          "--batch-check=%(objectname) %(objecttype)",
+        );
+        const journal = JSON.parse(readFileSync(pendingPath, "utf8"));
+        assert.equal(journal.installed, undefined);
+        assert.deepEqual(
+          proveLocalCommitInstall({
+            cwd: worktree,
+            stateDirectory: join(repo, ".git", "issue-tracker-workspaces"),
+            intent: journal,
+          }),
+          { kind: "installed" },
+        );
+        const progressBefore = readFileSync(progressLog, "utf8");
+        const launches = readFileSync(launchLog, "utf8");
+        if (installState === "installed-staged-writeback") writeFileSync(join(home, "lose-progress"), "commit");
+        await owner.answer(partial.id, { choice: 0 });
+        for (let i = 0; i < 250; i++) {
+          await worker.tick();
+          if (activities().length === 2 && worker.entries().length === 0) break;
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        assert.equal(activities().length, 2, "an already-installed commit retries the tracker writeback exactly once");
+        assert.ok(readFileSync(progressLog, "utf8").startsWith(progressBefore));
+        assert.equal(localGit("rev-parse", "HEAD"), installedRef);
+        assert.equal(localGit("write-tree"), installedIndex);
+        assert.equal(
+          localGit("cat-file", "--batch-all-objects", "--batch-check=%(objectname) %(objecttype)"),
+          installedObjects,
+          "replaying installed writeback must not create Git objects",
+        );
+        assert.equal(JSON.parse(readFileSync(pendingPath, "utf8")).installed, commit);
+        assert.equal(readFileSync(launchLog, "utf8"), launches);
+        if (installState === "installed-staged-writeback") {
+          const committed = activities()[1];
+          const committedContent = committed.data.activity.content;
+          const ledgerPath = join(home, "progress-ledger.json");
+          assert.match(committedContent, new RegExp(`^本地提交：${commit}\\n`));
+          writeFileSync(join(worktree, "file"), "staged edit after installed checkpoint");
+          localGit("add", "file");
+          const stagedIndex = localGit("write-tree");
+          const stagedIndexPath = execFileSync(
+            realGit,
+            ["rev-parse", "--path-format=absolute", "--git-path", "index"],
+            {
+              cwd: worktree,
+              encoding: "utf8",
+            },
+          ).trim();
+          const stagedIndexBytes = readFileSync(stagedIndexPath);
+          const installedBranch = localGit("rev-parse", pending.ref);
+          const stagedLaunches = readFileSync(launchLog, "utf8");
+          const retry = await waitCard("请核对工作项和访问权限");
+          await owner.answer(retry.id, { choice: 0 });
+          for (let i = 0; i < 250; i++) {
+            await worker.tick();
+            if (activities().length === 3 && worker.entries().length === 0) break;
+            await new Promise((resolve) => setTimeout(resolve, 20));
+          }
+          const writes = activities();
+          assert.equal(writes.length, 3);
+          assert.deepEqual(writes[2], committed);
+          assert.notEqual(writes[0].metadata.idempotencyKey, committed.metadata.idempotencyKey);
+          assert.deepEqual(
+            Object.values<{ data: { target: { id: string } } }>(JSON.parse(readFileSync(ledgerPath, "utf8"))).filter(
+              (entry) => entry.data.target.id === id,
+            ),
+            writes.slice(0, 2),
+          );
+          assert.deepEqual(readFileSync(stagedIndexPath), stagedIndexBytes);
+          assert.equal(localGit("write-tree"), stagedIndex);
+          assert.equal(localGit("rev-parse", "HEAD"), installedRef);
+          assert.equal(localGit("rev-parse", pending.ref), installedBranch);
+          assert.equal(readFileSync(launchLog, "utf8"), stagedLaunches);
+        }
+        return;
+      }
       if (installState === "design-partial") {
         const intentBefore = readFileSync(pendingPath, "utf8");
         const index = localGit("write-tree");
@@ -3401,6 +3737,22 @@ async function screenshotRecovery(
         await approveAgreement(renewed, true, undefined, "fixture-revision-2");
         const fresh = await waitCard("验收截图");
         assert.notEqual(fresh.id, replacement.id);
+        const writes = activities();
+        assert.equal(writes.length, 2);
+        assert.match(writes[1].data.activity.content, /设计版本变化：fixture-revision → fixture-revision-2/);
+        assert.notEqual(writes[0].metadata.idempotencyKey, writes[1].metadata.idempotencyKey);
+        return;
+      }
+      if (installState === "legacy-index") {
+        const journal = JSON.parse(readFileSync(pendingPath, "utf8"));
+        delete journal.indexDigest;
+        writeFileSync(pendingPath, JSON.stringify(journal));
+        const index = localGit("write-tree");
+        await owner.answer(partial.id, { choice: 0 });
+        await waitCard("请核对工作项和访问权限");
+        assert.equal(localGit("rev-parse", "HEAD"), commit);
+        assert.equal(localGit("write-tree"), index);
+        assert.equal(readFileSync(pendingPath, "utf8"), JSON.stringify(journal));
         assertAgreementOnly();
         return;
       }
@@ -3593,12 +3945,25 @@ async function screenshotRecovery(
 for (const installState of ["late-new", "late-recovery", "late-ambiguous"] as const)
   test(`late design drift permits fresh approval (${installState})`, () => screenshotRecovery(installState));
 
+test("receiver rejects a rewind after classifying partial repair", () => screenshotRecovery("rewind-drift"));
+
+test("foreign index lock permits a later receiver retry", () => screenshotRecovery("foreign-lock"));
+
+test("snapshot validation rejects hidden intent-to-add staging", () => screenshotRecovery("hidden-ita"));
+test("snapshot validation rejects staged gitlinks", () => screenshotRecovery("hidden-gitlink"));
+
+test("stopped partial installation repairs the exact preimage without publishing", () =>
+  screenshotRecovery("stopped-partial"));
+
 for (const installState of ["attempted", undefined, "ambiguous"] as const)
   test(`frontend screenshots wait for the human before committing (${installState ?? "legacy"})`, () =>
     screenshotRecovery(installState));
 
 test("snapshot-less frontend recovery returns to alignment before launching development", () =>
   screenshotRecovery("legacy-material"));
+
+test("partial installation without the recorded index preimage remains blocked", () =>
+  screenshotRecovery("legacy-index"));
 
 test("snapshot-less partial installation waits for material provenance", () => screenshotRecovery("legacy-partial"));
 
@@ -3607,6 +3972,184 @@ test("design revision drift during partial installation holds Git state and asks
 
 test("frontend progress waits for exact screenshot approval and local installation, then replays only writeback", () =>
   screenshotRecovery("writeback"));
+
+test("fully installed markerless recovery skips stale design checks and retries only tracker writeback", () =>
+  screenshotRecovery("installed-writeback"));
+
+test("installed checkpoint preserves staged edits across lost commit ACK receiver retry", () =>
+  screenshotRecovery("installed-staged-writeback"));
+test("distinct accepted agreements retry only their exact pending progress checkpoints before rejecting development", (t) => {
+  const fixtureHome = join(home, "distinct-accepted-agreements");
+  mkdirSync(fixtureHome, { recursive: true });
+  t.after(() => rmSync(fixtureHome, { recursive: true, force: true }));
+  const fixtureRepo = join(fixtureHome, "repo");
+  execFileSync("git", ["clone", "--quiet", repo, fixtureRepo]);
+  execFileSync("git", ["checkout", "-b", "test-distinct-agreements"], { cwd: fixtureRepo });
+  const fixtureItemPath = join(fixtureHome, "item.json");
+  const fixtureProgressLog = join(fixtureHome, "progress.log");
+  const fixtureLedger = join(fixtureHome, "progress-ledger.json");
+  const fixtureLaunchLog = join(fixtureHome, "launch.log");
+  const fixtureLauncher = join(fixtureHome, "launcher.mjs");
+  writeFileSync(
+    fixtureLauncher,
+    `#!${process.execPath}\nimport {appendFileSync} from 'node:fs'; appendFileSync(${JSON.stringify(fixtureLaunchLog)}, process.argv[2]+'\\n');\n`,
+    { mode: 0o700 },
+  );
+  const fixtureConfig = join(fixtureHome, "receiver.json");
+  writeFileSync(
+    fixtureConfig,
+    JSON.stringify({
+      ...JSON.parse(readFileSync(configPath, "utf8")),
+      repo: fixtureRepo,
+      developmentLauncher: fixtureLauncher,
+    }),
+  );
+  const next = { ...item, id: "ABC-211", rootId: "ABC-211" };
+  const stateDir = join(fixtureRepo, ".git", "issue-tracker-workspaces");
+  const digest = createHash("sha256").update(next.id).digest("hex");
+  const materials = { id: next.id, treeVersion: 1, description: next.description };
+  const materialSnapshot = createHash("sha256").update(JSON.stringify(materials)).digest("hex");
+  const dispatch = resumeDispatch(
+    {
+      events: [
+        {
+          id: "two-accepted-agreements",
+          source: "issue-tracker",
+          type: "issue.ready",
+          detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
+        },
+      ],
+      answers: [],
+    },
+    join(stateDir, "dispatches"),
+  );
+  const agreementDir = join(stateDir, "agreements");
+  const routesDir = join(stateDir, "agreement-routes");
+  mkdirSync(agreementDir, { recursive: true });
+  mkdirSync(routesDir, { recursive: true });
+  const answers = ["A", "B"].map((label, index) => {
+    const agreement = {
+      title: `确认${label}方案`,
+      text: `范围：${label}\n验收项：${label} 验收\n待验项：无`,
+      materialSnapshot,
+    };
+    const hash = createHash("sha256").update(JSON.stringify(agreement)).digest("hex");
+    writeFileSync(join(agreementDir, `${digest}.${hash}.json`), JSON.stringify(agreement));
+    const token = createHash("sha256").update(`route-${label}`).digest("hex");
+    writeFileSync(
+      join(routesDir, `${token}.json`),
+      JSON.stringify({
+        kind: "agreement",
+        hash,
+        reference: dispatch.reference,
+        itemId: next.id,
+        session: alignmentSession(`development:${next.id}:${hash}`),
+        title: agreement.title,
+        options: [`确认${label}方案`, "继续讨论"],
+        materials,
+        baseAgreement: null,
+      }),
+    );
+    return {
+      card: 210 + index,
+      title: agreement.title,
+      options: [`确认${label}方案`, "继续讨论"],
+      choice: 0,
+      about: `${dispatch.reference}\nissue-route:${token}`,
+    };
+  });
+  const contextPath = join(fixtureHome, "context.json");
+  const receiver = join(dirname(fileURLToPath(import.meta.url)), "../examples/recipes/issue-tracker/receive-run.ts");
+  const occurrences = ["card:210", "card:211", "card:unrelated"];
+  const confirmed = occurrences.map((occurrence) => ({
+    occurrence,
+    text: `范围：新${occurrence}\n验收项：新${occurrence}\n待验项：无`,
+  }));
+  const checkpointPath = (occurrence: string) => {
+    const occurrenceHash = createHash("sha256").update(occurrence).digest("hex");
+    const progressHash = createHash("sha256")
+      .update(JSON.stringify([next.id, `realignment:${occurrenceHash}`]))
+      .digest("hex");
+    return join(stateDir, "progress", `${progressHash}.json`);
+  };
+  const seedPendingCheckpoint = (entry: (typeof confirmed)[number]) => {
+    let attempted = { id: "", key: "", content: "" };
+    assert.throws(
+      () =>
+        publishRealignmentProgress(
+          stateDir,
+          next.id,
+          entry.occurrence,
+          "范围：旧\n验收项：旧\n待验项：无",
+          entry.text,
+          undefined,
+          undefined,
+          (request) => {
+            attempted = request;
+            throw new Error("fake Tracker recorded write but lost ACK");
+          },
+        ),
+      /lost ACK/,
+    );
+    assert.ok(attempted);
+    const saved = JSON.parse(readFileSync(checkpointPath(entry.occurrence), "utf8"));
+    assert.deepEqual(saved, { request: attempted, acknowledged: false, checkpointKind: "realignment" });
+    return { ...saved, request: attempted };
+  };
+  const [pendingA, pendingB, unrelatedBefore] = confirmed.map(seedPendingCheckpoint);
+  writeFileSync(fixtureItemPath, JSON.stringify(next));
+  writeFileSync(contextPath, JSON.stringify({ ...dispatch.context, answers, timers: [] }));
+  const launcherSelfCheck = spawnSync(fixtureLauncher, ["development"], {
+    env: { PATH: process.env.PATH, SHELL: "/bin/sh" },
+    encoding: "utf8",
+  });
+  assert.equal(launcherSelfCheck.status, 0, launcherSelfCheck.stderr);
+  assert.equal(readFileSync(fixtureLaunchLog, "utf8"), "development\n");
+  const child = spawnSync(process.execPath, [receiver], {
+    cwd: fixtureRepo,
+    env: {
+      ...process.env,
+      AGENT_AUTOLOOP_CONTEXT: contextPath,
+      AGENT_AUTOLOOP_RUN: "921100",
+      ISSUE_TRACKER_RECEIVER_CONFIG: fixtureConfig,
+      FAKE_ITEM: fixtureItemPath,
+      FAKE_PROGRESS_LOG: fixtureProgressLog,
+      FAKE_PROGRESS_LEDGER: fixtureLedger,
+    },
+    encoding: "utf8",
+  });
+  assert.equal(child.status, 0, child.stderr);
+  assert.match(
+    child.stderr,
+    /Multiple development agreements/,
+    "both authenticated routes must reach ambiguity rejection",
+  );
+  assert.equal(
+    readFileSync(fixtureLaunchLog, "utf8"),
+    "development\n",
+    "ambiguous agreements must not launch agent B after the sanitized launcher self-check",
+  );
+  const writes = readFileSync(fixtureProgressLog, "utf8")
+    .trim()
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => {
+      const { metadata, data } = JSON.parse(line);
+      return { id: data.target.id, key: metadata.idempotencyKey, content: data.activity.content };
+    });
+  assert.deepEqual(writes, [pendingA.request, pendingB.request]);
+  for (const [entry, expected] of [
+    [confirmed[0], pendingA],
+    [confirmed[1], pendingB],
+  ] as const) {
+    assert.equal(writes.filter((write: { key: string }) => write.key === expected.request.key).length, 1);
+    assert.deepEqual(JSON.parse(readFileSync(checkpointPath(entry.occurrence), "utf8")), {
+      ...expected,
+      acknowledged: true,
+    });
+  }
+  assert.equal(readFileSync(checkpointPath("card:unrelated"), "utf8"), JSON.stringify(unrelatedBefore));
+});
 
 test("confirmation of the complete agreement starts an independent development session", async () => {
   const next = { ...item, id: "ABC-2", rootId: "ABC-2" };
@@ -4321,11 +4864,13 @@ test("receiver recovers a moved task ref without running development twice", asy
   const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
   const marker = join(home, "interrupt-update-ref");
   const gitLog = join(home, "hardening-git.log");
+  const beforePermission = join(home, "interrupt-before-permission");
+  const beforeCommit = join(home, "interrupt-before-commit");
   git("config", "core.fsync", "none");
   git("config", "core.fsyncMethod", "writeout-only");
   writeFileSync(
     join(bin, "git"),
-    `#!${process.execPath}\nimport {spawnSync} from 'node:child_process'; import {existsSync,rmSync,appendFileSync,readdirSync,readFileSync} from 'node:fs'; const args=process.argv.slice(2); let n=0; while(args[n]==='-c') n+=2; const cmd=args[n]; if(['add','write-tree','commit-tree','update-ref','read-tree'].includes(cmd)) { const config=(key)=>spawnSync(${JSON.stringify(realGit)},[...args.slice(0,n),'config','--get',key],{encoding:'utf8',env:process.env}).stdout.trim(); const dir=${JSON.stringify(join(stateDir, "commit-intents"))}; const installed=existsSync(dir) && readdirSync(dir).some(name=>{const intent=JSON.parse(readFileSync(dir+'/'+name,'utf8')); return intent.itemId===${JSON.stringify(next.id)} && intent.installed;}); appendFileSync(${JSON.stringify(gitLog)},JSON.stringify({cmd,fsync:config('core.fsync'),method:config('core.fsyncMethod'),index:process.env.GIT_INDEX_FILE ?? null,installed:!!installed})+'\\n'); } const r=spawnSync(${JSON.stringify(realGit)},args,{stdio:'inherit',env:process.env}); if(r.status===0 && args.includes('update-ref') && existsSync(${JSON.stringify(marker)})) {rmSync(${JSON.stringify(marker)}); process.kill(process.ppid,'SIGKILL');} process.exit(r.status ?? 1);`,
+    `#!${process.execPath}\nimport {spawnSync} from 'node:child_process'; import {existsSync,rmSync,appendFileSync,readdirSync,readFileSync} from 'node:fs'; const args=process.argv.slice(2); let n=0; while(args[n]==='-c') n+=2; const cmd=args[n]; if(['add','write-tree','commit-tree','update-ref','read-tree'].includes(cmd)) { const config=(key)=>spawnSync(${JSON.stringify(realGit)},[...args.slice(0,n),'config','--get',key],{encoding:'utf8',env:process.env}).stdout.trim(); const dir=${JSON.stringify(join(stateDir, "commit-intents"))}; const installed=existsSync(dir) && readdirSync(dir).some(name=>{const intent=JSON.parse(readFileSync(dir+'/'+name,'utf8')); return intent.itemId===${JSON.stringify(next.id)} && intent.installed;}); appendFileSync(${JSON.stringify(gitLog)},JSON.stringify({cmd,fsync:config('core.fsync'),method:config('core.fsyncMethod'),index:process.env.GIT_INDEX_FILE ?? null,installed:!!installed})+'\\n'); } if(cmd==='update-ref' && args.includes('--stdin')) { const {spawn}=await import('node:child_process'); const git=spawn(${JSON.stringify(realGit)},args,{stdio:['pipe','pipe','inherit'],env:process.env}); process.stdin.on('data', chunk=>{if(chunk.toString().includes('commit\\n') && existsSync(${JSON.stringify(beforeCommit)})) {rmSync(${JSON.stringify(beforeCommit)}); process.kill(process.ppid,'SIGKILL'); git.stdin.end();} else git.stdin.write(chunk);}); process.stdin.on('end',()=>git.stdin.end()); git.stdout.on('data', chunk=>{const text=chunk.toString(); if(text.includes('prepare: ok') && existsSync(${JSON.stringify(beforePermission)})) {rmSync(${JSON.stringify(beforePermission)}); process.kill(process.ppid,'SIGKILL');} if(text.includes('commit: ok') && existsSync(${JSON.stringify(marker)})) {rmSync(${JSON.stringify(marker)}); process.kill(process.ppid,'SIGKILL');} process.stdout.write(chunk);}); git.on('exit',code=>process.exit(code ?? 1)); } else {const r=spawnSync(${JSON.stringify(realGit)},args,{stdio:'inherit',env:process.env}); process.exit(r.status ?? 1);}`,
     { mode: 0o700 },
   );
   const receiver = join(dirname(fileURLToPath(import.meta.url)), "../examples/recipes/issue-tracker/receive-run.ts");
@@ -4360,12 +4905,129 @@ test("receiver recovers a moved task ref without running development twice", asy
   assert.equal(execFileSync(realGit, ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), advanced);
   rmSync(developmentRefAction);
   execFileSync(realGit, ["update-ref", originalRef, before, advanced], { cwd: worktree });
+  const cacheIndexPath = execFileSync(realGit, ["rev-parse", "--path-format=absolute", "--git-path", "index"], {
+    cwd: worktree,
+    encoding: "utf8",
+  }).trim();
+  const baseBlob = execFileSync(realGit, ["rev-parse", `${before}:file`], { cwd: worktree, encoding: "utf8" }).trim();
+  execFileSync(realGit, ["update-index", "--cacheinfo", `100644,${baseBlob},file`], { cwd: worktree });
+  const cachePreimage = readFileSync(cacheIndexPath);
+  const temporaryIndex = join(home, "cache-tree-check-index");
+  writeFileSync(temporaryIndex, cachePreimage);
+  execFileSync(realGit, ["write-tree"], { cwd: worktree, env: { ...process.env, GIT_INDEX_FILE: temporaryIndex } });
+  assert.notDeepEqual(readFileSync(temporaryIndex), cachePreimage, "fixture must require a cache-tree rebuild");
+  writeFileSync(beforePermission, "1");
+  const interruptedBeforePermission = spawnSync(process.execPath, [receiver], { cwd: repo, env, encoding: "utf8" });
+  assert.equal(interruptedBeforePermission.signal, "SIGKILL");
+  const descriptorPath = `${stopFencePath(stateDir, next.id)}.ref-transaction`;
+  const descriptor = readFileSync(descriptorPath, "utf8");
+  assert.deepEqual(JSON.parse(descriptor), {
+    worktree: execFileSync("realpath", [worktree], { encoding: "utf8" }).trim(),
+    commonDirectory: execFileSync("realpath", [join(repo, ".git")], { encoding: "utf8" }).trim(),
+    ref: originalRef,
+  });
+  writeFileSync(descriptorPath, "invalid");
+  const paused = spawnSync(process.execPath, [receiver], { cwd: repo, env, encoding: "utf8" });
+  assert.notEqual(paused.status, 0);
+  assert.doesNotMatch(paused.stdout, /请核对工作项和访问权限/);
+  assert.match(paused.stderr, /paused/);
+  assert.equal(existsSync(stopFencePath(stateDir, next.id)), false);
+  writeFileSync(descriptorPath, descriptor);
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  assert.equal(execFileSync(realGit, ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), before);
+  writeFileSync(beforeCommit, "1");
+  const interruptedBeforeCommit = spawnSync(process.execPath, [receiver], { cwd: repo, env, encoding: "utf8" });
+  assert.equal(interruptedBeforeCommit.signal, "SIGKILL");
+  const pendingDirectory = join(stateDir, "commit-intents");
+  const pendingPath = readdirSync(pendingDirectory)
+    .map((name) => join(pendingDirectory, name))
+    .find((path) => JSON.parse(readFileSync(path, "utf8")).itemId === next.id);
+  assert.ok(pendingPath);
+  const attempted = JSON.parse(readFileSync(pendingPath, "utf8"));
+  assert.equal(attempted.installState, "attempted");
+  assert.equal(attempted.indexDigest, createHash("sha256").update(cachePreimage).digest("hex"));
+  assert.match(attempted.reflogDigest, /^[a-f0-9]{64}$/);
+  assert.equal(execFileSync(realGit, ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), before);
+  const callsBeforeRetry = readFileSync(launchLog, "utf8");
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  const pendingText = readFileSync(pendingPath, "utf8");
+  const retryIndexPath = execFileSync(realGit, ["rev-parse", "--path-format=absolute", "--git-path", "index"], {
+    cwd: worktree,
+    encoding: "utf8",
+  }).trim();
+  const retryIndex = readFileSync(retryIndexPath);
+  const retryReflogPath = execFileSync(
+    realGit,
+    ["rev-parse", "--path-format=absolute", "--git-path", `logs/${originalRef}`],
+    { cwd: worktree, encoding: "utf8" },
+  ).trim();
+  const retryReflog = readFileSync(retryReflogPath);
+  const legacy = { ...attempted };
+  delete legacy.reflogDigest;
+  writeFileSync(pendingPath, JSON.stringify(legacy));
+  const missingEvidence = spawnSync(process.execPath, [receiver], { cwd: repo, env, encoding: "utf8" });
+  assert.match(missingEvidence.stderr, /Unsafe commit index installation/);
+  writeFileSync(pendingPath, pendingText);
+  writeFileSync(join(worktree, "file"), "different staged edit");
+  execFileSync(realGit, ["add", "file"], { cwd: worktree });
+  writeFileSync(join(worktree, "file"), "recovered edit");
+  const changedIndex = spawnSync(process.execPath, [receiver], { cwd: repo, env, encoding: "utf8" });
+  assert.match(changedIndex.stderr, /Workspace index changed/);
+  writeFileSync(retryIndexPath, retryIndex);
+  writeFileSync(join(worktree, "file"), "recovered edit");
+  execFileSync(realGit, ["update-ref", originalRef, advanced, before], { cwd: worktree });
+  execFileSync(realGit, ["update-ref", originalRef, before, advanced], { cwd: worktree });
+  const roundtrip = spawnSync(process.execPath, [receiver], { cwd: repo, env, encoding: "utf8" });
+  assert.match(roundtrip.stderr, /Unsafe commit index installation/);
+  assert.equal(readFileSync(launchLog, "utf8"), callsBeforeRetry);
+  writeFileSync(retryReflogPath, retryReflog);
   writeFileSync(marker, "1");
   const interrupted = spawnSync(process.execPath, [receiver], { cwd: repo, env, encoding: "utf8" });
+  assert.equal(readFileSync(launchLog, "utf8"), callsBeforeRetry);
+  assert.equal(
+    execFileSync(realGit, ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(),
+    attempted.commit,
+  );
   assert.equal(interrupted.signal, "SIGKILL");
+  const indexPath = execFileSync(realGit, ["rev-parse", "--path-format=absolute", "--git-path", "index"], {
+    cwd: worktree,
+    encoding: "utf8",
+  }).trim();
+  const indexPreimage = readFileSync(indexPath);
+  const reflogPath = execFileSync(
+    realGit,
+    ["rev-parse", "--path-format=absolute", "--git-path", `logs/${originalRef}`],
+    {
+      cwd: worktree,
+      encoding: "utf8",
+    },
+  ).trim();
+  const reflogPreimage = readFileSync(reflogPath);
   const committed = execFileSync(realGit, ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
   assert.notEqual(committed, before);
+  assert.match(
+    reflogPreimage.toString("utf8").trimEnd().split("\n").at(-1) ?? "",
+    new RegExp(`^${before} ${committed} `),
+  );
   const calls = readFileSync(launchLog, "utf8");
+  const attempts = join(stateDir, "index-attempts");
+  const token = readFileSync(join(attempts, readdirSync(attempts)[0]), "utf8");
+  const originalWorktree = `${worktree}-original`;
+  renameSync(worktree, originalWorktree);
+  try {
+    execFileSync(realGit, ["init", worktree]);
+    const foreignIndex = join(worktree, ".git", "index");
+    const foreignOwned = `${foreignIndex}.autoloop-${token}`;
+    writeFileSync(foreignOwned, "foreign index");
+    linkSync(foreignOwned, `${foreignIndex}.lock`);
+    const replaced = spawnSync(process.execPath, [receiver], { cwd: repo, env, encoding: "utf8" });
+    assert.match(replaced.stderr, /paused/);
+    assert.equal(readFileSync(foreignOwned, "utf8"), "foreign index");
+    assert.equal(readFileSync(`${foreignIndex}.lock`, "utf8"), "foreign index");
+  } finally {
+    rmSync(worktree, { recursive: true, force: true });
+    renameSync(originalWorktree, worktree);
+  }
   const ref = execFileSync(realGit, ["symbolic-ref", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
   const tree = execFileSync(realGit, ["rev-parse", `${committed}^{tree}`], { cwd: worktree, encoding: "utf8" }).trim();
   const unexpected = execFileSync(
@@ -4397,6 +5059,7 @@ test("receiver recovers a moved task ref without running development twice", asy
   assert.ok(intentPath);
   const originalIntent = JSON.parse(readFileSync(intentPath, "utf8"));
   assert.equal(originalIntent.installed, undefined);
+  assert.equal(originalIntent.indexDigest, createHash("sha256").update(indexPreimage).digest("hex"));
   const originalIntentText = readFileSync(intentPath, "utf8");
   const originalIndex = execFileSync(realGit, ["write-tree"], { cwd: worktree, encoding: "utf8" }).trim();
   const originalWork = readFileSync(join(worktree, "file"), "utf8");
@@ -4418,7 +5081,6 @@ test("receiver recovers a moved task ref without running development twice", asy
   assert.equal(execFileSync(realGit, ["write-tree"], { cwd: worktree, encoding: "utf8" }).trim(), interruptedIndex);
   assert.equal(readFileSync(join(worktree, "file"), "utf8"), "staged after interrupted install");
   assert.equal(execFileSync(realGit, ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), committed);
-  execFileSync(realGit, ["read-tree", before], { cwd: worktree });
   writeFileSync(join(worktree, "file"), "recovered edit");
   for (const change of [
     { head: committed },
@@ -4426,14 +5088,20 @@ test("receiver recovers a moved task ref without running development twice", asy
     { receipt: "没跑成：错误" },
     { receipt: "另一个完成回执\n" },
   ]) {
+    writeFileSync(indexPath, indexPreimage);
+    writeFileSync(reflogPath, reflogPreimage);
+    writeFileSync(intentPath, originalIntentText);
     writeFileSync(intentPath, JSON.stringify({ ...originalIntent, ...change }));
     const invalid = spawnSync(process.execPath, [receiver], { cwd: repo, env, encoding: "utf8" });
     assert.doesNotMatch(invalid.stdout, /已完成开发/);
+    assert.match(invalid.stderr, /Invalid commit intent|Unsafe commit|Invalid commit installation/);
     assert.equal(readFileSync(launchLog, "utf8"), calls);
     assert.equal(execFileSync(realGit, ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), committed);
     assert.notEqual(execFileSync(realGit, ["status", "--porcelain"], { cwd: worktree, encoding: "utf8" }), "");
   }
-  writeFileSync(intentPath, JSON.stringify(originalIntent));
+  writeFileSync(intentPath, originalIntentText);
+  writeFileSync(indexPath, indexPreimage);
+  writeFileSync(reflogPath, reflogPreimage);
   const currentAgreementPath = join(
     stateDir,
     `${createHash("sha256").update(next.id).digest("hex")}.agreement-current.json`,
@@ -4442,7 +5110,7 @@ test("receiver recovers a moved task ref without running development twice", asy
   writeFileSync(currentAgreementPath, newerAgreement);
   const recovered = spawnSync(process.execPath, [receiver], { cwd: repo, env, encoding: "utf8" });
   assert.equal(readFileSync(currentAgreementPath, "utf8"), newerAgreement);
-  assert.match(recovered.stdout, /已完成开发/);
+  assert.match(recovered.stdout, /已完成开发/, recovered.stderr);
   assert.match(recovered.stdout, /检查通过/);
   assert.match(recovered.stdout, new RegExp(committed));
   const currentDevelopment = join(
@@ -4474,6 +5142,7 @@ test("receiver recovers a moved task ref without running development twice", asy
   assert.equal(readFileSync(launchLog, "utf8"), calls);
   assert.equal(execFileSync(realGit, ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), committed);
   assert.equal(execFileSync(realGit, ["status", "--porcelain"], { cwd: worktree, encoding: "utf8" }), "");
+  assert.equal(execFileSync(realGit, ["write-tree"], { cwd: worktree, encoding: "utf8" }).trim(), tree);
   const hardening = readFileSync(gitLog, "utf8")
     .trim()
     .split("\n")
@@ -4481,7 +5150,7 @@ test("receiver recovers a moved task ref without running development twice", asy
   const commitEntry = hardening.findIndex((entry) => entry.cmd === "commit-tree");
   const refEntry = hardening.findIndex((entry, index) => index > commitEntry && entry.cmd === "update-ref");
   const indexEntry = hardening.findIndex(
-    (entry, index) => index > refEntry && entry.cmd === "read-tree" && !entry.index,
+    (entry, index) => index > refEntry && entry.cmd === "read-tree" && entry.index,
   );
   assert.ok(commitEntry >= 0 && refEntry > commitEntry && indexEntry > refEntry);
   for (const entry of [
@@ -5000,7 +5669,7 @@ test("hub retry preserves a queued dispatch after the receiver is killed during 
   mkdirSync(bin, { recursive: true });
   writeFileSync(
     join(bin, "git"),
-    `#!${process.execPath}\nimport {spawnSync} from 'node:child_process'; import {existsSync,rmSync} from 'node:fs'; const r=spawnSync(${JSON.stringify(realGit)},process.argv.slice(2),{stdio:'inherit',env:process.env}); if(r.status===0 && process.argv.includes('update-ref') && existsSync(${JSON.stringify(marker)})) {rmSync(${JSON.stringify(marker)}); process.kill(process.ppid,'SIGKILL');} process.exit(r.status ?? 1);`,
+    `#!${process.execPath}\nimport {spawn,spawnSync} from 'node:child_process'; import {existsSync,rmSync} from 'node:fs'; const args=process.argv.slice(2); if(args.includes('update-ref') && args.includes('--stdin')) {const git=spawn(${JSON.stringify(realGit)},args,{stdio:['pipe','pipe','inherit'],env:process.env}); process.stdin.pipe(git.stdin); git.stdout.on('data',chunk=>{if(chunk.toString().includes('commit: ok') && existsSync(${JSON.stringify(marker)})) {rmSync(${JSON.stringify(marker)}); process.kill(process.ppid,'SIGKILL');} process.stdout.write(chunk);}); git.on('exit',code=>process.exit(code ?? 1));} else {const r=spawnSync(${JSON.stringify(realGit)},args,{stdio:'inherit',env:process.env}); process.exit(r.status ?? 1);}`,
     { mode: 0o700 },
   );
   const context = join(home, "retry-context.json");
@@ -5968,43 +6637,77 @@ for (const legacy of [false, true])
   test(`lost commit progress response preserves the ${legacy ? "legacy " : ""}installed commit and resumes after authorization returns`, async () => {
     const id = legacy ? "ABC-1700" : "ABC-700";
     const next = { ...item, id, rootId: id };
-    writeFileSync(itemPath, JSON.stringify(next));
-    writeFileSync(
-      alignmentOutput,
-      `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-confirm", title: "确认回写恢复", text: "范围：头像\n验收项：检查通过\n待验项：真机", options: ["确认整份约定", "继续讨论"] }] })}\n\`\`\``,
-    );
-    writeFileSync(developmentOutput, "已完成开发");
-    writeFileSync(developmentEdit, "recovery edit");
-    await source.event({
-      id: `progress-recovery-${id}`,
-      type: "issue.ready",
-      subject: next.id,
-      summary: "ready",
-      detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
-    });
-    const waitCard = async (title: string) => {
-      for (let i = 0; i < 250; i++) {
-        await worker.tick();
-        const card = (await owner.state()).cards.find(
-          (c: { title: string; state: string }) => c.title === title && c.state === "open",
-        );
-        if (card && worker.entries().length === 0) return card;
-        await new Promise((resolve) => setTimeout(resolve, 20));
-      }
-      throw new Error(`missing card ${title}`);
-    };
+    let foreignCardId: number | undefined;
     try {
+      await source.event({ id: `foreign-${id}`, type: "issue.ready", subject: `FOREIGN-${id}`, summary: "ready" });
+      const foreignJob = hub.claimNext("receiver", `foreign-${id}`, Date.now());
+      assert.ok(foreignJob);
+      assert.deepEqual(
+        foreignJob.context.events.map((event) => event.subject),
+        [`FOREIGN-${id}`],
+      );
+      hub.finish(foreignJob.run, foreignJob.token, {
+        outcome: "done",
+        ask: [{ title: "请核对工作项和访问权限", text: `foreign ${id}`, options: ["已恢复，继续", "稍后再说"] }],
+      });
+      const foreignCard = hub.all<{ id: number }>("SELECT id FROM cards WHERE run_id=?", [foreignJob.run])[0];
+      assert.ok(foreignCard);
+      foreignCardId = foreignCard.id;
+      assert.equal(
+        (await owner.state()).cards.find(
+          (card: { title: string; state: string }) => card.title === "请核对工作项和访问权限" && card.state === "open",
+        )?.id,
+        foreignCard.id,
+      );
+      writeFileSync(itemPath, JSON.stringify(next));
+      writeFileSync(
+        alignmentOutput,
+        `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-confirm", title: "确认回写恢复", text: "范围：头像\n验收项：检查通过\n待验项：真机", options: ["确认整份约定", "继续讨论"] }] })}\n\`\`\``,
+      );
+      writeFileSync(developmentOutput, "已完成开发");
+      writeFileSync(developmentEdit, "recovery edit");
+      await source.event({
+        id: `progress-recovery-${id}`,
+        type: "issue.ready",
+        subject: next.id,
+        summary: "ready",
+        detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
+      });
+      const waitCard = async (title: string, previousId?: number) => {
+        for (let i = 0; i < 250; i++) {
+          await worker.tick();
+          const matching = hub.all<{ id: number }>("SELECT id FROM cards WHERE lane=? AND title=? AND state=?", [
+            id,
+            title,
+            "open",
+          ]);
+          const card = (await owner.state()).cards.find(
+            (c: { id: number }) => c.id !== previousId && matching.some((entry) => entry.id === c.id),
+          );
+          if (card && worker.entries().length === 0) return card;
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        throw new Error(`missing card ${title} for ${id}`);
+      };
       const card = await waitCard("确认回写恢复");
       writeFileSync(join(home, "lose-progress"), "commit");
       await approveAgreement(card);
       const recovery = await waitCard("请核对工作项和访问权限");
+      assert.notEqual(recovery.id, foreignCard.id);
       const worktree = join(home, `hasaki-worktree-${id}-avatar`);
       if (legacy) makeLegacyApproval(id);
       const commit = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
       assert.equal(execFileSync("git", ["show", "HEAD:file"], { cwd: worktree, encoding: "utf8" }), "recovery edit");
+      const recorded = JSON.parse(readFileSync(join(home, "progress-ledger.json"), "utf8"));
+      assert.ok(
+        Object.values(recorded).some(
+          (entry: any) => entry.data.target.id === id && entry.data.activity.content.startsWith(`本地提交：${commit}`),
+        ),
+      );
+      assert.equal(existsSync(join(home, "lose-progress")), false);
       writeFileSync(trackerDown, "denied");
       await owner.answer(recovery.id, { choice: 0 });
-      const retry = await waitCard("请核对工作项和访问权限");
+      const retry = await waitCard("请核对工作项和访问权限", recovery.id);
       assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), commit);
       rmSync(trackerDown);
       writeFileSync(
@@ -6059,5 +6762,6 @@ for (const legacy of [false, true])
       ])
         rmSync(path, { force: true });
       writeFileSync(itemPath, JSON.stringify(item));
+      if (foreignCardId !== undefined) await owner.resolve(foreignCardId, "测试结束");
     }
   });

@@ -142,10 +142,10 @@ const invocations = () =>
         .map((line) => JSON.parse(line))
     : [];
 const dispatch = (id: string) => source.event({ id, subject: id, type: "mention.received", summary: "资料文字" });
-async function until(run: typeof worker, check: () => boolean) {
+async function until(run: typeof worker, check: () => boolean | Promise<boolean>) {
   for (let i = 0; i < 350; i++) {
     await run.tick();
-    if (check()) return;
+    if (await check()) return;
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
   assert.fail("飞书轮次未在规定时间内到达预期状态");
@@ -435,13 +435,15 @@ test("a verified reply waits for the original task, resumes its Pi session, and 
     assert.equal(arg(second, "--session"), sessionFile);
     assert.match(second.context, /om_resume_reply/);
     rmSync(sessionFile);
+    const recoveryCard = async () =>
+      (await owner.state()).cards.find(
+        (card: { id: number; title: string; state: string }) =>
+          card.title === "请恢复原来的 Pi 会话" && card.state === "open",
+      );
     await reply("om_resume_no_session");
-    await restarted.tick();
-    await until(restarted, () => restarted.entries().length === 0);
+    await until(restarted, async () => restarted.entries().length === 0 && !!(await recoveryCard()));
     assert.equal(run().length, 2, "a reply must not generate a new Pi session if the original disappeared");
-    const waiting = (await owner.state()).cards.find(
-      (card: { title: string }) => card.title === "请恢复原来的 Pi 会话",
-    );
+    const waiting = await recoveryCard();
     assert.ok(waiting, "the owner gets the recovery instructions in a card");
     assert.deepEqual(waiting.options, ["已恢复，继续", "稍后恢复"]);
     await reply("om_resume_queued_while_waiting");
@@ -451,9 +453,11 @@ test("a verified reply waits for the original task, resumes its Pi session, and 
     const pending = JSON.parse(readFileSync(join(first.cwd, "pending-session.json"), "utf8"));
     assert.ok(pending.some((event: { id: string }) => event.id === "om_resume_queued_while_waiting"));
     await reply("om_resume_ask_again");
-    await restarted.tick();
-    await until(restarted, () => restarted.entries().length === 0);
-    const ready = (await owner.state()).cards.find((card: { title: string }) => card.title === "请恢复原来的 Pi 会话");
+    await until(restarted, async () => {
+      const card = await recoveryCard();
+      return restarted.entries().length === 0 && !!card && card.id !== waiting.id;
+    });
+    const ready = await recoveryCard();
     assert.ok(ready);
     writeFileSync(sessionFile, JSON.stringify({ type: "session", id: first.session, cwd: first.cwd }) + "\n");
     await owner.answer(ready.id, { choice: 0 });

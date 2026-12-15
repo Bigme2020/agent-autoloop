@@ -16,7 +16,7 @@ const object = (value: unknown): Record<string, unknown> => {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid tracker response");
   return value as Record<string, unknown>;
 };
-function workItem(value: unknown): WorkItem {
+export function parseWorkItem(value: unknown): WorkItem {
   const row = object(value);
   if (
     typeof row.id !== "string" ||
@@ -24,13 +24,15 @@ function workItem(value: unknown): WorkItem {
     typeof row.rootId !== "string" ||
     !(row.parentId === null || typeof row.parentId === "string") ||
     typeof row.title !== "string" ||
-    !["ITEM", "WORKGROUP", "TASK"].includes(String(row.type)) ||
+    typeof row.type !== "string" ||
+    !["ITEM", "WORKGROUP", "TASK"].includes(row.type) ||
     !(row.categoryId === null || typeof row.categoryId === "string") ||
     !(row.ownerId === null || typeof row.ownerId === "string") ||
     typeof row.description !== "string" ||
     !(row.titleDocumentUrl === null || typeof row.titleDocumentUrl === "string") ||
-    !["TODO", "IN_PROGRESS", "COMPLETED", "CANCELLED"].includes(String(row.status)) ||
-    !(row.deletedAt === null || typeof row.deletedAt === "number") ||
+    typeof row.status !== "string" ||
+    !["TODO", "IN_PROGRESS", "COMPLETED", "CANCELLED"].includes(row.status) ||
+    !(row.deletedAt === null || (typeof row.deletedAt === "number" && Number.isFinite(row.deletedAt))) ||
     !Array.isArray(row.collaborators) ||
     !row.collaborators.every((x) => typeof x === "string")
   )
@@ -102,11 +104,11 @@ export function trackerFromEvents(events: Events): Tracker & {
         throw new Error("Invalid tracker page");
       return {
         metadata: { page: { offset: page.offset, total: page.total, nextOffset: page.nextOffset } },
-        data: { items: data.items.map(workItem), treeItems: data.treeItems.map(workItem) },
+        data: { items: data.items.map(parseWorkItem), treeItems: data.treeItems.map(parseWorkItem) },
       };
     },
     async detail(id) {
-      return { data: workItem((await call("issue_tracker_detail", { data: { target: { id } } })).data) };
+      return { data: parseWorkItem((await call("issue_tracker_detail", { data: { target: { id } } })).data) };
     },
   };
 }

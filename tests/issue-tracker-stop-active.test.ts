@@ -1,0 +1,773 @@
+// Failure modes: unknown tracker identity or ancestry cancels work; an event-text identity stops a different run; cancellation precedes the durable fence; replay or concurrent cmux sends duplicate notice; a concurrent commit crosses a confirmed stop; rollback removes a marker during receiver classification.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createHash } from "node:crypto";
+import { stopActiveRuns, type StopActiveDependencies } from "../examples/recipes/issue-tracker/stop-active.ts";
+import { stopWorkspace } from "../examples/recipes/issue-tracker/cmux.ts";
+import type { WorkItem } from "../examples/recipes/issue-tracker/eligibility.ts";
+import { HubError } from "../protocol/client.ts";
+import { readStopFencePending, stopFencePath, writeStopFence } from "../examples/recipes/issue-tracker/stop-fence.ts";
+import { lockWorkspace } from "../examples/recipes/issue-tracker/workspace-lock.ts";
+
+test("receiver treats only a missing stop marker as pending", () => {
+  const missing = Object.assign(new Error("removed during rollback"), { code: "ENOENT" });
+  const denied = Object.assign(new Error("permission denied"), { code: "EACCES" });
+  assert.equal(
+    readStopFencePending("marker", () => {
+      throw missing;
+    }),
+    true,
+  );
+  assert.throws(
+    () =>
+      readStopFencePending("marker", () => {
+        throw denied;
+      }),
+    (error) => error === denied,
+  );
+  assert.throws(() => readStopFencePending("marker", () => "{"), SyntaxError);
+  assert.equal(
+    readStopFencePending("marker", () => '{"attempt":"a"}'),
+    true,
+  );
+  assert.equal(
+    readStopFencePending("marker", () => '{"attempt":"a","confirmed":true}'),
+    false,
+  );
+});
+
+test("a lost cancel response only recovers from the matching hub fact", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "stop-lost-response-"));
+  try {
+    const fixture = deps(
+      directory,
+      async () => ({ ...item, status: "CANCELLED" }),
+      async () => {
+        throw new Error("response lost");
+      },
+    );
+    await assert.rejects(stopActiveRuns(fixture.dependencies), /response lost/);
+    const fence = stopFencePath(directory, item.id);
+    const marker = JSON.parse(readFileSync(fence, "utf8"));
+    const condition = run.cancelCondition;
+    fixture.dependencies.state = async () => ({ runs: [] });
+    const fact = { type: "cancel", changes: [], meta: { run: run.id, attempt: marker.attempt, condition } };
+    fixture.dependencies.why = async () => [
+      { ...fact, meta: { ...fact.meta, condition: { ...condition, issued: 102 } } },
+    ];
+    assert.deepEqual((await stopActiveRuns(fixture.dependencies)).stopped, []);
+    assert.deepEqual(fixture.calls, ["cancel:41"]);
+    fixture.dependencies.why = async () => [fact];
+    assert.deepEqual((await stopActiveRuns(fixture.dependencies)).stopped, [item.id]);
+    assert.deepEqual((await stopActiveRuns(fixture.dependencies)).stopped, []);
+    assert.deepEqual(fixture.calls, ["cancel:41", "notice:A-13:Avatar"]);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+const item: WorkItem = {
+  id: "A-13",
+  rootId: "A-13",
+  parentId: null,
+  title: "Avatar",
+  type: "ITEM",
+  categoryId: "avatar-market",
+  ownerId: "me",
+  collaborators: [],
+  description: "requirements",
+  status: "TODO",
+  deletedAt: null,
+};
+const run = {
+  id: 41,
+  state: "claimed",
+  rule: "issue-tracker-receive",
+  cancelCondition: { issued: 101, events: [78] },
+  events: [
+    {
+      source: "issue-tracker",
+      type: "issue.ready",
+    },
+  ],
+};
+function deps(directory: string, detail: (id: string) => Promise<unknown>, cancel = async () => {}) {
+  const calls: string[] = [];
+  const fence = join(directory, `${createHash("sha256").update(item.id).digest("hex")}.stopped.json`);
+  const dependencies: StopActiveDependencies = {
+    async state() {
+      return { runs: [run] };
+    },
+    async why(id) {
+      assert.equal(id, run.id);
+      return [
+        {
+          changes: [
+            {
+              table: "events",
+              key: "78",
+              row: { ...run.events[0], id: 78, detail: JSON.stringify({ id: item.id, excluded: [], unassigned: [] }) },
+            },
+            { table: "run_events", key: "41:78", row: { run_id: 41, event_id: 78 } },
+            { table: "runs", key: "41", row: { id: 41 } },
+          ],
+        },
+      ];
+    },
+    detail,
+    async cancel(id, condition) {
+      assert.deepEqual(condition, { issued: 101, events: [78] });
+      assert.doesNotThrow(() => readFileSync(fence), "fence must be durable before cancellation");
+      calls.push(`cancel:${id}`);
+      await cancel();
+    },
+    notify(id, title) {
+      calls.push(`notice:${id}:${title}`);
+    },
+    stateDirectory: directory,
+    rule: "issue-tracker-receive",
+    categoryId: "avatar-market",
+    memberId: "me",
+  };
+  return { dependencies, calls };
+}
+
+test("an unresolved ref transaction pauses the controller before cancellation or notification", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-stop-active-"));
+  try {
+    const fence = stopFencePath(dir, item.id);
+    writeFileSync(`${fence}.ref-transaction`, "invalid");
+    const { dependencies, calls } = deps(dir, async () => ({ ...item, status: "COMPLETED" }));
+    assert.deepEqual(await stopActiveRuns(dependencies), { stopped: [], paused: [item.id] });
+    assert.deepEqual(calls, []);
+    assert.equal(existsSync(fence), false);
+    assert.equal(readFileSync(`${fence}.ref-transaction`, "utf8"), "invalid");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("confirmed ineligibility fences the exact run before cancellation and sends one notice", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-stop-active-"));
+  try {
+    const { dependencies, calls } = deps(dir, async () => ({ ...item, status: "COMPLETED" }));
+    assert.deepEqual(await stopActiveRuns(dependencies), { stopped: ["A-13"], paused: [] });
+    const marker = join(dir, `${createHash("sha256").update(item.id).digest("hex")}.stopped.json`);
+    assert.deepEqual(JSON.parse(readFileSync(marker, "utf8")), { id: "A-13", title: "Avatar", run: 41 });
+    assert.deepEqual(calls, ["cancel:41", "notice:A-13:Avatar"]);
+    assert.deepEqual(await stopActiveRuns(dependencies), { stopped: [], paused: [] });
+    assert.deepEqual(calls, ["cancel:41", "notice:A-13:Avatar"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("409 removes only its own pending fence, preserving independent confirmation", async () => {
+  for (const confirm of [false, true]) {
+    const dir = mkdtempSync(join(tmpdir(), "issue-stop-rejected-"));
+    try {
+      const fence = stopFencePath(dir, item.id);
+      const attempt = deps(
+        dir,
+        async () => ({ ...item, status: "COMPLETED" }),
+        async () => {
+          if (confirm) writeStopFence(dir, { id: item.id, title: item.title, verified: true });
+          throw new HubError(409, "stale");
+        },
+      );
+      assert.deepEqual(await stopActiveRuns(attempt.dependencies), { stopped: [], paused: [item.id] });
+      assert.equal(existsSync(fence), confirm);
+      assert.deepEqual(attempt.calls, ["cancel:41"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("409 preserves a pending marker changed during the request", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-stop-changed-"));
+  try {
+    const fence = stopFencePath(dir, item.id);
+    const attempt = deps(
+      dir,
+      async () => ({ ...item, status: "COMPLETED" }),
+      async () => {
+        const marker = JSON.parse(readFileSync(fence, "utf8"));
+        writeFileSync(fence, JSON.stringify({ ...marker, title: "changed" }));
+        throw new HubError(409, "stale");
+      },
+    );
+    assert.deepEqual(await stopActiveRuns(attempt.dependencies), { stopped: [], paused: [item.id] });
+    assert.equal(JSON.parse(readFileSync(fence, "utf8")).title, "changed");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("409 restores a title-only legacy fence", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-stop-legacy-409-"));
+  try {
+    const fence = stopFencePath(dir, item.id);
+    const original = '{ "title": "Avatar" }\n';
+    writeFileSync(fence, original);
+    const attempt = deps(
+      dir,
+      async () => ({ ...item, status: "COMPLETED" }),
+      async () => {
+        throw new HubError(409, "stale");
+      },
+    );
+    assert.deepEqual(await stopActiveRuns(attempt.dependencies), { stopped: [], paused: [item.id] });
+    assert.equal(readFileSync(fence, "utf8"), original);
+    assert.equal(existsSync(`${fence}.cancelled`), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a preexisting confirmed fence survives a 409", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-stop-confirmed-"));
+  try {
+    const fence = writeStopFence(dir, { id: item.id, title: item.title, run: 41, verified: true });
+    const before = readFileSync(fence, "utf8");
+    const attempt = deps(
+      dir,
+      async () => ({ ...item, status: "COMPLETED" }),
+      async () => {
+        throw new HubError(409, "stale");
+      },
+    );
+    assert.deepEqual(await stopActiveRuns(attempt.dependencies), { stopped: [], paused: [item.id] });
+    assert.equal(readFileSync(fence, "utf8"), before);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("accepted cancellation preserves independent confirmation while binding a legacy fence", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-stop-legacy-confirmed-"));
+  try {
+    const fence = stopFencePath(dir, item.id);
+    writeFileSync(fence, JSON.stringify({ title: item.title }));
+    const attempt = deps(
+      dir,
+      async () => ({ ...item, status: "COMPLETED" }),
+      async () => {
+        writeStopFence(dir, { id: item.id, title: item.title, run: run.id, verified: true });
+      },
+    );
+    assert.deepEqual(await stopActiveRuns(attempt.dependencies), { stopped: [item.id], paused: [] });
+    assert.deepEqual(JSON.parse(readFileSync(fence, "utf8")), {
+      id: item.id,
+      title: item.title,
+      run: run.id,
+      confirmed: true,
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("ambiguous transport retains its fence and a second controller cannot cancel", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-stop-pending-"));
+  try {
+    const attempt = deps(
+      dir,
+      async () => ({ ...item, status: "COMPLETED" }),
+      async () => {
+        throw new Error("offline");
+      },
+    );
+    await assert.rejects(stopActiveRuns(attempt.dependencies), /offline/);
+    const fence = stopFencePath(dir, item.id);
+    const before = readFileSync(fence, "utf8");
+    const second = deps(dir, async () => ({ ...item, status: "COMPLETED" }));
+    assert.deepEqual(await stopActiveRuns(second.dependencies), { stopped: [], paused: [item.id] });
+    assert.equal(readFileSync(fence, "utf8"), before);
+    assert.deepEqual(second.calls, []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("existing confirmed and legacy fences admit only one controller through cancellation and notification", async () => {
+  for (const legacy of [false, true]) {
+    const dir = mkdtempSync(join(tmpdir(), "issue-stop-existing-race-"));
+    try {
+      const fence = stopFencePath(dir, item.id);
+      if (legacy) writeFileSync(fence, JSON.stringify({ title: item.title }));
+      else writeStopFence(dir, { id: item.id, title: item.title, run: 41, verified: true });
+      let entered!: () => void;
+      let release!: () => void;
+      const waiting = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      const response = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const first = deps(
+        dir,
+        async () => ({ ...item, status: "COMPLETED" }),
+        async () => {
+          entered();
+          await response;
+        },
+      );
+      const pending = stopActiveRuns(first.dependencies);
+      await waiting;
+      assert.equal(readStopFencePending(fence), false);
+      const second = deps(dir, async () => ({ ...item, status: "COMPLETED" }));
+      assert.deepEqual(await stopActiveRuns(second.dependencies), { stopped: [], paused: [item.id] });
+      assert.deepEqual(second.calls, []);
+      release();
+      assert.deepEqual(await pending, { stopped: [item.id], paused: [] });
+      assert.deepEqual(first.calls, ["cancel:41", "notice:A-13:Avatar"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("controllers cannot overlap notification after cancellation acceptance", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-stop-notice-race-"));
+  try {
+    writeStopFence(dir, { id: item.id, title: item.title, run: 41, verified: true });
+    let entered!: () => void;
+    let release!: () => void;
+    const waiting = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const response = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const first = deps(dir, async () => ({ ...item, status: "COMPLETED" }));
+    first.dependencies.notify = async () => {
+      entered();
+      await response;
+    };
+    const pending = stopActiveRuns(first.dependencies);
+    await waiting;
+    const second = deps(dir, async () => ({ ...item, status: "COMPLETED" }));
+    assert.deepEqual(await stopActiveRuns(second.dependencies), { stopped: [], paused: [item.id] });
+    assert.deepEqual(second.calls, []);
+    release();
+    assert.deepEqual(await pending, { stopped: [item.id], paused: [] });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("cmux and the controller do not send overlapping stop notices", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-stop-cross-notice-"));
+  try {
+    const fence = writeStopFence(dir, { id: item.id, title: item.title, run: 41, verified: true });
+    const digest = createHash("sha256").update(item.id).digest("hex");
+    writeFileSync(
+      join(dir, `${digest}.alignment.json`),
+      JSON.stringify({ entry: { window: "w", workspace: "ws", surface: "s" } }),
+    );
+    const cmux = join(dir, "cmux");
+    const log = join(dir, "calls");
+    writeFileSync(
+      cmux,
+      `#!${process.execPath}\nrequire('node:fs').appendFileSync(${JSON.stringify(log)}, process.argv[2]+'\\n');`,
+      { mode: 0o700 },
+    );
+    const first = deps(dir, async () => ({ ...item, status: "COMPLETED" }));
+    let notices = 0;
+    first.dependencies.notify = async () => {
+      assert.throws(() => stopWorkspace(cmux, dir, item.id, item.title), /notification in progress/);
+      notices++;
+    };
+    assert.deepEqual(await stopActiveRuns(first.dependencies), { stopped: [item.id], paused: [] });
+    assert.equal(notices, 1);
+    assert.deepEqual(readFileSync(log, "utf8").trim().split("\n"), ["rename-workspace"]);
+    assert.equal(existsSync(`${fence}.notified`), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a controller callback that calls stopWorkspace cannot claim a notice was sent", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-stop-nested-notice-"));
+  try {
+    const fence = writeStopFence(dir, { id: item.id, title: item.title, run: 41, verified: true });
+    const digest = createHash("sha256").update(item.id).digest("hex");
+    writeFileSync(
+      join(dir, `${digest}.alignment.json`),
+      JSON.stringify({ entry: { window: "w", workspace: "ws", surface: "s" } }),
+    );
+    const cmux = join(dir, "cmux");
+    writeFileSync(cmux, `#!${process.execPath}\nprocess.exit(0);`, { mode: 0o700 });
+    const attempt = deps(dir, async () => ({ ...item, status: "COMPLETED" }));
+    attempt.dependencies.notify = () => stopWorkspace(cmux, dir, item.id, item.title);
+    await assert.rejects(stopActiveRuns(attempt.dependencies), /notification in progress/);
+    assert.equal(existsSync(`${fence}.notified`), false);
+    const retry = deps(dir, async () => ({ ...item, status: "COMPLETED" }));
+    assert.deepEqual(await stopActiveRuns(retry.dependencies), { stopped: [item.id], paused: [] });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a failed controller notice releases its reservation for a clean retry", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-stop-notice-retry-"));
+  try {
+    const first = deps(dir, async () => ({ ...item, status: "COMPLETED" }));
+    first.dependencies.notify = () => {
+      throw new Error("notice failed");
+    };
+    await assert.rejects(stopActiveRuns(first.dependencies), /notice failed/);
+    assert.equal(existsSync(`${stopFencePath(dir, item.id)}.notified`), false);
+    const retry = deps(dir, async () => ({ ...item, status: "COMPLETED" }));
+    retry.dependencies.notify = (id, title) => {
+      assert.equal(JSON.parse(readFileSync(stopFencePath(dir, id), "utf8")).attempt, undefined);
+      retry.calls.push(`notice:${id}:${title}`);
+    };
+    assert.deepEqual(await stopActiveRuns(retry.dependencies), { stopped: [item.id], paused: [] });
+    assert.deepEqual(retry.calls, ["notice:A-13:Avatar"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a legacy title-only fence retries a failed notice after the cancelled run ends", async () => {
+  for (const runs of [[], [{ ...run, state: "cancelled" }]]) {
+    const dir = mkdtempSync(join(tmpdir(), "issue-stop-legacy-retry-"));
+    try {
+      const fence = stopFencePath(dir, item.id);
+      writeFileSync(fence, JSON.stringify({ title: item.title }));
+      const first = deps(dir, async () => ({ ...item, status: "COMPLETED" }));
+      first.dependencies.notify = () => {
+        throw new Error("notice failed");
+      };
+      await assert.rejects(stopActiveRuns(first.dependencies), /notice failed/);
+      assert.deepEqual(JSON.parse(readFileSync(fence, "utf8")), { id: item.id, title: item.title, run: run.id });
+      assert.match(readFileSync(`${fence}.cancelled`, "utf8"), /^41\n[0-9a-f-]{36}\n$/);
+      first.dependencies.state = async () => ({ runs });
+      first.dependencies.notify = (id, title) => {
+        first.calls.push(`notice:${id}:${title}`);
+      };
+      assert.deepEqual(await stopActiveRuns(first.dependencies), { stopped: [item.id], paused: [] });
+      assert.deepEqual(await stopActiveRuns(first.dependencies), { stopped: [], paused: [] });
+      assert.deepEqual(first.calls, ["cancel:41", "notice:A-13:Avatar"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("cmux failure during controller contention is retried after the run disappears", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-stop-cmux-first-"));
+  try {
+    const fence = writeStopFence(dir, { id: item.id, title: item.title, run: 41, verified: true });
+    const hash = createHash("sha256").update(item.id).digest("hex");
+    writeFileSync(
+      join(dir, `${hash}.alignment.json`),
+      JSON.stringify({ entry: { window: "w", workspace: "ws", surface: "s" } }),
+    );
+    const command = join(dir, "cmux");
+    const entered = join(dir, "entered");
+    const release = join(dir, "release");
+    writeFileSync(
+      command,
+      `#!${process.execPath}\nconst fs=require('node:fs'); if(process.argv[2]==='notify'){fs.writeFileSync(${JSON.stringify(entered)},''); while(!fs.existsSync(${JSON.stringify(release)})) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,10); process.exit(1)}`,
+      { mode: 0o700 },
+    );
+    const module = new URL("../examples/recipes/issue-tracker/cmux.ts", import.meta.url).href;
+    const child = spawn(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `import {stopWorkspace} from ${JSON.stringify(module)}; try { stopWorkspace(${JSON.stringify(command)}, ${JSON.stringify(dir)}, ${JSON.stringify(item.id)}, ${JSON.stringify(item.title)}); } catch { process.exitCode=1; }`,
+      ],
+      { stdio: "ignore" },
+    );
+    const exited = new Promise<number | null>((resolve) => child.once("exit", resolve));
+    for (let i = 0; i < 500 && !existsSync(entered); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(existsSync(entered), true);
+    const first = deps(dir, async () => ({ ...item, status: "COMPLETED" }));
+    assert.deepEqual(await stopActiveRuns(first.dependencies), { stopped: [], paused: [item.id] });
+    assert.equal(existsSync(`${fence}.reported`), false);
+    writeFileSync(release, "");
+    assert.equal(await exited, 1);
+    first.dependencies.state = async () => ({ runs: [] });
+    assert.deepEqual(await stopActiveRuns(first.dependencies), { stopped: [item.id], paused: [] });
+    assert.deepEqual(await stopActiveRuns(first.dependencies), { stopped: [], paused: [] });
+    assert.deepEqual(first.calls, ["cancel:41", "notice:A-13:Avatar"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("notification lock opening failure releases reservation for terminal retry", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-stop-lock-failure-"));
+  try {
+    const lock = join(dir, `${createHash("sha256").update(`stop-notification:${item.id}`).digest("hex")}.lock.db`);
+    mkdirSync(lock);
+    const first = deps(dir, async () => ({ ...item, status: "COMPLETED" }));
+    await assert.rejects(stopActiveRuns(first.dependencies));
+    const fence = stopFencePath(dir, item.id);
+    assert.equal(existsSync(`${fence}.cancelled`), true);
+    assert.equal(existsSync(`${fence}.reported`), false);
+    assert.equal(JSON.parse(readFileSync(fence, "utf8")).attempt, undefined);
+    rmSync(lock, { recursive: true });
+    first.dependencies.state = async () => ({ runs: [{ ...run, state: "cancelled" }] });
+    assert.deepEqual(await stopActiveRuns(first.dependencies), { stopped: [item.id], paused: [] });
+    assert.deepEqual(first.calls, ["cancel:41", "notice:A-13:Avatar"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("accepted cancellation survives actual stop fence contention and terminal retry", async () => {
+  for (const runs of [[], [{ ...run, state: "cancelled" }]]) {
+    const dir = mkdtempSync(join(tmpdir(), "issue-stop-busy-"));
+    let unlock: (() => void) | undefined;
+    try {
+      const fence = stopFencePath(dir, item.id);
+      writeFileSync(fence, '{ "title": "Avatar" }\n');
+      const first = deps(
+        dir,
+        async () => ({ ...item, status: "COMPLETED" }),
+        async () => {
+          unlock = lockWorkspace(dir, `stop-fence:${item.id}`);
+        },
+      );
+      first.dependencies.notify = () => {
+        throw new Error("notice failed");
+      };
+      await assert.rejects(stopActiveRuns(first.dependencies), /locked|busy/i);
+      assert.equal(existsSync(`${fence}.cancelled`), true);
+      assert.equal(typeof JSON.parse(readFileSync(fence, "utf8")).attempt, "string");
+      unlock?.();
+      unlock = undefined;
+      first.dependencies.state = async () => ({ runs });
+      first.dependencies.notify = (id, title) => {
+        first.calls.push(`notice:${id}:${title}`);
+      };
+      assert.deepEqual(await stopActiveRuns(first.dependencies), { stopped: [item.id], paused: [] });
+      assert.deepEqual(await stopActiveRuns(first.dependencies), { stopped: [], paused: [] });
+      assert.deepEqual(first.calls, ["cancel:41", "notice:A-13:Avatar"]);
+    } finally {
+      unlock?.();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("a reported cancellation clears its owned attempt after busy finalization", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-stop-reported-busy-"));
+  let unlock: (() => void) | undefined;
+  try {
+    const first = deps(
+      dir,
+      async () => ({ ...item, status: "COMPLETED" }),
+      async () => {
+        unlock = lockWorkspace(dir, `stop-fence:${item.id}`);
+      },
+    );
+    await assert.rejects(stopActiveRuns(first.dependencies), /locked|busy/i);
+    const fence = stopFencePath(dir, item.id);
+    assert.equal(existsSync(`${fence}.reported`), true);
+    unlock?.();
+    unlock = undefined;
+    first.dependencies.state = async () => ({ runs: [] });
+    assert.deepEqual(await stopActiveRuns(first.dependencies), { stopped: [], paused: [] });
+    assert.equal(JSON.parse(readFileSync(fence, "utf8")).attempt, undefined);
+    assert.deepEqual(first.calls, ["cancel:41", "notice:A-13:Avatar"]);
+  } finally {
+    unlock?.();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("terminal retry requires matching durable receipt and marker identities", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-stop-retry-proof-"));
+  try {
+    const fence = stopFencePath(dir, item.id);
+    const attempt = deps(dir, async () => null);
+    attempt.dependencies.state = async () => ({ runs: [] });
+    for (const [marker, receipt] of [
+      [{ id: item.id, title: item.title, run: 41 }, null],
+      [{ id: item.id, title: item.title, run: 41 }, "42\n"],
+      [{ id: "other", title: item.title, run: 41 }, "41\n"],
+      [{ title: item.title }, "41\n"],
+      [{ id: item.id, title: item.title, run: 41, attempt: "pending" }, "41\n"],
+      [{ id: item.id, title: item.title, run: 41, attempt: "pending" }, "41\nother\n"],
+      [{ id: item.id, title: item.title, run: 42, attempt: "pending" }, "41\npending\n"],
+    ] as const) {
+      writeFileSync(fence, JSON.stringify(marker));
+      if (receipt === null) rmSync(`${fence}.cancelled`, { force: true });
+      else writeFileSync(`${fence}.cancelled`, receipt);
+      assert.deepEqual(await stopActiveRuns(attempt.dependencies), { stopped: [], paused: [] });
+    }
+    assert.deepEqual(attempt.calls, []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a legacy fence survives a rejected cancellation and can be retried", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-stop-legacy-409-"));
+  try {
+    const fence = stopFencePath(dir, item.id);
+    const before = JSON.stringify({ title: item.title });
+    writeFileSync(fence, before);
+    const first = deps(
+      dir,
+      async () => ({ ...item, status: "COMPLETED" }),
+      async () => {
+        throw new HubError(409, "stale");
+      },
+    );
+    assert.deepEqual(await stopActiveRuns(first.dependencies), { stopped: [], paused: [item.id] });
+    assert.equal(readFileSync(fence, "utf8"), before);
+    const second = deps(dir, async () => ({ ...item, status: "COMPLETED" }));
+    assert.deepEqual(await stopActiveRuns(second.dependencies), { stopped: [item.id], paused: [] });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a concurrent controller pauses while the first cancellation is pending", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-stop-concurrent-"));
+  try {
+    let entered!: () => void;
+    let release!: () => void;
+    const waiting = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const response = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const first = deps(
+      dir,
+      async () => ({ ...item, status: "COMPLETED" }),
+      async () => {
+        entered();
+        await response;
+        throw new HubError(409, "stale");
+      },
+    );
+    const pending = stopActiveRuns(first.dependencies);
+    await waiting;
+    const second = deps(dir, async () => ({ ...item, status: "COMPLETED" }));
+    assert.deepEqual(await stopActiveRuns(second.dependencies), { stopped: [], paused: [item.id] });
+    assert.deepEqual(second.calls, []);
+    writeStopFence(dir, { id: item.id, title: item.title, verified: true });
+    assert.deepEqual(await stopActiveRuns(second.dependencies), { stopped: [], paused: [item.id] });
+    assert.deepEqual(second.calls, []);
+    release();
+    assert.deepEqual(await pending, { stopped: [], paused: [item.id] });
+    assert.equal(existsSync(stopFencePath(dir, item.id)), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("unknown or still-eligible tracker results never fence or cancel", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-stop-unknown-"));
+  try {
+    const unknown = deps(dir, async () => null);
+    assert.deepEqual(await stopActiveRuns(unknown.dependencies), { stopped: [], paused: ["A-13"] });
+    assert.deepEqual(unknown.calls, []);
+    for (const detail of [
+      { ...item, status: ["IN_PROGRESS"] },
+      { ...item, deletedAt: Infinity },
+    ]) {
+      const malformed = deps(dir, async () => detail);
+      assert.deepEqual(await stopActiveRuns(malformed.dependencies), { stopped: [], paused: ["A-13"] });
+      assert.deepEqual(malformed.calls, []);
+      assert.equal(existsSync(stopFencePath(dir, item.id)), false);
+    }
+    const eligible = deps(dir, async () => item);
+    assert.deepEqual(await stopActiveRuns(eligible.dependencies), { stopped: [], paused: [] });
+    assert.deepEqual(eligible.calls, []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("incomplete or incoherent ancestry pauses without fencing, cancelling, or notifying", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-stop-ancestry-"));
+  try {
+    const child: WorkItem = { ...item, rootId: "A-13-root", parentId: null, type: "TASK" };
+    const parent: WorkItem = { ...child, id: "A-13-parent", parentId: null, type: "WORKGROUP" };
+    for (const detail of [
+      async (id: string) => (id === item.id ? child : null),
+      async (id: string) => (id === item.id ? { ...child, parentId: parent.id } : id === parent.id ? parent : null),
+      async () => ({ ...item, type: "TASK" as const }),
+      async () => ({ ...item, type: "WORKGROUP" as const }),
+    ]) {
+      const unknown = deps(dir, detail);
+      assert.deepEqual(await stopActiveRuns(unknown.dependencies), { stopped: [], paused: ["A-13"] });
+      assert.deepEqual(unknown.calls, []);
+      assert.equal(existsSync(join(dir, `${createHash("sha256").update("A-13").digest("hex")}.stopped.json`)), false);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("an authenticated root category change remains confirmed ineligibility", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-stop-root-category-"));
+  try {
+    const changedCategory = { ...item, categoryId: "different-category" };
+    const { dependencies, calls } = deps(dir, async () => changedCategory);
+    assert.deepEqual(await stopActiveRuns(dependencies), { stopped: ["A-13"], paused: [] });
+    assert.deepEqual(calls, ["cancel:41", "notice:A-13:Avatar"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("missing or mismatched cancel conditions pause without cancellation", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-stop-condition-"));
+  try {
+    for (const cancelCondition of [
+      undefined,
+      { issued: 0, events: [78] },
+      { issued: 101, events: [79] },
+      { issued: 101, events: [78, 79] },
+    ]) {
+      const attempt = deps(dir, async () => ({ ...item, status: "COMPLETED" }));
+      attempt.dependencies.state = async () => ({ runs: [{ ...run, cancelCondition }] });
+      assert.deepEqual(await stopActiveRuns(attempt.dependencies), { stopped: [], paused: ["41"] });
+      assert.deepEqual(attempt.calls, []);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("ambiguous binding and owner API failure cannot stop a different run", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-stop-ambiguous-"));
+  try {
+    const ambiguous = deps(dir, async () => ({ ...item, status: "COMPLETED" }));
+    ambiguous.dependencies.why = async () => [
+      {
+        changes: [
+          { table: "events", key: "78", row: { ...run.events[0], id: 78 } },
+          { table: "run_events", key: "42:78", row: { run_id: 42, event_id: 78 } },
+          { table: "runs", key: "41", row: { id: 41 } },
+        ],
+      },
+    ];
+    assert.deepEqual(await stopActiveRuns(ambiguous.dependencies), { stopped: [], paused: ["41"] });
+    assert.deepEqual(ambiguous.calls, []);
+    const failure = deps(dir, async () => ({ ...item, status: "COMPLETED" }));
+    failure.dependencies.cancel = async () => {
+      throw new Error("offline");
+    };
+    await assert.rejects(stopActiveRuns(failure.dependencies), /offline/);
+    assert.equal(failure.calls.length, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

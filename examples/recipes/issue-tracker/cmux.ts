@@ -2,6 +2,8 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { stopFencePending, writeStopFence } from "./stop-fence.ts";
+import { lockStopNotification } from "./stop-notification.ts";
 
 type Entry = { workspace: string; surface: string; session: string; window: string };
 export function alignmentSession(itemId: string): string {
@@ -278,10 +280,49 @@ export function developmentEntry(
   return result;
 }
 
-export function stopWorkspace(command: string, stateDir: string, itemId: string, title: string): void {
+export function stopWorkspace(
+  command: string,
+  stateDir: string,
+  itemId: string,
+  title: string,
+  verified = false,
+): void {
+  const stopped = writeStopFence(stateDir, { id: itemId, title, ...(verified ? { verified: true as const } : {}) });
+  if (stopFencePending(JSON.parse(readFileSync(stopped, "utf8")))) return;
+  const entry = renameStoppedWorkspace(command, stateDir, itemId, title);
+  if (!entry) return;
+  const unlock = lockStopNotification(stateDir, itemId);
+  if (!unlock) throw new Error("Stop notification in progress");
+  try {
+    const notified = `${stopped}.notified`;
+    if (!existsSync(notified)) {
+      const notification = spawnSync(
+        command,
+        [
+          "notify",
+          "--window",
+          entry.window,
+          "--workspace",
+          entry.workspace,
+          "--surface",
+          entry.surface,
+          "--title",
+          "工作项已停止",
+          "--body",
+          "资格已变化，已有改动和会话已保留。",
+        ],
+        { stdio: "ignore", timeout: 15000 },
+      );
+      if (notification.error || notification.status !== 0) throw new Error("cmux notification failed");
+      writeFileSync(notified, "done\n", { mode: 0o600, flag: "wx" });
+    }
+  } finally {
+    unlock();
+  }
+}
+
+export function renameStoppedWorkspace(command: string, stateDir: string, itemId: string, title: string) {
   const hash = createHash("sha256").update(itemId).digest("hex");
-  const stopped = join(stateDir, `${hash}.stopped.json`);
-  if (!existsSync(stopped)) writeFileSync(stopped, JSON.stringify({ title }), { mode: 0o600, flag: "wx" });
   const sessionPath = join(stateDir, `${hash}.alignment.json`);
   if (!existsSync(sessionPath)) return;
   const entry = JSON.parse(readFileSync(sessionPath, "utf8")).entry;
@@ -303,28 +344,7 @@ export function stopWorkspace(command: string, stateDir: string, itemId: string,
     { stdio: "ignore", timeout: 15000 },
   );
   if (renamed.error || renamed.status !== 0) throw new Error("cmux workspace update failed");
-  const notified = `${stopped}.notified`;
-  if (!existsSync(notified)) {
-    const notification = spawnSync(
-      command,
-      [
-        "notify",
-        "--window",
-        entry.window,
-        "--workspace",
-        entry.workspace,
-        "--surface",
-        entry.surface,
-        "--title",
-        "工作项已停止",
-        "--body",
-        "资格已变化，已有改动和会话已保留。",
-      ],
-      { stdio: "ignore", timeout: 15000 },
-    );
-    if (notification.error || notification.status !== 0) throw new Error("cmux notification failed");
-    writeFileSync(notified, "done\n", { mode: 0o600, flag: "wx" });
-  }
+  return { window: entry.window, workspace: entry.workspace, surface: entry.surface };
 }
 
 export function completeWorkspace(command: string, entry: Entry, title: string): void {

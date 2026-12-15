@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   closeSync,
@@ -17,6 +17,7 @@ import { fileURLToPath } from "node:url";
 import { lockWorkspace } from "./workspace-lock.ts";
 import { preflight, protectedWorkspace } from "./launcher-preflight.ts";
 import { stopWorkspace } from "./cmux.ts";
+import { stopFencePending, withStopFence } from "./stop-fence.ts";
 import { materialsChanged } from "./material-comparison.ts";
 import { verifyDesign } from "./design-evidence.ts";
 
@@ -42,11 +43,23 @@ const unlock = lockWorkspace(stateDir, `alignment:${itemId}`);
 try {
   const digest = createHash("sha256").update(itemId).digest("hex");
   const stopped = join(stateDir, `${digest}.stopped.json`);
-  if (existsSync(stopped)) {
-    const saved = JSON.parse(readFileSync(stopped, "utf8"));
-    stopWorkspace(process.env.ISSUE_TRACKER_CMUX ?? "cmux", stateDir, itemId, saved.title);
+  const readStop = () => {
+    if (!existsSync(stopped)) return undefined;
+    const value: unknown = JSON.parse(readFileSync(stopped, "utf8"));
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid stop fence");
+    const saved = value as Record<string, unknown>;
+    if (typeof saved.title !== "string") throw new Error("Invalid stop fence");
+    if (saved.id !== undefined && saved.id !== itemId) throw new Error("Conflicting stop fence");
+    if (saved.run !== undefined && !Number.isSafeInteger(saved.run)) throw new Error("Invalid stop fence");
+    return { title: saved.title, id: saved.id, pending: stopFencePending(saved) };
+  };
+  const rejectStop = (saved: NonNullable<ReturnType<typeof readStop>>) => {
+    if (saved.pending) throw new Error("工作项停止请求待确认，请稍后重试。");
+    if (saved.id === itemId) stopWorkspace(process.env.ISSUE_TRACKER_CMUX ?? "cmux", stateDir, itemId, saved.title);
     throw new Error("工作项已停止，已有改动和会话已保留。");
-  }
+  };
+  const initialStop = readStop();
+  if (initialStop) rejectStop(initialStop);
   let agreementPath: string | undefined;
   let developmentSkill = config.developmentSkill;
   let previousMaterials: Parameters<typeof materialsChanged>[0] | undefined;
@@ -173,7 +186,7 @@ try {
     }
     const result = JSON.parse(readFileSync(output, "utf8"));
     if (result?.ineligible === true && result.item?.id === itemId && typeof result.item?.title === "string") {
-      stopWorkspace(process.env.ISSUE_TRACKER_CMUX ?? "cmux", stateDir, itemId, result.item.title);
+      stopWorkspace(process.env.ISSUE_TRACKER_CMUX ?? "cmux", stateDir, itemId, result.item.title, true);
       throw new Error("工作项已停止，已有改动和会话已保留。");
     }
     if (
@@ -210,9 +223,8 @@ try {
   const launchPhase = agreementPath ? "development" : "alignment";
   preflight(config.developmentLauncher, launchPhase, process.cwd(), protectedWorkspace(process.cwd(), stateDir));
   const materialFd = openSync(agreementPath ?? materialPath, "r");
-  const run = spawnSync(
-    config.developmentLauncher,
-    [
+  try {
+    const launchArgs = [
       launchPhase,
       process.env.ISSUE_TRACKER_PI ?? "pi",
       "--no-extensions",
@@ -237,14 +249,32 @@ try {
       agreementPath ? config.developmentSessionDir : config.alignmentSessionDir,
       "--session-id",
       session,
-    ],
-    {
+    ];
+    const launchOptions = {
       env: { PATH: process.env.PATH, SHELL: "/bin/sh", PI_MCP_CONFIG_MODE: "exclusive" },
-      stdio: ["inherit", "inherit", "inherit", materialFd],
-    },
-  );
-  closeSync(materialFd);
-  if (run.error || run.status !== 0) process.exitCode = run.status ?? 1;
+      stdio: ["inherit", "inherit", "inherit", materialFd] as ["inherit", "inherit", "inherit", number],
+    };
+    const admission = withStopFence(
+      stateDir,
+      itemId,
+      () => {
+        const stopped = readStop();
+        if (stopped) return { stopped };
+        return { child: spawn(config.developmentLauncher, launchArgs, launchOptions) };
+      },
+      true,
+    );
+    if (admission.stopped) rejectStop(admission.stopped);
+    const run = admission.child;
+    if (!run) throw new Error("Launcher admission failed");
+    const status = await new Promise<number | null>((resolve) => {
+      run.once("error", () => resolve(null));
+      run.once("exit", (code) => resolve(code));
+    });
+    if (status !== 0) process.exitCode = status ?? 1;
+  } finally {
+    closeSync(materialFd);
+  }
 } finally {
   unlock();
 }

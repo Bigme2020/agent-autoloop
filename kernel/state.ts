@@ -126,6 +126,15 @@ export function stateOf(now: number, before: number | undefined, rules: Rules, {
       session: run.session,
       usage: run.usage ? JSON.parse(run.usage) : null,
       stopping: run.cancel_at !== null,
+      cancelCondition:
+        run.state === "claimed"
+          ? {
+              issued: run.issued,
+              events: all<{ event_id: number }>("SELECT event_id FROM run_events WHERE run_id = ? ORDER BY event_id", [
+                run.id,
+              ]).map((row) => row.event_id),
+            }
+          : null,
       events: all<Row>(EVENTS_OF_RUN, [run.id]),
     })),
     hasMore,
