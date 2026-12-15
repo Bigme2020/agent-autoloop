@@ -193,6 +193,25 @@ try {
   if (!contextPath) throw new Error("Missing receiver context");
   const stateDir = workspaceStateDir(process.cwd());
   const original = JSON.parse(readFileSync(contextPath, "utf8"));
+  if (
+    process.argv.at(-1) !== "--resume-receiver-child" &&
+    original.events.some(
+      (event: { source?: unknown; type?: unknown }) =>
+        event.source === "issue-tracker" && event.type === "issue.resume",
+    )
+  ) {
+    // The lock-owning receiver survives an opener crash while remaining in the worker's process group.
+    const child = spawnSync(
+      process.execPath,
+      [...process.execArgv, ...process.argv.slice(1), "--resume-receiver-child"],
+      {
+        stdio: "inherit",
+      },
+    );
+    if (child.error) throw child.error;
+    rmSync(dir, { recursive: true, force: true });
+    process.exit(child.status ?? 1);
+  }
   const run = process.env.AGENT_AUTOLOOP_RUN;
   if (run !== undefined && (!/^[1-9][0-9]*$/.test(run) || !Number.isSafeInteger(Number(run))))
     throw new Error("Invalid run identity");
@@ -1065,6 +1084,8 @@ try {
           stoppedTitle = JSON.parse(readFileSync(path, "utf8")).title;
           throw new Error("Work item no longer eligible");
         }
+        if (resuming && stoppedResume(stateDir, stoppedItem)?.challenge !== resuming.challenge)
+          throw new Error("Stop fence changed during recovery");
         rejectDelivered();
         process.stdout.write(cachedReceipt);
       },
@@ -1617,14 +1638,21 @@ try {
           (path) => {
             if (stoppedResume(stateDir, itemId)?.challenge !== binding.challenge)
               throw new Error("Stop fence changed during confirmation");
+            for (const target of [agreementPath, bindingPath, agreementDir]) {
+              const fd = openSync(target, "r");
+              try {
+                fsyncSync(fd);
+              } finally {
+                closeSync(fd);
+              }
+            }
             durableMarker(currentAgreementPath, route.hash);
             archiveRecoveredStop(stateDir, itemId, path, binding.contents);
             resumeRetry = false;
           },
           true,
         );
-      }
-      if (!restoredIntentKey && !existsSync(join(stateDir, "commit-intents", `${turnKey}.json`))) {
+      } else if (!restoredIntentKey && !existsSync(join(stateDir, "commit-intents", `${turnKey}.json`))) {
         if (route.kind === "agreement" || !currentAgreement) {
           const temporary = `${currentAgreementPath}.${process.pid}.tmp`;
           writeFileSync(temporary, route.hash, { mode: 0o600 });
@@ -2834,6 +2862,9 @@ try {
       } else {
         const receipt = parsed.receipt ?? {};
         const asks = Array.isArray(receipt.ask) ? receipt.ask : [];
+        if (resuming && stoppedResume(stateDir, itemId)?.challenge !== generation)
+          throw new Error("Stop fence changed during alignment");
+        if (resuming && !asks.length) throw new Error("Resume alignment did not return a question");
         const normalized = asks.map((ask: unknown, index: number) => {
           if (!ask || typeof ask !== "object") throw new Error("Invalid alignment question");
           const entry = ask as Record<string, unknown>;
@@ -2858,11 +2889,21 @@ try {
             const agreementPath = join(agreementDir, `${digest}.${hash}.json`);
             if (!existsSync(agreementPath))
               writeFileSync(agreementPath, JSON.stringify(agreement), { mode: 0o600, flag: "wx" });
-            return { ...entry, options, about: issueRoute("design", hash, entry.title, options) };
+            return {
+              ...entry,
+              ...(resuming
+                ? {
+                    key: `issue-confirm:${createHash("sha256").update(`${generation}:${turnKey}`).digest("hex")}`,
+                    once: true,
+                  }
+                : {}),
+              options,
+              about: issueRoute("design", hash, entry.title, options),
+            };
           }
           return {
             ...entry,
-            ...(entry.key === undefined || (wakeKeys.length > 0 && entry.key !== "issue-material")
+            ...(resuming || entry.key === undefined || (wakeKeys.length > 0 && entry.key !== "issue-material")
               ? { key: `issue-question:${turnKey}:${index}`, once: true }
               : {}),
             ...(entry.key === "issue-material" && typeof entry.text === "string"

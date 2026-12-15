@@ -1,4 +1,9 @@
 // Failure modes: unknown tracker identity or ancestry cancels work; an event-text identity stops a different run; cancellation precedes the durable fence; replay or concurrent cmux sends duplicate notice; a concurrent commit crosses a confirmed stop; rollback removes a marker during receiver classification.
+import {
+  issueResumeChallenge,
+  resumeEventId,
+  resumeSubject,
+} from "../examples/recipes/issue-tracker/stopped-resume.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -135,6 +140,56 @@ function deps(directory: string, detail: (id: string) => Promise<unknown>, cance
   };
   return { dependencies, calls };
 }
+
+test("mid-launch reassignment cancels only the run linked to the current stopped resume event", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-stop-resume-"));
+  try {
+    const fence = stopFencePath(dir, item.id);
+    const marker = JSON.stringify({ id: item.id, title: item.title, run: 19 });
+    writeFileSync(fence, marker);
+    writeFileSync(`${fence}.cancelled`, "19\n");
+    writeFileSync(`${fence}.reported`, "reported\n");
+    writeFileSync(`${fence}.notified`, "notified\n");
+    const reference = `issue-tracker-dispatch:${"a".repeat(64)}`;
+    const challenge = issueResumeChallenge(dir, item.id, reference);
+    assert.ok(challenge);
+    let reassigned = false;
+    let key = "wrong-event-id";
+    const event = { source: "issue-tracker", type: "issue.resume" };
+    const { dependencies, calls } = deps(dir, async () => ({ ...item, ownerId: reassigned ? "other" : "me" }));
+    dependencies.state = async () => ({ runs: [{ ...run, events: [event] }] });
+    dependencies.why = async () => [
+      {
+        changes: [
+          {
+            table: "events",
+            key: "78",
+            row: {
+              ...event,
+              id: 78,
+              key,
+              subject: resumeSubject(item.id),
+              detail: JSON.stringify({ id: item.id, challenge }),
+            },
+          },
+          { table: "run_events", key: "41:78", row: { run_id: 41, event_id: 78 } },
+          { table: "runs", key: "41", row: { id: 41 } },
+        ],
+      },
+    ];
+    assert.deepEqual(await stopActiveRuns(dependencies), { stopped: [], paused: [String(run.id)] });
+    key = resumeEventId(item.id, challenge);
+    assert.deepEqual(await stopActiveRuns(dependencies), { stopped: [], paused: [] });
+    reassigned = true;
+    assert.deepEqual(await stopActiveRuns(dependencies), { stopped: [item.id], paused: [] });
+    assert.deepEqual(calls, [`cancel:${run.id}`]);
+    assert.equal(readFileSync(fence, "utf8"), marker);
+    assert.equal(readFileSync(`${fence}.cancelled`, "utf8"), "19\n");
+    assert.notEqual(issueResumeChallenge(dir, item.id, reference), challenge);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test("an unresolved ref transaction pauses the controller before cancellation or notification", async () => {
   const dir = mkdtempSync(join(tmpdir(), "issue-stop-active-"));

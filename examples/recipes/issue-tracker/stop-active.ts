@@ -9,7 +9,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import type { WorkItem } from "./eligibility.ts";
 import { HubError } from "../../../protocol/client.ts";
@@ -19,8 +19,11 @@ import {
   finishStopAttempt,
   stopFencePath,
   StopFencePausedError,
+  durableMarker,
   withStopFence,
+  withStopFenceAsync,
 } from "./stop-fence.ts";
+import { resumeEventId, resumeSubject, stoppedResume, validChallenge } from "./stopped-resume.ts";
 import { lockStopNotification } from "./stop-notification.ts";
 
 type RunEvent = { source: string; type: string };
@@ -52,10 +55,15 @@ function claimedItem(run: ActiveRun): { event: RunEvent } | null {
   )
     return null;
   const [event] = run.events;
-  if (event.source !== "issue-tracker" || event.type !== "issue.ready") return null;
+  if (event.source !== "issue-tracker" || !["issue.ready", "issue.resume"].includes(event.type)) return null;
   return { event };
 }
-function runEventId(runId: number, event: RunEvent, facts: Fact[], condition: CancelCondition): string | null {
+function runEventBinding(
+  runId: number,
+  event: RunEvent,
+  facts: Fact[],
+  condition: CancelCondition,
+): { id: string; challenge?: string } | null {
   const linked = facts.flatMap((fact) =>
     fact.changes
       .filter((change) => change.table === "run_events")
@@ -89,17 +97,23 @@ function runEventId(runId: number, event: RunEvent, facts: Fact[], condition: Ca
   if (!hasRun || linked.length !== 1 || events.length !== 1 || linked[0] !== String(condition.events[0])) return null;
   try {
     const detail = object(JSON.parse(String(events[0].detail)));
+    if (!detail || typeof detail.id !== "string" || !detail.id) return null;
+    if (event.type === "issue.resume") {
+      const { id, challenge } = detail;
+      return validChallenge(challenge) &&
+        events[0].key === resumeEventId(id, challenge) &&
+        events[0].subject === resumeSubject(id)
+        ? { id, challenge }
+        : null;
+    }
     if (
-      !detail ||
-      typeof detail.id !== "string" ||
-      !detail.id ||
       !Array.isArray(detail.excluded) ||
       !detail.excluded.every((id) => typeof id === "string") ||
       !Array.isArray(detail.unassigned) ||
       !detail.unassigned.every((id) => typeof id === "string")
     )
       return null;
-    return detail.id;
+    return { id: detail.id };
   } catch {
     return null;
   }
@@ -202,7 +216,7 @@ function recordCancellation(directory: string, path: string, contents: string) {
 export async function stopActiveRuns(deps: StopActiveDependencies): Promise<{ stopped: string[]; paused: string[] }> {
   const state = await deps.state();
   if (!state || !Array.isArray(state.runs)) throw new Error("Invalid owner state");
-  const candidates: { run: ActiveRun; id: string; condition: CancelCondition }[] = [];
+  const candidates: { run: ActiveRun; id: string; condition: CancelCondition; challenge?: string }[] = [];
   const paused: string[] = [];
   for (const run of state.runs) {
     if (run.rule !== deps.rule || run.state !== "claimed") continue;
@@ -214,12 +228,12 @@ export async function stopActiveRuns(deps: StopActiveDependencies): Promise<{ st
       continue;
     }
     const facts = await deps.why(run.id);
-    const id = runEventId(run.id, binding.event, facts, condition);
-    if (!id) {
+    const item = runEventBinding(run.id, binding.event, facts, condition);
+    if (!item || (item.challenge && stoppedResume(deps.stateDirectory, item.id)?.challenge !== item.challenge)) {
       paused.push(String(run.id));
       continue;
     }
-    candidates.push({ run, id, condition });
+    candidates.push({ run, ...item, condition });
   }
   const counts = new Map<string, number>();
   for (const candidate of candidates) counts.set(candidate.id, (counts.get(candidate.id) ?? 0) + 1);
@@ -242,6 +256,47 @@ export async function stopActiveRuns(deps: StopActiveDependencies): Promise<{ st
     }
     const item = rechecked.item;
     if (rechecked.status === "eligible" || !item) continue;
+    if (candidate.challenge) {
+      try {
+        const cancelled = await withStopFenceAsync(
+          deps.stateDirectory,
+          candidate.id,
+          async (path) => {
+            const binding = stoppedResume(deps.stateDirectory, candidate.id);
+            if (!binding || binding.challenge !== candidate.challenge) return false;
+            const attempt = randomUUID();
+            try {
+              await deps.cancel(candidate.run.id, candidate.condition, attempt);
+            } catch (error) {
+              if (error instanceof HubError && error.status === 409) return false;
+              const facts = await deps.why(candidate.run.id);
+              if (
+                facts.filter((fact) => {
+                  const meta = object(fact.meta);
+                  const condition = cancelCondition(meta?.condition);
+                  return (
+                    fact.type === "cancel" &&
+                    meta?.run === candidate.run.id &&
+                    meta?.attempt === attempt &&
+                    condition?.issued === candidate.condition.issued &&
+                    condition.events[0] === candidate.condition.events[0]
+                  );
+                }).length !== 1
+              )
+                throw error;
+            }
+            durableMarker(`${path}.resume`, { ...binding, challenge: randomBytes(32).toString("hex") });
+            return true;
+          },
+          true,
+        );
+        (cancelled ? stopped : paused).push(candidate.id);
+      } catch (error) {
+        if (!(error instanceof StopFencePausedError)) throw error;
+        paused.push(candidate.id);
+      }
+      continue;
+    }
     let reservation: ReturnType<typeof beginStopAttempt>;
     try {
       reservation = beginStopAttempt(deps.stateDirectory, {

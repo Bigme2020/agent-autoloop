@@ -341,12 +341,13 @@ export async function withStopFenceAsync<T>(
   stateDirectory: string,
   itemId: string,
   operation: (markerPath: string) => Promise<T>,
+  allowStopped = false,
 ): Promise<T> {
   const unlock = lockWorkspace(stateDirectory, `stop-fence:${itemId}`);
   try {
     const markerPath = stopFencePath(stateDirectory, itemId);
     guardRefTransaction(markerPath);
-    if (existsSync(markerPath)) throw new Error("Work item no longer eligible");
+    if (!allowStopped && existsSync(markerPath)) throw new Error("Work item no longer eligible");
     return await operation(markerPath);
   } finally {
     unlock();

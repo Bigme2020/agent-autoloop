@@ -8,6 +8,7 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -4269,6 +4270,20 @@ test("failed checks, changed content and lost eligibility never install a commit
           Buffer.concat(stderr).toString(),
         );
       };
+      const oldOpenTitle = `停止前待确认 ${id}`;
+      await source.event({ id: `pre-stop-card-${id}`, type: "issue.ready", subject: id, summary: "Fixture" });
+      const oldOpenRun = hub.claimNext("receiver", "pre-stop-card", Date.now() + 5_000);
+      assert.ok(oldOpenRun);
+      hub.finish(
+        oldOpenRun.run,
+        oldOpenRun.token,
+        {
+          outcome: "done",
+          summary: "Pre-stop receipt",
+          ask: [{ key: "issue-confirm", title: oldOpenTitle, text: "旧约定", options: ["确认", "继续讨论"] }],
+        },
+        Date.now() + 5_000,
+      );
       await post();
       await post();
       const changed = { ...next, description: "changed requirements after stop" };
@@ -4312,17 +4327,60 @@ test("failed checks, changed content and lost eligibility never install a commit
       assert.equal(readFileSync(marker, "utf8"), saved);
       assert.equal(readFileSync(launchLog, "utf8"), beforeLaunch);
       now += 601_000;
-      const resumed = attempt(3);
+      const heldLauncher = join(home, "resume-held-launcher");
+      const entered = join(home, "resume-launch-entered");
+      const release = join(home, "resume-launch-release");
+      writeFileSync(
+        heldLauncher,
+        `#!/bin/sh\nif [ "$1" = preflight ]; then exec '${launcher}' "$@"; fi\necho $$ > '${entered}'\nwhile [ ! -e '${release}' ]; do sleep 0.05; done\nexit 6\n`,
+        { mode: 0o700 },
+      );
+      writeFileSync(configPath, JSON.stringify({ ...config, developmentLauncher: heldLauncher }));
+      const receiverEnv = { ...process.env, AGENT_AUTOLOOP_CONTEXT: join(home, "resume-claim.json") };
+      const held = spawn(process.execPath, [receiver], { cwd: repo, env: receiverEnv, stdio: "ignore" });
+      const exited = new Promise((resolve) => held.once("exit", (_code, signal) => resolve(signal)));
+      try {
+        for (let i = 0; i < 150 && !existsSync(entered); i++) await new Promise((resolve) => setTimeout(resolve, 20));
+        assert.ok(existsSync(entered));
+        assert.ok(held.kill("SIGKILL"));
+        assert.equal(await exited, "SIGKILL");
+        writeFileSync(configPath, JSON.stringify(config));
+        const concurrent = spawnSync(process.execPath, [receiver], { cwd: repo, env: receiverEnv, encoding: "utf8" });
+        assert.match(concurrent.stdout, /没跑成/);
+        assert.match(concurrent.stderr, /database is locked/);
+        assert.equal(readFileSync(launchLog, "utf8"), beforeLaunch);
+      } finally {
+        writeFileSync(release, "exit");
+        writeFileSync(configPath, JSON.stringify(config));
+        const pid = existsSync(entered) ? Number(readFileSync(entered, "utf8")) : 0;
+        if (pid > 0) {
+          for (let i = 0; i < 150; i++) {
+            try {
+              process.kill(pid, 0);
+            } catch {
+              break;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 20));
+          }
+        }
+      }
+      const actionable = readFileSync(alignmentOutput, "utf8");
+      writeFileSync(alignmentOutput, "没事可做：未生成确认卡片");
+      assert.match(attempt(3).stdout, /没跑成/);
+      assert.equal(readFileSync(marker, "utf8"), saved);
+      writeFileSync(alignmentOutput, actionable);
+      now += 1_201_000;
+      const resumed = attempt(4);
       assert.match(resumed.stdout, new RegExp(freshTitle), resumed.stderr);
       assert.equal(readFileSync(marker, "utf8"), saved);
-      assert.equal(readFileSync(launchLog, "utf8"), `${beforeLaunch}alignment\n`);
+      assert.equal(readFileSync(launchLog, "utf8"), `${beforeLaunch}alignment\nalignment\n`);
       const duplicate = spawnSync(process.execPath, [receiver], {
         cwd: repo,
         env: resumed.receiverEnv,
         encoding: "utf8",
       });
       assert.equal(duplicate.stdout, resumed.stdout, duplicate.stderr);
-      assert.equal(readFileSync(launchLog, "utf8"), `${beforeLaunch}alignment\n`);
+      assert.equal(readFileSync(launchLog, "utf8"), `${beforeLaunch}alignment\nalignment\n`);
       const resumedArgs = JSON.parse(readFileSync(piLog, "utf8").trim().split("\n").at(-1)!);
       assert.equal(resumedArgs[resumedArgs.indexOf("--session-id") + 1], alignment.entry.session);
       assert.deepEqual(JSON.parse(readFileSync(join(stateDir, `${digest}.alignment.json`), "utf8")), alignment);
@@ -4332,12 +4390,67 @@ test("failed checks, changed content and lost eligibility never install a commit
       const confirm = await chooseDesign(freshCard);
       assert.equal(readFileSync(marker, "utf8"), saved);
       writeFileSync(developmentOutput, "没事可做：保留改动");
+      const syncTrace = join(home, "resume-sync.log");
+      const traceModule = join(home, "resume-sync.mjs");
+      writeFileSync(
+        traceModule,
+        `import fs from 'node:fs';
+        import {syncBuiltinESMExports} from 'node:module';
+        const paths = new Map();
+        const {openSync, fsyncSync, renameSync} = fs;
+        const log = (...args) => fs.appendFileSync(${JSON.stringify(syncTrace)}, JSON.stringify(args) + '\\n');
+        fs.openSync = (path, ...args) => { const fd = openSync(path, ...args); paths.set(fd, path); return fd; };
+        fs.fsyncSync = fd => { fsyncSync(fd); log('sync', paths.get(fd)); };
+        fs.renameSync = (from, to) => { renameSync(from, to); log('rename', from, to); };
+        syncBuiltinESMExports();`,
+      );
       await owner.answer(confirm.id, { choice: 0 });
-      for (let i = 0; i < 150 && existsSync(marker); i++) {
-        await worker.tick();
-        await new Promise((resolve) => setTimeout(resolve, 20));
-      }
+      const confirmationTime = Date.now() + 5_000;
+      const confirmation = hub.claimNext("receiver", "resume-confirmation", confirmationTime);
+      assert.ok(confirmation);
+      const confirmationInput = join(home, "resume-confirmation.json");
+      writeFileSync(confirmationInput, JSON.stringify(confirmation.context));
+      const confirmed = spawnSync(process.execPath, [`--import=${traceModule}`, receiver], {
+        cwd: repo,
+        env: {
+          ...process.env,
+          AGENT_AUTOLOOP_CONTEXT: confirmationInput,
+          AGENT_AUTOLOOP_RUN: String(confirmation.run),
+        },
+        encoding: "utf8",
+      });
+      assert.equal(confirmed.status, 0, confirmed.stderr);
+      const confirmationResult = resultFrom(readMessage(confirmed.stdout), {}).result;
+      assert.ok(confirmationResult, confirmed.stderr);
+      hub.finish(confirmation.run, confirmation.token, confirmationResult, confirmationTime);
       assert.equal(existsSync(marker), false);
+      const canonicalState = realpathSync(stateDir);
+      const pointer = join(canonicalState, `${digest}.agreement-current.json`);
+      const agreements = join(canonicalState, "agreements");
+      const canonicalMarker = join(canonicalState, `${digest}.stopped.json`);
+      const accepted = join(agreements, `${digest}.${readFileSync(pointer, "utf8")}`);
+      const trace: string[][] = readFileSync(syncTrace, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+      const archiveIndex = trace.findIndex(
+        ([action, , to]) => action === "rename" && to?.startsWith(`${canonicalMarker}.recovered-`),
+      );
+      const pointerIndex = trace.findIndex(([action, , to]) => action === "rename" && to === pointer);
+      assert.ok(pointerIndex >= 0 && archiveIndex > pointerIndex);
+      assert.equal(trace.filter(([action, , to]) => action === "rename" && to === pointer).length, 1);
+      assert.ok(
+        trace.slice(0, pointerIndex).some(([action, path]) => action === "sync" && path === `${accepted}.json`),
+      );
+      assert.ok(
+        trace.slice(0, pointerIndex).some(([action, path]) => action === "sync" && path === `${accepted}.binding.json`),
+      );
+      assert.ok(trace.slice(0, pointerIndex).some(([action, path]) => action === "sync" && path === agreements));
+      assert.ok(
+        trace
+          .slice(pointerIndex + 1, archiveIndex)
+          .some(([action, path]) => action === "sync" && path === canonicalState),
+      );
       assert.equal(existsSync(`${marker}.reported`), false);
       assert.equal(existsSync(`${marker}.notified`), false);
       assert.equal(existsSync(`${marker}.cancelled`), false);
