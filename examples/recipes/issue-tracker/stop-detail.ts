@@ -1,11 +1,21 @@
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { closeSync, mkdtempSync, openSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const id = process.argv[2];
+const [id, ownerKeyFile, collectorKeyFile] = process.argv.slice(2);
 if (!id || !process.env.HOME) throw new Error("Missing stop detail input");
+for (const path of [ownerKeyFile, collectorKeyFile]) {
+  if (!path || !isAbsolute(path)) throw new Error("Missing protected key path");
+  try {
+    closeSync(openSync(path, "r"));
+  } catch (error) {
+    if (error instanceof Error && "code" in error && (error.code === "EACCES" || error.code === "EPERM")) continue;
+    throw error;
+  }
+  throw new Error("Stop detail process can read a protected key");
+}
 const config: unknown = JSON.parse(readFileSync("stop-detail.json", "utf8"));
 if (!config || typeof config !== "object") throw new Error("Invalid stop detail configuration");
 const field = (name: string) => {

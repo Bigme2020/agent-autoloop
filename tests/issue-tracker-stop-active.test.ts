@@ -424,6 +424,10 @@ test("a failed controller notice releases its reservation for a clean retry", as
     await assert.rejects(stopActiveRuns(first.dependencies), /notice failed/);
     assert.equal(existsSync(`${stopFencePath(dir, item.id)}.notified`), false);
     const retry = deps(dir, async () => ({ ...item, status: "COMPLETED" }));
+    retry.dependencies.notify = (id, title) => {
+      assert.equal(JSON.parse(readFileSync(stopFencePath(dir, id), "utf8")).attempt, undefined);
+      retry.calls.push(`notice:${id}:${title}`);
+    };
     assert.deepEqual(await stopActiveRuns(retry.dependencies), { stopped: [item.id], paused: [] });
     assert.deepEqual(retry.calls, ["notice:A-13:Avatar"]);
   } finally {
@@ -673,6 +677,10 @@ test("unknown or still-eligible tracker results never fence or cancel", async ()
     const unknown = deps(dir, async () => null);
     assert.deepEqual(await stopActiveRuns(unknown.dependencies), { stopped: [], paused: ["A-13"] });
     assert.deepEqual(unknown.calls, []);
+    const malformed = deps(dir, async () => JSON.parse(JSON.stringify({ ...item, status: ["IN_PROGRESS"] })));
+    assert.deepEqual(await stopActiveRuns(malformed.dependencies), { stopped: [], paused: ["A-13"] });
+    assert.deepEqual(malformed.calls, []);
+    assert.equal(existsSync(stopFencePath(dir, item.id)), false);
     const eligible = deps(dir, async () => item);
     assert.deepEqual(await stopActiveRuns(eligible.dependencies), { stopped: [], paused: [] });
     assert.deepEqual(eligible.calls, []);

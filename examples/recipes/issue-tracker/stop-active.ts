@@ -125,10 +125,12 @@ function isWorkItem(value: unknown): value is WorkItem {
     typeof row.id === "string" &&
     typeof row.rootId === "string" &&
     (row.parentId === null || typeof row.parentId === "string") &&
-    ["ITEM", "WORKGROUP", "TASK"].includes(String(row.type)) &&
+    typeof row.type === "string" &&
+    ["ITEM", "WORKGROUP", "TASK"].includes(row.type) &&
     (row.categoryId === null || typeof row.categoryId === "string") &&
     (row.ownerId === null || typeof row.ownerId === "string") &&
-    ["TODO", "IN_PROGRESS", "COMPLETED", "CANCELLED"].includes(String(row.status)) &&
+    typeof row.status === "string" &&
+    ["TODO", "IN_PROGRESS", "COMPLETED", "CANCELLED"].includes(row.status) &&
     (row.deletedAt === null || typeof row.deletedAt === "number") &&
     Array.isArray(row.collaborators) &&
     row.collaborators.every((member) => typeof member === "string")
@@ -259,13 +261,14 @@ export async function stopActiveRuns(deps: StopActiveDependencies): Promise<{ st
     }
     const fence = reservation.path;
     const cancelReceipt = `${fence}.cancelled`;
-    if (!existsSync(cancelReceipt)) {
-      const { attempt } = JSON.parse(reservation.attempt.contents);
+    const { attempt: reservationAttempt } = reservation;
+    if (reservationAttempt) {
+      const { attempt } = JSON.parse(reservationAttempt.contents);
       try {
         await deps.cancel(candidate.run.id, candidate.condition, attempt);
       } catch (error) {
         if (error instanceof HubError && error.status === 409) {
-          finishStopAttempt(deps.stateDirectory, candidate.id, reservation.attempt, false);
+          finishStopAttempt(deps.stateDirectory, candidate.id, reservationAttempt, false);
           paused.push(candidate.id);
           continue;
         }
@@ -273,15 +276,18 @@ export async function stopActiveRuns(deps: StopActiveDependencies): Promise<{ st
       }
       recordCancellation(deps.stateDirectory, cancelReceipt, `${candidate.run.id}\n${attempt}\n`);
     }
+    const finalize = () => {
+      if (reservationAttempt) finishStopAttempt(deps.stateDirectory, candidate.id, reservationAttempt, true);
+    };
     let unlock: (() => void) | null;
     try {
       unlock = lockStopNotification(deps.stateDirectory, candidate.id);
     } catch (error) {
-      finishStopAttempt(deps.stateDirectory, candidate.id, reservation.attempt, true);
+      finalize();
       throw error;
     }
     if (!unlock) {
-      finishStopAttempt(deps.stateDirectory, candidate.id, reservation.attempt, true);
+      finalize();
       paused.push(candidate.id);
       continue;
     }
@@ -295,13 +301,10 @@ export async function stopActiveRuns(deps: StopActiveDependencies): Promise<{ st
         writeFileSync(`${fence}.reported`, "reported\n", { flag: "wx", mode: 0o600 });
         stopped.push(candidate.id);
       }
-    } catch (error) {
-      finishStopAttempt(deps.stateDirectory, candidate.id, reservation.attempt, true);
-      throw error;
     } finally {
       unlock();
+      finalize();
     }
-    finishStopAttempt(deps.stateDirectory, candidate.id, reservation.attempt, true);
   }
   // A known failed send remains retryable even after the hub stops listing the run.
   // A crash after an external send but before .notified is written can still duplicate it.

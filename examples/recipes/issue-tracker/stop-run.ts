@@ -1,9 +1,11 @@
 import { execFile } from "node:child_process";
 import { readFileSync, realpathSync } from "node:fs";
 import { isAbsolute, relative, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { hubClient } from "../../../protocol/client.ts";
 import { parseWorkItem } from "./adapter.ts";
+import { renameStoppedWorkspace } from "./cmux.ts";
 import { stopActiveRuns } from "./stop-active.ts";
 
 const execute = promisify(execFile);
@@ -29,6 +31,10 @@ async function main(configPath: string) {
   const verifier = path("verifier");
   const verifierHome = path("verifierHome");
   const ownerKeyFile = path("ownerKeyFile");
+  const collectorKeyFile = required("collectorKeyFile");
+  if (!isAbsolute(collectorKeyFile) || collectorKeyFile === ownerKeyFile)
+    throw new Error("Stop configuration requires a separate absolute collector key path");
+  const detailRunner = fileURLToPath(new URL("stop-detail.ts", import.meta.url));
   const stateDirectory = path("stateDirectory");
   for (const privatePath of [ownerKeyFile, stateDirectory, realpathSync(configPath)]) {
     const inside = relative(verifierHome, privatePath);
@@ -36,6 +42,7 @@ async function main(configPath: string) {
       throw new Error("Verifier home must be separate from controller files");
   }
   const notify = fields.notify === undefined ? "/usr/bin/osascript" : path("notify");
+  const cmux = fields.cmux === undefined ? "cmux" : path("cmux");
   const ownerKey = readFileSync(ownerKeyFile, "utf8").trim();
   if (!ownerKey) throw new Error("Missing owner key");
   const owner = hubClient(hub.origin, ownerKey);
@@ -44,7 +51,7 @@ async function main(configPath: string) {
     why: owner.why,
     cancel: owner.cancel,
     async detail(id) {
-      const { stdout } = await execute(verifier, [id], {
+      const { stdout } = await execute(verifier, [process.execPath, detailRunner, id, ownerKeyFile, collectorKeyFile], {
         cwd: verifierHome,
         env: { HOME: verifierHome, PATH: servicePath },
         timeout: 15_000,
@@ -53,6 +60,7 @@ async function main(configPath: string) {
       return parseWorkItem(JSON.parse(stdout));
     },
     async notify(id, title) {
+      renameStoppedWorkspace(cmux, stateDirectory, id, title);
       await execute(
         notify,
         [

@@ -129,7 +129,7 @@ function existingRun(target: string): { run?: number } {
 export function beginStopAttempt(
   stateDirectory: string,
   binding: { id: string; title: string; run: number; condition?: { issued: number; events: number[] } },
-): { path: string; attempt: { contents: string; previous: string | null } } | null {
+): { path: string; attempt: { contents: string; previous: string | null } | null } | null {
   return withStopFence(
     stateDirectory,
     binding.id,
@@ -144,6 +144,19 @@ export function beginStopAttempt(
           typeof marker.title !== "string"
         )
           throw new Error("Conflicting stop fence");
+        const receiptPath = `${path}.cancelled`;
+        if (existsSync(receiptPath)) {
+          const receipt = readFileSync(receiptPath, "utf8");
+          if (
+            marker.id !== binding.id ||
+            marker.run !== binding.run ||
+            (receipt !== `${binding.run}\n` && !new RegExp(`^${binding.run}\\n[0-9a-f-]{36}\\n$`).test(receipt))
+          )
+            throw new Error("Conflicting cancellation receipt");
+          return { path, attempt: null };
+        }
+      } else if (existsSync(`${path}.cancelled`)) {
+        throw new Error("Cancellation receipt has no stop fence");
       }
       const contents = JSON.stringify({
         ...(previous === null

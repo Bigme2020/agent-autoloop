@@ -24,12 +24,14 @@ export function parseWorkItem(value: unknown): WorkItem {
     typeof row.rootId !== "string" ||
     !(row.parentId === null || typeof row.parentId === "string") ||
     typeof row.title !== "string" ||
-    !["ITEM", "WORKGROUP", "TASK"].includes(String(row.type)) ||
+    typeof row.type !== "string" ||
+    !["ITEM", "WORKGROUP", "TASK"].includes(row.type) ||
     !(row.categoryId === null || typeof row.categoryId === "string") ||
     !(row.ownerId === null || typeof row.ownerId === "string") ||
     typeof row.description !== "string" ||
     !(row.titleDocumentUrl === null || typeof row.titleDocumentUrl === "string") ||
-    !["TODO", "IN_PROGRESS", "COMPLETED", "CANCELLED"].includes(String(row.status)) ||
+    typeof row.status !== "string" ||
+    !["TODO", "IN_PROGRESS", "COMPLETED", "CANCELLED"].includes(row.status) ||
     !(row.deletedAt === null || typeof row.deletedAt === "number") ||
     !Array.isArray(row.collaborators) ||
     !row.collaborators.every((x) => typeof x === "string")
