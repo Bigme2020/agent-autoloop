@@ -285,10 +285,21 @@ try {
   pendingDirectory = pendingDir;
   const trackerDispatch = (event: { source?: unknown; type?: unknown }) =>
     event.source === "issue-tracker" && event.type === "issue.ready";
+  const renewPendingTimer = (timer: PendingTimer) =>
+    addPendingTimer({
+      ...timer,
+      key: `issue-pending:${createHash("sha256").update(`${turnKey}:${timer.key}`).digest("hex")}`,
+    });
+  const firedDispatchTimers = new Map<string, PendingTimer>();
   const deferDispatch = (event: Parameters<typeof resumeDispatch>[0]["events"][number]) => {
     const saved = resumeDispatch({ events: [event], answers: [] }, dispatchDir);
-    const token = createHash("sha256").update(saved.reference).digest("hex");
-    addPendingTimer(storePending(token, { reference: saved.reference }));
+    const fired = firedDispatchTimers.get(saved.reference);
+    // Renew the one-shot key while keeping the original durable dispatch reference.
+    if (fired) renewPendingTimer(fired);
+    else {
+      const token = createHash("sha256").update(saved.reference).digest("hex");
+      addPendingTimer(storePending(token, { reference: saved.reference }));
+    }
     return saved.reference;
   };
   let dispatchPresent = original.events.some(trackerDispatch);
@@ -356,10 +367,7 @@ try {
         if (!handled.timers.includes(timer.key)) {
           if (!/^issue-pending:[a-f0-9]{64}$/.test(timer.key) || !/^issue-pending:[a-f0-9]{64}$/.test(timer.about))
             stopForInventory("cannot defer cached receipt timer");
-          addPendingTimer({
-            ...timer,
-            key: `issue-pending:${createHash("sha256").update(`${turnKey}:${timer.key}`).digest("hex")}`,
-          });
+          renewPendingTimer(timer);
         }
       }
     } catch {
@@ -511,10 +519,7 @@ try {
       continue;
     }
     if (dispatchPresent) {
-      addPendingTimer({
-        ...timer,
-        key: `issue-pending:${createHash("sha256").update(`${turnKey}:${timer.key}`).digest("hex")}`,
-      });
+      renewPendingTimer(timer);
       continue;
     }
     if (
@@ -548,6 +553,7 @@ try {
         original.answers.push(saved.answer);
     } else {
       const restored = resumeDispatch({ ...original, events: [], answers: [{ about: saved.reference }] }, dispatchDir);
+      firedDispatchTimers.set(saved.reference, timer);
       original.events.push(...restored.context.events);
     }
     dispatchPresent = true;

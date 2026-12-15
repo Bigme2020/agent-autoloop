@@ -1,4 +1,5 @@
 // Failure modes: operator reconciliation leaves a partial install permanently blocked or loses evidence; a design revision changes at the final pre-write check and leaves an intent that blocks realignment; a reopened unassigned terminal child allows partially installed commit recovery to alter the index or publish before scope is resolved; accepted parent scope changes are blocked before realignment or start duplicate child work; a snapshot-less frontend intent with stale screenshot evidence launches B, issues a new screenshot route, or completes a partially installed commit without approved material provenance; confirmed eligibility loss is mistaken for an access outage or replayed into new work; frontend selection can be forged or lost, or commit activity can bypass screenshot approval and actual installation; Git objects, refs or the real index are not hardened before the installed checkpoint; staged edits after an installed commit's lost writeback response are overwritten or block recovery; mixed and repeated wake-ups duplicate work or suppress unrelated questions; a completed claim loses wrapped pending timers; a pending bundle becomes unreachable after its claiming run expires while a late result remains valid; an old development answer restarts work after a newer agreement was accepted; distinct dispatches for one item lose recovery cards during an outage; a successful checked development result is rerun after a tracker outage; a failed development result is cached across hub retries; a cached receipt loses inputs merged into the same run; a claimed job loses its session or pending answers across separate outage turns and deferral; a fresh dispatch hides an agreement or development answer; batched dispatches are stranded or exceed the receipt timer limit; full receipts delay cancellation or moves of imminent timers; cached commit completions lack proof or use indirect HEAD refs.
+// Failure mode for explicit recovery: a fired dispatch wake coalesced with final confirmation strands the dispatch.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
@@ -4500,15 +4501,9 @@ test("failed checks, changed content and lost eligibility never install a commit
       assert.equal(readFileSync(`${cached}.inputs`, "utf8"), cachedInventory);
       assert.ok(merged);
       const deferredTimer = merged.later?.[0];
-      assert.ok(deferredTimer);
-      // Keep the loopback server from coalescing the timer into the confirmation claim.
-      const wakeTime = Date.now() + 60_000;
-      hub.finish(
-        design.run,
-        design.token,
-        { ...merged, later: [{ ...deferredTimer, at: new Date(wakeTime).toISOString() }] },
-        designTime,
-      );
+      assert.ok(deferredTimer?.at);
+      hub.finish(design.run, design.token, merged, designTime);
+      hub.tick(Math.max(designTime, Date.parse(deferredTimer.at)));
       const confirm = (await owner.state()).cards.find(
         (entry: { id: number; title: string; state: string }) =>
           entry.title === freshTitle && entry.id !== oldFinal.id && entry.state === "open",
@@ -4522,6 +4517,11 @@ test("failed checks, changed content and lost eligibility never install a commit
       const confirmationTime = Date.now() + 5_000;
       const confirmation = hub.claimNext("receiver", "resume-confirmation", confirmationTime);
       assert.ok(confirmation);
+      assert.ok(confirmation.context.answers.some((answer) => answer.card === confirm.id));
+      assert.deepEqual(
+        confirmation.context.timers.map((timer) => timer.key),
+        [deferredTimer.key],
+      );
       const confirmationInput = join(home, "resume-confirmation.json");
       writeFileSync(confirmationInput, JSON.stringify(confirmation.context));
       const confirmed = spawnSync(process.execPath, [`--import=${traceModule}`, receiver], {
@@ -4538,20 +4538,29 @@ test("failed checks, changed content and lost eligibility never install a commit
       assert.ok(confirmationResult, confirmed.stderr);
       hub.finish(confirmation.run, confirmation.token, confirmationResult, confirmationTime);
       assert.equal(existsSync(marker), false);
+      const wakeTime = Math.max(confirmationTime, Date.now());
       hub.tick(wakeTime);
       const deferredJob = hub.claimNext("receiver", "merged-dispatch-consumer", wakeTime);
-      assert.ok(deferredJob);
-      assert.equal(deferredJob.context.timers[0]?.about, `issue-pending:${deferred}`);
+      assert.ok(deferredJob, "the fired wake must be replaced after deferring the dispatch again");
+      assert.equal(deferredJob.context.answers.length, 0);
       writeFileSync(designInput, JSON.stringify(deferredJob.context));
       const consumerEnv = { ...selectedEnv, AGENT_AUTOLOOP_RUN: String(deferredJob.run) };
       const consume = () => spawnSync(process.execPath, [receiver], { cwd: repo, env: consumerEnv, encoding: "utf8" });
+      const launchesBeforeDispatch = readFileSync(launchLog, "utf8");
+      writeFileSync(itemPath, JSON.stringify(next));
+      writeFileSync(alignmentOutput, "没事可做：排队派单已核对");
       const consumed = consume();
       const consumedReceipt = resultFrom(readMessage(consumed.stdout), {}).result;
       assert.equal(consumed.status, 0, consumed.stderr);
-      assert.ok(consumedReceipt && consumedReceipt.outcome !== "failed", consumed.stderr);
+      assert.equal(consumedReceipt?.summary, "排队派单已核对", consumed.stderr);
+      const launchesAfterDispatch = readFileSync(launchLog, "utf8");
+      assert.equal(launchesAfterDispatch, `${launchesBeforeDispatch}alignment\n`);
       const replayed = consume();
       assert.equal(replayed.stdout, consumed.stdout, replayed.stderr);
+      assert.equal(readFileSync(launchLog, "utf8"), launchesAfterDispatch);
       hub.finish(deferredJob.run, deferredJob.token, consumedReceipt, wakeTime);
+      hub.tick(wakeTime);
+      assert.equal(hub.claimNext("receiver", "duplicate-dispatch-consumer", wakeTime), null);
       const canonicalState = realpathSync(stateDir);
       const pointer = join(canonicalState, `${digest}.agreement-current.json`);
       const agreements = join(canonicalState, "agreements");
