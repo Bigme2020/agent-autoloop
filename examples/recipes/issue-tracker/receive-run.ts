@@ -1776,19 +1776,7 @@ try {
         };
         const rejectExpandedScope = (fresh: typeof result, canInvalidate: boolean) => {
           if (!unresolvedScopeExpansion(fresh.scopeExpansion, agreement.text)) return;
-          const originalAllocations = route?.materials?.childAllocations;
-          // Keep the existing recovery hold when a previously inactive child reopens.
-          if (
-            canInvalidate &&
-            Array.isArray(originalAllocations) &&
-            !originalAllocations.some(
-              (child: { id: string; active: boolean }) =>
-                !child.active &&
-                fresh.scopeExpansion.includes(child.id) &&
-                unresolvedScopeExpansion([child.id], agreement.text),
-            )
-          )
-            invalidateUninstalledIntent();
+          if (canInvalidate) invalidateUninstalledIntent();
           throw new Error("Work item scope expansion requires coordination");
         };
         const rejectChangedMaterials = (fresh: typeof result) => {
