@@ -2529,6 +2529,7 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
     const initialQuestions = JSON.parse(readFileSync(conflictStatePath, "utf8"));
     const initialAcceptance = initialQuestions.find(({ key }: { key: string }) => key === conflict.ask[0].key);
     assert.match(initialAcceptance?.about, /\nissue-material-conflict:acceptance\n[0-9a-f]{32}$/);
+    assert.match(initialAcceptance?.snapshot, /^[0-9a-f]{64}$/);
     const receiptDir = join(repo, ".git", "issue-tracker-workspaces", "receipts");
     const occurrenceQuestion = readdirSync(receiptDir)
       .filter((name) => name.endsWith(".txt"))
@@ -2626,6 +2627,11 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
       readdirSync(agreementsDir).filter((name: string) => name.startsWith(`${digest}.`)),
       preConflictAgreements,
     );
+    const savedRuling = JSON.parse(readFileSync(conflictStatePath, "utf8")).find(
+      (entry: { kind?: string }) => entry.kind === "ruling",
+    );
+    assert.equal(savedRuling?.card, repeatedConflict.id);
+    assert.equal(savedRuling?.snapshot, initialAcceptance.snapshot);
     await owner.answer(scopeConflict.id, { choice: 0 });
     writeFileSync(alignmentOutput, agreementOutput);
     let agreement;

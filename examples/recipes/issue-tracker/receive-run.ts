@@ -821,11 +821,12 @@ try {
       : [];
     if (!Array.isArray(savedConflicts)) throw new Error("Invalid unresolved material conflicts");
     const previousMaterialConflicts = new Map<string, string | null>();
-    type ConflictRuling = { key: string; card: number; title: string; choice: string };
+    const questionSnapshots = new Map<string, string>();
+    type ConflictRuling = { key: string; card: number; title: string; choice: string; snapshot: string };
     const materialRulings = new Map<string, ConflictRuling>();
     for (const question of savedConflicts) {
       if (question?.kind === "ruling") {
-        const { key, card, title, choice } = question;
+        const { key, card, title, choice, snapshot } = question;
         if (
           typeof key !== "string" ||
           !Number.isSafeInteger(card) ||
@@ -833,25 +834,18 @@ try {
           typeof choice !== "string"
         )
           throw new Error("Invalid saved material ruling");
-        materialRulings.set(key, { key, card, title, choice });
+        if (typeof snapshot === "string") materialRulings.set(key, { key, card, title, choice, snapshot });
       } else if (typeof question === "string") previousMaterialConflicts.set(question, null);
-      else if (question && typeof question.key === "string" && typeof question.about === "string")
-        previousMaterialConflicts.set(question.key, question.once === true ? question.about : null);
-      else throw new Error("Invalid unresolved material conflict");
+      else if (question && typeof question.key === "string" && typeof question.about === "string") {
+        const bound = question.once === true && typeof question.snapshot === "string";
+        previousMaterialConflicts.set(question.key, bound ? question.about : null);
+        if (bound) questionSnapshots.set(question.key, question.snapshot);
+      } else throw new Error("Invalid unresolved material conflict");
     }
     const conflictKey = (about: unknown) =>
       typeof about === "string"
         ? /^issue-tracker-dispatch:[a-f0-9]{64}\n(issue-material-conflict:[^\n]+)(?:\n[0-9a-f]{32})?$/.exec(about)?.[1]
         : undefined;
-    const currentConflictAnswer = (answer: { about?: unknown }) => {
-      const key = conflictKey(answer.about);
-      return (
-        !!key &&
-        typeof answer.about === "string" &&
-        /\n[0-9a-f]{32}$/.test(answer.about) &&
-        previousMaterialConflicts.get(key) === answer.about
-      );
-    };
     const conflictGenerationPath = join(stateDir, `${digest}.conflict-generation`);
     const conflictGeneration = existsSync(conflictGenerationPath)
       ? Number(readFileSync(conflictGenerationPath, "utf8"))
@@ -1008,6 +1002,17 @@ try {
       return fresh;
     };
     const result = checkEligibility();
+    const materialSnapshot = createHash("sha256").update(JSON.stringify(result.materials)).digest("hex");
+    for (const [key, ruling] of materialRulings) {
+      if (ruling.snapshot !== materialSnapshot) materialRulings.delete(key);
+    }
+    for (const [key, snapshot] of questionSnapshots) {
+      if (snapshot !== materialSnapshot) previousMaterialConflicts.set(key, null);
+    }
+    const currentConflictAnswer = (answer: { about?: unknown }) => {
+      const key = conflictKey(answer.about);
+      return !!key && typeof answer.about === "string" && previousMaterialConflicts.get(key) === answer.about;
+    };
     if (
       typeof result?.path !== "string" ||
       typeof result?.item?.id !== "string" ||
@@ -2260,6 +2265,7 @@ try {
               card: answer.card,
               title: answer.title,
               choice: answer.options[answer.choice],
+              snapshot: materialSnapshot,
             });
           }
         }
@@ -2304,12 +2310,23 @@ try {
               const rulingText = rulings.map(({ title, choice }) => `${title}：${choice}`.replace(/\s+/g, " "));
               const lines = text.trimEnd().split("\n");
               if (rulingText.length) lines[1] += `。已确认的裁定：${rulingText.join("；")}`;
+              const fullText = lines.join("\n");
+              if ([...fullText].length > 4000) {
+                return {
+                  title: "请精简需求约定",
+                  text: "确认卡放不下完整约定和已核对的裁定。请回到需求对齐会话精简表述，保留范围、验收项、待验项和裁定。",
+                  options: ["继续对齐", "稍后处理"],
+                  about: `${reference}\n核对资料后继续需求对齐。`,
+                  key: `issue-agreement-length:${turnKey}`,
+                  once: true,
+                };
+              }
               const agreement = {
                 title: entry.title,
-                text: lines.join("\n"),
+                text: fullText,
                 ...(rulings.length ? { rulings } : {}),
                 options,
-                materialSnapshot: createHash("sha256").update(JSON.stringify(result.materials)).digest("hex"),
+                materialSnapshot,
                 version: randomBytes(32).toString("hex"),
               };
               const hash = createHash("sha256").update(JSON.stringify(agreement)).digest("hex");
@@ -2358,7 +2375,7 @@ try {
             temporary,
             JSON.stringify([
               ...[...unresolvedMaterialConflicts].map(([key, about]) =>
-                about === null ? key : { key, about, once: true },
+                about === null ? key : { key, about, once: true, snapshot: materialSnapshot },
               ),
               ...[...materialRulings.values()].map((ruling) => ({ kind: "ruling", ...ruling })),
             ]),
