@@ -827,6 +827,19 @@ try {
         previousMaterialConflicts.set(question.key, question.about);
       else throw new Error("Invalid unresolved material conflict");
     }
+    const conflictKey = (about: unknown) =>
+      typeof about === "string"
+        ? /^issue-tracker-dispatch:[a-f0-9]{64}\n(issue-material-conflict:[^\n]+)(?:\n[0-9a-f]{32})?$/.exec(about)?.[1]
+        : undefined;
+    const currentConflictAnswer = (answer: { about?: unknown }) => {
+      const key = conflictKey(answer.about);
+      return (
+        !!key &&
+        typeof answer.about === "string" &&
+        /\n[0-9a-f]{32}$/.test(answer.about) &&
+        previousMaterialConflicts.get(key) === answer.about
+      );
+    };
     const conflictGenerationPath = join(stateDir, `${digest}.conflict-generation`);
     const conflictGeneration = existsSync(conflictGenerationPath)
       ? Number(readFileSync(conflictGenerationPath, "utf8"))
@@ -1033,7 +1046,11 @@ try {
     const materialContext = {
       ...recovered.context,
       answers: recovered.context.answers
-        .filter((answer: { about?: unknown }) => !unboundAnswer || !routeFor(answer, itemId))
+        .filter(
+          (answer: { about?: unknown }) =>
+            (!conflictKey(answer.about) || currentConflictAnswer(answer)) &&
+            (!unboundAnswer || !routeFor(answer, itemId)),
+        )
         .map((answer: { about?: unknown }) => ({
           ...answer,
           ...(typeof answer.about === "string"
@@ -2205,19 +2222,9 @@ try {
         const asks = Array.isArray(receipt.ask) ? receipt.ask : [];
         const unresolvedMaterialConflicts = new Map(previousMaterialConflicts);
         for (const answer of recovered.context.answers) {
-          if (typeof answer.about !== "string") continue;
-          const match =
-            /^(issue-tracker-dispatch:[a-f0-9]{64})\n(issue-material-conflict:[^\n]+)(?:\n[0-9a-f]{32})?$/.exec(
-              answer.about,
-            );
-          if (!match) continue;
-          const [, dispatch, key] = match;
-          const expected = previousMaterialConflicts.get(key);
-          if (
-            expected !== answer.about &&
-            !(expected === null && recovered.references.includes(dispatch) && answer.about.endsWith(`\n${key}`))
-          )
-            continue;
+          if (!currentConflictAnswer(answer)) continue;
+          const key = conflictKey(answer.about);
+          if (!key) continue;
           if (
             !Array.isArray(answer.options) ||
             !Number.isInteger(answer.choice) ||
@@ -2235,11 +2242,11 @@ try {
           const pendingAbout = unresolvedMaterialConflicts.get(key);
           const about =
             newQuestions.get(key) ??
-            (pendingAbout === null
-              ? `${reference}\n${key}`
-              : pendingAbout || `${reference}\n${key}\n${randomBytes(16).toString("hex")}`);
+            (pendingAbout && /\n[0-9a-f]{32}$/.test(pendingAbout)
+              ? pendingAbout
+              : `${reference}\n${key}\n${randomBytes(16).toString("hex")}`);
           newQuestions.set(key, about);
-          if (pendingAbout !== null) unresolvedMaterialConflicts.set(key, about);
+          unresolvedMaterialConflicts.set(key, about);
         }
         const hasUnresolvedMaterialConflict = unresolvedMaterialConflicts.size > 0;
         const normalized = asks
@@ -2277,10 +2284,11 @@ try {
                 writeFileSync(agreementPath, JSON.stringify(agreement), { mode: 0o600, flag: "wx" });
               return { ...entry, options, about: issueRoute("design", hash, entry.title, options) };
             }
+            const conflictAbout = typeof entry.key === "string" ? newQuestions.get(entry.key) : undefined;
             return {
               ...entry,
-              ...(typeof entry.key === "string" && entry.key.startsWith("issue-material-conflict:")
-                ? { once: false }
+              ...(conflictAbout
+                ? { once: true, key: `issue-conflict-card:${createHash("sha256").update(conflictAbout).digest("hex")}` }
                 : {}),
               ...(entry.key === undefined ||
               (wakeKeys.length > 0 &&
@@ -2296,9 +2304,7 @@ try {
                         : `${[...entry.text].slice(0, 3800).join("")}\n请到需求对齐标签页查看打开命令。`,
                   }
                 : {}),
-              about:
-                (typeof entry.key === "string" && newQuestions.get(entry.key)) ||
-                `${reference}\n核对资料后继续需求对齐。`,
+              about: conflictAbout ?? `${reference}\n核对资料后继续需求对齐。`,
             };
           });
         mkdirSync(materialConflictsDir, { recursive: true, mode: 0o700 });

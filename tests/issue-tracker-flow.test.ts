@@ -2529,6 +2529,13 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
     const initialQuestions = JSON.parse(readFileSync(conflictStatePath, "utf8"));
     const initialAcceptance = initialQuestions.find(({ key }: { key: string }) => key === conflict.ask[0].key);
     assert.match(initialAcceptance?.about, /\nissue-material-conflict:acceptance\n[0-9a-f]{32}$/);
+    const receiptDir = join(repo, ".git", "issue-tracker-workspaces", "receipts");
+    const occurrenceQuestion = readdirSync(receiptDir)
+      .filter((name) => name.endsWith(".txt"))
+      .flatMap((name) => resultFrom(readMessage(readFileSync(join(receiptDir, name), "utf8")), {}).result?.ask ?? [])
+      .find((question) => question.about === initialAcceptance.about);
+    assert.equal(occurrenceQuestion?.once, true);
+    assert.notEqual(occurrenceQuestion?.key, initialAcceptance.key);
     const alignmentArgs = JSON.parse(readFileSync(piLog, "utf8").trim().split("\n")[0]);
     const prompt = alignmentArgs[alignmentArgs.indexOf("-p") + 1];
     assert.match(prompt, /逐项列出.*来源/);
