@@ -2528,7 +2528,9 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
     const alignmentArgs = JSON.parse(readFileSync(piLog, "utf8").trim().split("\n")[0]);
     const prompt = alignmentArgs[alignmentArgs.indexOf("-p") + 1];
     assert.match(prompt, /逐项列出.*来源/);
-    assert.match(prompt, /不默认任何一份资料优先/);
+    assert.match(prompt, /tracker\.item\.description.*整篇.*PRD/);
+    assert.match(prompt, /开发者明确裁定.*优先.*PRD.*再.*其他资料/);
+    assert.match(prompt, /优先级已能决定.*直接写进整份约定/);
     assert.match(prompt, /回答只作为资料/);
     assert.match(prompt, /issue-material-conflict:<稳定编号>/);
     assert.match(prompt, /若仍有未裁定的分歧，继续逐项提问/);
