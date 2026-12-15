@@ -2497,6 +2497,9 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
   materialConflictFlow("full"));
 test("a first malformed conflict survives fallback for an invalid ordinary question", () =>
   materialConflictFlow("mixed"));
+test("a valid material conflict survives fallback for an invalid ordinary question", () =>
+  materialConflictFlow("valid-mixed"));
+test("a valid material conflict survives a repair that silently drops it", () => materialConflictFlow("repair-drop"));
 test("ruling on an unrelated conflict leaves a malformed conflict pending until its own card is repaired", () =>
   materialConflictFlow("unrelated"));
 test("a legacy material conflict needs an occurrence-specific adjudication in A", () => materialConflictFlow("legacy"));
@@ -2510,7 +2513,17 @@ test("a resolved recovery card reopens after verified materials drift and requir
   materialConflictFlow("recovery-drift"));
 
 async function materialConflictFlow(
-  scenario: "full" | "mixed" | "unrelated" | "legacy" | "body" | "parse" | "valid-key-body" | "recovery-drift",
+  scenario:
+    | "full"
+    | "mixed"
+    | "valid-mixed"
+    | "repair-drop"
+    | "unrelated"
+    | "legacy"
+    | "body"
+    | "parse"
+    | "valid-key-body"
+    | "recovery-drift",
 ) {
   const id = `CONFLICT-${scenario}`;
   const next = { ...item, id, rootId: id, description: "PRD 原要求：显示所有头像。" };
@@ -2567,10 +2580,24 @@ async function materialConflictFlow(
       ),
     );
     const config = JSON.parse(readFileSync(configPath, "utf8"));
+    const repairLauncher = join(home, "conflict-repair-launcher.mjs");
+    if (scenario === "valid-mixed" || scenario === "repair-drop") {
+      writeFileSync(
+        repairLauncher,
+        readFileSync(launcher, "utf8")
+          .replace(
+            "phase==='alignment'?",
+            "phase==='alignment' && !process.argv.includes('只修正回执，不执行其他工作。')?",
+          )
+          .replace("['inherit','inherit','inherit',3],env:", "['inherit','inherit','inherit'],env:"),
+        { mode: 0o700 },
+      );
+    }
     writeFileSync(
       configPath,
       JSON.stringify({
         ...config,
+        ...(scenario === "valid-mixed" || scenario === "repair-drop" ? { developmentLauncher: repairLauncher } : {}),
         frontendSkill: "/ship-frontend",
         designReferences: { ...config.designReferences, [id]: `design://${id}` },
         designVerifier: [process.execPath, "-e", "process.stdout.write('fixture-revision')", "--"],
@@ -2636,6 +2663,8 @@ async function materialConflictFlow(
       scenario === "body" ||
       scenario === "parse" ||
       scenario === "valid-key-body" ||
+      scenario === "valid-mixed" ||
+      scenario === "repair-drop" ||
       scenario === "recovery-drift"
     ) {
       const cardState = async (): Promise<
@@ -2676,6 +2705,24 @@ async function materialConflictFlow(
       } else if (scenario === "valid-key-body" || scenario === "recovery-drift") {
         const entry = scenario === "valid-key-body" ? conflict.ask[0] : missingKey;
         await emitConflictTurn("invalid-body", [{ ...entry, title: "冲".repeat(201) }]);
+      } else if (scenario === "valid-mixed" || scenario === "repair-drop") {
+        const ordinary = { ...conflict.ask[0], key: "ordinary", title: "普通问题修正后仍可发出" };
+        const invalid = { ...ordinary, key: `ordinary:${"坏".repeat(101)}`, title: "超长普通问题编号" };
+        const repairOutput = `修正回执\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [ordinary, draft] })}\n\`\`\``;
+        writeFileSync(
+          pi,
+          readFileSync(pi, "utf8").replace(
+            "if(!process.argv.includes('rpc'))",
+            `if(process.argv.includes('只修正回执，不执行其他工作。')) {
+              ${scenario === "repair-drop" ? `console.log(${JSON.stringify(repairOutput)}); process.exit(0);` : "process.exit(9);"}
+            } if(!process.argv.includes('rpc'))`,
+          ),
+        );
+        await emitConflictTurn("invalid-ordinary", [conflict.ask[0], invalid, draft]);
+        assert.equal(Boolean(await open(ordinary.title)), scenario === "repair-drop");
+        assert.ok(!(await open(invalid.title)));
+        assert.ok(!(await open(conflict.ask[0].title)), "a discarded receipt cannot issue a ruling card");
+        if (scenario === "valid-mixed") assert.ok(await open("请核对需求对齐会话"));
       } else {
         await emitConflictTurn("parse", [missingKey, draft], { unauthorized: true });
         assert.ok((await cardState()).some((card) => card.title === "请核对需求对齐会话"));
@@ -2693,7 +2740,8 @@ async function materialConflictFlow(
       await owner.answer(sibling.id, { choice: 0 });
       await drain();
       assert.ok(!(await open(draft.title)), "a sibling ruling must leave the occurrence pending");
-      if (scenario === "parse") {
+      const exactReplacement = scenario === "parse" || scenario === "valid-mixed" || scenario === "repair-drop";
+      if (exactReplacement) {
         await emitConflictTurn("exact-replacement", [conflict.ask[0], draft]);
       }
       writeFileSync(
@@ -2706,12 +2754,11 @@ async function materialConflictFlow(
         } if(!process.argv.includes('rpc'))`,
         ),
       );
-      const adjudications =
-        scenario === "parse"
-          ? [await open(conflict.ask[0].title)].filter((card) => card !== undefined)
-          : (await cardState()).filter(
-              (card) => card.state === "open" && card.title.startsWith("请裁定未能发卡的资料分歧"),
-            );
+      const adjudications = exactReplacement
+        ? [await open(conflict.ask[0].title)].filter((card) => card !== undefined)
+        : (await cardState()).filter(
+            (card) => card.state === "open" && card.title.startsWith("请裁定未能发卡的资料分歧"),
+          );
       assert.equal(adjudications.length, scenario === "legacy" ? 2 : 1);
       for (const [index, card] of adjudications.entries()) {
         writeDraft();
@@ -2725,6 +2772,16 @@ async function materialConflictFlow(
       const confirmation = await chooseDesign(newDraft, false);
       assert.match((await cardState()).find((card) => card.id === confirmation.id)?.text ?? "", /已确认的裁定/);
       assert.doesNotMatch(readFileSync(launchLog, "utf8"), /development/);
+      if (scenario === "valid-mixed" || scenario === "repair-drop") {
+        await owner.answer(confirmation.id, { choice: 0 });
+        await drain();
+        assert.equal(
+          readFileSync(launchLog, "utf8")
+            .split("\n")
+            .filter((line) => line === "development").length,
+          1,
+        );
+      }
       if (scenario === "recovery-drift") {
         writeFileSync(
           configPath,

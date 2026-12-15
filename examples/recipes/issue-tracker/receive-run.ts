@@ -2959,7 +2959,12 @@ try {
           closeSync(fd);
         }
       };
-      const malformedConflicts = new Set<string>();
+      const rejectedConflicts = new Set<string>();
+      const keyedConflictIdentity = (key: string, body: Parameters<typeof missingConflictIdentity>[0]) =>
+        missingConflictPrefix +
+        createHash("sha256")
+          .update(JSON.stringify([key, missingConflictIdentity(body)]))
+          .digest("hex");
       const replacedHistoricalHolds = new Map<string, number>();
       const conflictsBeforeQuestions = new Map(previousMaterialConflicts);
       const invalidConflictCard = (entry: object) =>
@@ -2982,6 +2987,10 @@ try {
         const options = "options" in entry ? entry.options : undefined;
         const evidence = { title, text, options };
         const identity = missingConflictIdentity(evidence);
+        if (!invalidCard && isConflictKey(entry.key)) {
+          rejectedConflicts.add(keyedConflictIdentity(entry.key, evidence));
+          return;
+        }
         const normalized = {
           title: normalizeConflictText(title),
           text: normalizeConflictText(text),
@@ -2991,7 +3000,7 @@ try {
           !invalidCard &&
           [evidence, normalized].some((body) => !resultFrom({ outcome: "done", receipt: { ask: [body] } }, {}).problem)
         ) {
-          malformedConflicts.add(identity);
+          rejectedConflicts.add(identity);
           return;
         }
         // Older records contain only the body hash. Replace one only after seeing evidence with that exact hash.
@@ -3012,51 +3021,48 @@ try {
           key,
           `本轮第 ${index + 1} 项。\n原问题：${preview(title)}\n原说明：${preview(text)}\n原选项：${choices}`,
         );
-        malformedConflicts.add(key);
+        rejectedConflicts.add(key);
       };
-      const readAlignmentMessage = (stdout: string) => {
-        let rejectedAsks: unknown[] = [];
-        const message = readMessage(stdout, (asks) => {
-          rejectedAsks = asks;
-        });
-        if (message.outcome !== "failed") rejectedAsks.forEach(recordRejectedConflict);
-        return message;
-      };
-      const alignmentProblem = (message: ReturnType<typeof readMessage>) => {
+      const inspectAlignmentMessage = (stdout: string, discardAsks = false) => {
+        const message = readMessage(stdout, (asks) => asks.forEach(recordRejectedConflict));
         const asks = message.receipt?.ask;
-        if (!Array.isArray(asks)) return resultFrom(message, {}).problem;
-        // The hub limit applies to the published replacement card.
-        const ask = asks.map((entry, index) => {
-          if (
-            typeof entry?.key === "string" &&
-            entry.key.startsWith(conflictPrefix) &&
-            (malformedConflict(entry) || invalidConflictCard(entry))
-          ) {
-            if (message.outcome !== "failed") recordRejectedConflict(entry, index);
-            return { ...entry, key: "issue-invalid-conflict-key" };
-          }
-          if (entry?.key === "issue-confirm" && typeof entry.text === "string" && [...entry.text].length > 4000)
-            return { ...entry, text: "待精简" };
-          return entry;
-        });
-        return resultFrom({ ...message, receipt: { ...message.receipt, ask } }, {}).problem;
+        const ask = Array.isArray(asks)
+          ? asks.map((entry, index) => {
+              if (
+                typeof entry?.key === "string" &&
+                entry.key.startsWith(conflictPrefix) &&
+                (malformedConflict(entry) || invalidConflictCard(entry))
+              ) {
+                recordRejectedConflict(entry, index);
+                // The hub limit applies to the published replacement card.
+                return { ...entry, key: "issue-invalid-conflict-key" };
+              }
+              if (entry?.key === "issue-confirm" && typeof entry.text === "string" && [...entry.text].length > 4000)
+                return { ...entry, text: "待精简" };
+              return entry;
+            })
+          : asks;
+        const { problem } = resultFrom({ ...message, receipt: { ...message.receipt, ask } }, {});
+        if ((problem || discardAsks || message.outcome === "failed") && Array.isArray(asks))
+          asks.forEach(recordRejectedConflict);
+        persistRejectedConflicts();
+        return { message, problem };
       };
       const persistRejectedConflicts = () => {
         let changed = false;
         for (const identity of replacedHistoricalHolds.keys()) {
           if (conflictsBeforeQuestions.delete(identity)) changed = true;
         }
-        for (const identity of malformedConflicts) {
+        for (const identity of rejectedConflicts) {
           if (conflictsBeforeQuestions.has(identity)) continue;
           conflictsBeforeQuestions.set(identity, null);
           changed = true;
         }
         if (changed) saveMaterialConflicts(conflictsBeforeQuestions);
       };
-      const originalMessage = readAlignmentMessage(agent.stdout);
-      let parsed = originalMessage;
-      let problem = alignmentProblem(parsed);
-      persistRejectedConflicts();
+      const original = inspectAlignmentMessage(agent.stdout);
+      const originalMessage = original.message;
+      let { message: parsed, problem } = original;
       for (let attempt = 0; problem && attempt < 2; attempt++) {
         const repaired = spawnSync(
           config.developmentLauncher,
@@ -3088,12 +3094,11 @@ try {
             maxBuffer: 4 * 1024 * 1024,
           },
         );
-        if (repaired.error || repaired.status !== 0 || !repaired.stdout.trim()) break;
-        const revised = readAlignmentMessage(repaired.stdout);
-        if (revised.outcome === "failed" && originalMessage.outcome !== "failed") break;
-        parsed = revised;
-        problem = alignmentProblem(parsed);
-        persistRejectedConflicts();
+        if (!repaired.stdout?.trim()) break;
+        const repairFailed = Boolean(repaired.error || repaired.status !== 0);
+        const revised = inspectAlignmentMessage(repaired.stdout, repairFailed || originalMessage.outcome === "failed");
+        if (repairFailed || (revised.message.outcome === "failed" && originalMessage.outcome !== "failed")) break;
+        ({ message: parsed, problem } = revised);
       }
       if (problem) {
         parsed = {
@@ -3154,13 +3159,17 @@ try {
           if (!isConflictKey(ask?.key) || ask.key.startsWith(adjudicationPrefix)) continue;
           const key = ask.key;
           const pendingAbout = unresolvedMaterialConflicts.get(key);
-          const reuse = pendingAbout && /\n[0-9a-f]{32}$/.test(pendingAbout);
+          const rejectedIdentity = keyedConflictIdentity(key, ask);
+          // A discarded question needs a fresh card even if an older question used the same key.
+          const reuse =
+            !unresolvedMaterialConflicts.has(rejectedIdentity) && pendingAbout && /\n[0-9a-f]{32}$/.test(pendingAbout);
           const about =
             newQuestions.get(key) ??
             (reuse ? pendingAbout : `${reference}\n${key}\n${randomBytes(16).toString("hex")}`);
           if (!reuse && !newQuestions.has(key)) {
             const identity = missingConflictIdentity(ask);
             if (!malformedInFinalReceipt.has(identity)) unresolvedMaterialConflicts.delete(identity);
+            unresolvedMaterialConflicts.delete(rejectedIdentity);
             questions.set(key, {
               snapshot: conflictSnapshot(),
               comparison: ask.text,
