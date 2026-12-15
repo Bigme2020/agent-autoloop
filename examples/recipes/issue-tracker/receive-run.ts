@@ -1177,6 +1177,14 @@ try {
       protectedPaths,
     );
     if (restoredIntentKey && !route) throw new Error("Missing commit intent agreement");
+    const shorterAgreementQuestion = () => ({
+      title: "请精简需求约定",
+      text: "确认卡放不下完整约定。请回到需求对齐会话精简表述，保留范围、验收项、待验项和裁定。",
+      options: ["继续对齐", "稍后处理"],
+      about: `${reference}\n核对资料后继续需求对齐。`,
+      key: `issue-agreement-length:${turnKey}`,
+      once: true,
+    });
     if (route?.kind === "design") {
       const answer = recovered.context.answers.find(
         (candidate: { about?: unknown }) => JSON.stringify(routeFor(candidate, itemId)) === JSON.stringify(route),
@@ -1213,12 +1221,16 @@ try {
         writeFileSync(bindingPath, JSON.stringify(selected), { mode: 0o600, flag: "wx" });
       }
       const options = [mode === "frontend" ? "确认前端设计开发" : "确认逻辑开发", "继续讨论"];
-      const ask = {
-        title: agreement.title,
-        text: `${agreement.text}${selected.design ? `\n设计资料：${selected.design.reference}\n设计版本：${selected.design.revision}` : ""}`,
-        options,
-        about: issueRoute("agreement", acceptedHash, agreement.title, options, selected),
-      };
+      const confirmationText = `${agreement.text}${selected.design ? `\n设计资料：${selected.design.reference}\n设计版本：${selected.design.revision}` : ""}`;
+      const ask =
+        [...confirmationText].length > 4000
+          ? shorterAgreementQuestion()
+          : {
+              title: agreement.title,
+              text: confirmationText,
+              options,
+              about: issueRoute("agreement", acceptedHash, agreement.title, options, selected),
+            };
       const outputText = withPendingTimer(
         `待你处理：请确认需求范围\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [ask] }).replace(/`/g, "\\u0060")}\n\`\`\`\n`,
       );
@@ -2311,16 +2323,7 @@ try {
               const lines = text.trimEnd().split("\n");
               if (rulingText.length) lines[1] += `。已确认的裁定：${rulingText.join("；")}`;
               const fullText = lines.join("\n");
-              if ([...fullText].length > 4000) {
-                return {
-                  title: "请精简需求约定",
-                  text: "确认卡放不下完整约定和已核对的裁定。请回到需求对齐会话精简表述，保留范围、验收项、待验项和裁定。",
-                  options: ["继续对齐", "稍后处理"],
-                  about: `${reference}\n核对资料后继续需求对齐。`,
-                  key: `issue-agreement-length:${turnKey}`,
-                  once: true,
-                };
-              }
+              if ([...fullText].length > 4000) return shorterAgreementQuestion();
               const agreement = {
                 title: entry.title,
                 text: fullText,

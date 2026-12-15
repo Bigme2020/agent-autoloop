@@ -2735,86 +2735,100 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
   }
 });
 
-test("trusted frontend confirmation selects its skill and cannot create a commit", async () => {
-  const next = { ...item, id: "FRONT-1", rootId: "FRONT-1" };
-  const originalPi = readFileSync(pi, "utf8");
-  const originalLog = existsSync(piLog) ? readFileSync(piLog) : Buffer.from("");
-  writeFileSync(
-    pi,
-    originalPi.replaceAll(
-      "process.argv.includes('/ship-logic')",
-      "process.argv.some(arg => arg.startsWith('/ship-logic'))",
-    ),
+for (const long of [false, true])
+  test(
+    long
+      ? "frontend design details that exceed the card limit ask for a shorter agreement"
+      : "trusted frontend confirmation selects its skill and cannot create a commit",
+    async () => {
+      const id = long ? "FRONT-LONG" : "FRONT-1";
+      const next = { ...item, id, rootId: id };
+      const title = long ? "确认较长的前端需求" : "确认前端需求";
+      const originalPi = readFileSync(pi, "utf8");
+      const originalLog = existsSync(piLog) ? readFileSync(piLog) : Buffer.from("");
+      writeFileSync(
+        pi,
+        originalPi.replaceAll(
+          "process.argv.includes('/ship-logic')",
+          "process.argv.some(arg => arg.startsWith('/ship-logic'))",
+        ),
+      );
+      writeFileSync(itemPath, JSON.stringify(next));
+      const config = JSON.parse(readFileSync(configPath, "utf8"));
+      writeFileSync(
+        configPath,
+        JSON.stringify({
+          ...config,
+          frontendSkill: "/ship-logic-frontend",
+          designReferences: { [next.id]: `design://${next.id}` },
+          designVerifier: [process.execPath, "-e", "process.stdout.write('fixture-revision')", "--"],
+        }),
+      );
+      writeFileSync(
+        alignmentOutput,
+        `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-confirm", title, text: `范围：头像\n验收项：${long ? "像".repeat(3970) : "显示头像"}\n待验项：无`, options: ["确认整份约定", "继续讨论"] }] })}\n\`\`\``,
+      );
+      writeFileSync(developmentOutput, "已完成开发");
+      writeFileSync(developmentEdit, "frontend edit");
+      await source.event({
+        id: `frontend-one-${id}`,
+        type: "issue.ready",
+        subject: next.id,
+        summary: "ready",
+        detail: JSON.stringify({ id: next.id, title: next.title, excluded: [], unassigned: [] }),
+      });
+      for (let i = 0; i < 150; i++) {
+        await worker.tick();
+        if ((await owner.state()).cards.some((c: { title: string }) => c.title === title)) break;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      const card = (await owner.state()).cards.find((c: { title: string }) => c.title === title);
+      assert.deepEqual(card.options, ["有设计稿", "没有设计稿", "继续讨论"]);
+      const worktree = join(home, `hasaki-worktree-${id}-avatar`);
+      const before = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
+      await owner.answer(card.id, { choice: 0 });
+      let confirmation;
+      for (let i = 0; i < 150; i++) {
+        await worker.tick();
+        confirmation = (await owner.state()).cards.find(
+          (c: { id: number; title: string; state: string }) =>
+            c.title === (long ? "请精简需求约定" : title) && c.state === "open" && c.id !== card.id,
+        );
+        if (confirmation && worker.entries().length === 0) break;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      assert.ok(confirmation);
+      if (long) {
+        assert.deepEqual(confirmation.options, ["继续对齐", "稍后处理"]);
+        assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), before);
+        assert.equal(readFileSync(join(worktree, "file"), "utf8").trim(), "base");
+      } else {
+        assert.deepEqual(confirmation.options, ["确认前端设计开发", "继续讨论"]);
+        assert.match(confirmation.text, /design:\/\/FRONT-1/);
+        assert.match(confirmation.text, /fixture-revision/);
+        await owner.answer(confirmation.id, { choice: 0 });
+        for (let i = 0; i < 150; i++) {
+          await worker.tick();
+          if (readFileSync(launchLog, "utf8").includes("development") && worker.entries().length === 0) break;
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        const calls = readFileSync(piLog, "utf8")
+          .trim()
+          .split("\n")
+          .map((line: string) => JSON.parse(line));
+        assert.ok(calls.some((call: string[]) => call.includes("/ship-logic-frontend")));
+        assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), before);
+        assert.equal(readFileSync(join(worktree, "file"), "utf8"), "frontend edit");
+        assert.ok((await owner.state()).cards.some((c: { title: string }) => c.title === "开发结果待验证"));
+      }
+      rmSync(alignmentOutput);
+      rmSync(developmentOutput);
+      rmSync(developmentEdit);
+      writeFileSync(configPath, JSON.stringify(config));
+      writeFileSync(pi, originalPi);
+      writeFileSync(piLog, originalLog);
+    },
   );
-  writeFileSync(itemPath, JSON.stringify(next));
-  const config = JSON.parse(readFileSync(configPath, "utf8"));
-  writeFileSync(
-    configPath,
-    JSON.stringify({
-      ...config,
-      frontendSkill: "/ship-logic-frontend",
-      designReferences: { [next.id]: `design://${next.id}` },
-      designVerifier: [process.execPath, "-e", "process.stdout.write('fixture-revision')", "--"],
-    }),
-  );
-  writeFileSync(
-    alignmentOutput,
-    `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-confirm", title: "确认前端需求", text: "范围：头像\n验收项：显示头像\n待验项：无", options: ["确认整份约定", "继续讨论"] }] })}\n\`\`\``,
-  );
-  writeFileSync(developmentOutput, "已完成开发");
-  writeFileSync(developmentEdit, "frontend edit");
-  await source.event({
-    id: "frontend-one",
-    type: "issue.ready",
-    subject: next.id,
-    summary: "ready",
-    detail: JSON.stringify({ id: next.id, title: next.title, excluded: [], unassigned: [] }),
-  });
-  for (let i = 0; i < 150; i++) {
-    await worker.tick();
-    if ((await owner.state()).cards.some((c: { title: string }) => c.title === "确认前端需求")) break;
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-  const card = (await owner.state()).cards.find((c: { title: string }) => c.title === "确认前端需求");
-  assert.deepEqual(card.options, ["有设计稿", "没有设计稿", "继续讨论"]);
-  const worktree = join(home, "hasaki-worktree-FRONT-1-avatar");
-  const before = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
-  await owner.answer(card.id, { choice: 0 });
-  let confirmation;
-  for (let i = 0; i < 150; i++) {
-    await worker.tick();
-    confirmation = (await owner.state()).cards.find(
-      (c: { id: number; title: string; state: string }) =>
-        c.title === "确认前端需求" && c.state === "open" && c.id !== card.id,
-    );
-    if (confirmation && worker.entries().length === 0) break;
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-  assert.ok(confirmation);
-  assert.deepEqual(confirmation.options, ["确认前端设计开发", "继续讨论"]);
-  assert.match(confirmation.text, /design:\/\/FRONT-1/);
-  assert.match(confirmation.text, /fixture-revision/);
-  await owner.answer(confirmation.id, { choice: 0 });
-  for (let i = 0; i < 150; i++) {
-    await worker.tick();
-    if (readFileSync(launchLog, "utf8").includes("development") && worker.entries().length === 0) break;
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-  const calls = readFileSync(piLog, "utf8")
-    .trim()
-    .split("\n")
-    .map((line: string) => JSON.parse(line));
-  assert.ok(calls.some((call: string[]) => call.includes("/ship-logic-frontend")));
-  assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), before);
-  assert.equal(readFileSync(join(worktree, "file"), "utf8"), "frontend edit");
-  assert.ok((await owner.state()).cards.some((c: { title: string }) => c.title === "开发结果待验证"));
-  rmSync(alignmentOutput);
-  rmSync(developmentOutput);
-  rmSync(developmentEdit);
-  writeFileSync(configPath, JSON.stringify(config));
-  writeFileSync(pi, originalPi);
-  writeFileSync(piLog, originalLog);
-});
 
 test("design choice pauses when frontend skill is missing", async () => {
   const next = { ...item, id: "MISSING-FRONT-1", rootId: "MISSING-FRONT-1" };
