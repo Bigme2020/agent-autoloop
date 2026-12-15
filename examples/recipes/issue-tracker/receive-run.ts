@@ -40,7 +40,12 @@ import {
   writeStopFence,
 } from "./stop-fence.ts";
 import { installCommitUnderStopFence, installUnattemptedCommitUnderStopFence } from "./commit-install-fence.ts";
-import { conflictAgreementCurrent, conflictEvidence, conflictGenerationAt } from "./conflict-freshness.ts";
+import {
+  conflictAgreementCurrent,
+  conflictEvidence,
+  conflictGenerationAt,
+  conflictSnapshotForAgreement,
+} from "./conflict-freshness.ts";
 import { prepareRefTransaction } from "./ref-transaction.ts";
 import { cleanupOwnedIndex } from "./index-lock.ts";
 import {
@@ -1340,10 +1345,30 @@ try {
       checkedConflictSnapshot = evidence.snapshot;
       return checkedConflictSnapshot;
     };
+    const agreementDir = join(stateDir, "agreements");
+    const currentDevelopmentPath = join(stateDir, `${digest}.development-current.json`);
+    const previousDevelopment = existsSync(currentDevelopmentPath)
+      ? JSON.parse(readFileSync(currentDevelopmentPath, "utf8"))
+      : undefined;
+    const agreementConflictSnapshot = (
+      candidate: { materials?: Parameters<typeof materialsChanged>[0] },
+      agreement: { text: string; materialSnapshot?: string },
+      fresh = result,
+    ) => conflictSnapshotForAgreement(config, itemId, fresh.materials, candidate.materials, agreement);
     if (!replay) {
       let reopened = false;
+      const currentRoute = previousDevelopment?.route;
+      let rulingSnapshot = materialRulings.size ? conflictSnapshot() : undefined;
+      if (currentAgreement && currentRoute?.hash === currentAgreement && /^[a-f0-9]{64}$/.test(currentAgreement)) {
+        const current = JSON.parse(readFileSync(join(agreementDir, `${digest}.${currentAgreement}.json`), "utf8"));
+        if (
+          current.rulings?.length &&
+          createHash("sha256").update(JSON.stringify(current)).digest("hex") === currentAgreement
+        )
+          rulingSnapshot = agreementConflictSnapshot(currentRoute, current);
+      }
       for (const [key, ruling] of materialRulings) {
-        if (ruling.snapshot === conflictSnapshot()) continue;
+        if (ruling.snapshot === rulingSnapshot) continue;
         materialRulings.delete(key);
         previousMaterialConflicts.set(key, null);
         reopened = true;
@@ -1377,7 +1402,6 @@ try {
         return route ? [route] : [];
       },
     );
-    const agreementDir = join(stateDir, "agreements");
     const agreementDisplayPath = (hash: string) => join(agreementDir, `${digest}.${hash}.txt`);
     const agreementDisplayBytes = (text: string) => Buffer.from(`${text}\n`);
     const finalAgreementText = (agreement: { text: string; design?: { reference: string; revision: string } }) =>
@@ -1451,7 +1475,12 @@ try {
       const path = join(agreementDir, `${digest}.${route.hash}.json`);
       if (existsSync(path)) {
         const version = JSON.parse(readFileSync(path, "utf8"));
-        if (!conflictAgreementCurrent(itemId, stateDir, route, version, conflictSnapshot)) {
+        const candidate = route;
+        if (
+          !conflictAgreementCurrent(itemId, stateDir, candidate, version, () =>
+            agreementConflictSnapshot(candidate, version),
+          )
+        ) {
           route = undefined;
           unboundAnswer = true;
         }
@@ -1584,10 +1613,6 @@ try {
         }
       }
     }
-    const currentDevelopmentPath = join(stateDir, `${digest}.development-current.json`);
-    const previousDevelopment = existsSync(currentDevelopmentPath)
-      ? JSON.parse(readFileSync(currentDevelopmentPath, "utf8"))
-      : undefined;
     preflight(
       config.developmentLauncher,
       route && route.kind !== "design" ? "development" : "alignment",
@@ -1689,6 +1714,7 @@ try {
       notifyAlignment(cmux, entry);
       process.stdout.write(outputText);
     } else if (route) {
+      const developmentRoute = route;
       const bindingPath = join(agreementDir, `${digest}.${route.hash}.binding.json`);
       if (route.kind === "agreement" && !route.binding) {
         const proposal = JSON.parse(readFileSync(join(agreementDir, `${digest}.${route.hash}.json`), "utf8"));
@@ -1748,7 +1774,15 @@ try {
           createHash("sha256").update(JSON.stringify(route.materials)).digest("hex") !== agreement.materialSnapshot)
       )
         throw new Error("Agreement content changed");
-      if (!installedProof && !conflictAgreementCurrent(itemId, stateDir, route, agreement, conflictSnapshot))
+      // A pending split must reach the Git proof before an old ruling can strand the intent.
+      const scopeRecovery = verificationIntent && unresolvedScopeExpansion(result.scopeExpansion, agreement.text);
+      if (
+        !installedProof &&
+        !scopeRecovery &&
+        !conflictAgreementCurrent(itemId, stateDir, route, agreement, () =>
+          agreementConflictSnapshot(developmentRoute, agreement),
+        )
+      )
         throw new Error("Development agreement is no longer current");
       if (!installedProof && selected.mode === "frontend") {
         if (JSON.stringify(agreement.design) !== JSON.stringify(selected.design))
@@ -2067,12 +2101,8 @@ try {
         };
         const conflictCurrent = (fresh: typeof result) =>
           !!route &&
-          conflictAgreementCurrent(
-            itemId,
-            stateDir,
-            route,
-            agreement,
-            () => conflictEvidence(config, itemId, fresh.materials).snapshot,
+          conflictAgreementCurrent(itemId, stateDir, route, agreement, () =>
+            agreementConflictSnapshot(developmentRoute, agreement, fresh),
           );
         const rejectChangedMaterials = (fresh: typeof result) => {
           if (approvedMaterials(fresh) && conflictCurrent(fresh)) return;

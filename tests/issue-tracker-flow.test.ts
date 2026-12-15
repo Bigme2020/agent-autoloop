@@ -1,3 +1,4 @@
+// Failure modes: a ruled parent pauses over an unrelated child allocation, or a stale ruling strands an uninstalled intent after a scope split.
 // Failure modes: a retained rewind's old object ID is missed; a split found at the final eligibility check or during recovery strands an uninstalled intent; a confirmed out-of-scope child's document blocks the parent.
 // Failure modes: rejected receipts and legacy conflicts can leave A permanently blocked or let a stale confirmation start B; operator reconciliation leaves a partial install permanently blocked or loses evidence; material conflicts prematurely start B before every ruling is included in an explicitly confirmed agreement; a design revision changes at the final pre-write check and leaves an intent that blocks realignment; a reopened unassigned terminal child allows partially installed commit recovery to alter the index or publish before scope is resolved; accepted parent scope changes are blocked before realignment or start duplicate child work; a snapshot-less frontend intent with stale screenshot evidence launches B, issues a new screenshot route, or completes a partially installed commit without approved material provenance; confirmed eligibility loss is mistaken for an access outage or replayed into new work; frontend selection can be forged or lost, or commit activity can bypass screenshot approval and actual installation; Git objects, refs or the real index are not hardened before the installed checkpoint; staged edits after an installed commit's lost writeback response are overwritten or block recovery; mixed and repeated wake-ups duplicate work or suppress unrelated questions; a completed claim loses wrapped pending timers; a pending bundle becomes unreachable after its claiming run expires while a late result remains valid; an old development answer restarts work after a newer agreement was accepted; distinct dispatches for one item lose recovery cards during an outage; a successful checked development result is rerun after a tracker outage; a failed development result is cached across hub retries; a cached receipt loses inputs merged into the same run; a claimed job loses its session or pending answers across separate outage turns and deferral; a fresh dispatch hides an agreement or development answer; batched dispatches are stranded or exceed the receipt timer limit; full receipts delay cancellation or moves of imminent timers; cached commit completions lack proof or use indirect HEAD refs.
 import assert from "node:assert/strict";
@@ -14,7 +15,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { join, dirname } from "node:path";
+import { basename, join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { after, test } from "node:test";
 import { setup } from "./helpers.ts";
@@ -1126,6 +1127,9 @@ for (const recovery of [
   "snapshot-less legacy",
   "legacy split",
   "reopened split",
+  "ruled split",
+  "ruled ambiguous split",
+  "ruled outside allocation",
   "ambiguous split",
   "rewind-only split",
   "missing reflog split",
@@ -1133,14 +1137,20 @@ for (const recovery of [
   test(`pre-install recovery rechecks ${recovery} material before moving the branch`, async () => {
     const legacy = recovery === "snapshot-less legacy";
     const split = recovery.endsWith("split");
+    const ruled = recovery.startsWith("ruled ");
+    const outside = recovery === "ruled outside allocation";
     const reopened = recovery === "reopened split";
-    const id = split ? `RECOVERY-${recovery.split(" ")[0]}` : legacy ? "ABC-199" : "ABC-99";
+    const id = ruled || split ? `RECOVERY-${recovery.replaceAll(" ", "-")}` : legacy ? "ABC-199" : "ABC-99";
     const child = { ...item, id: `${id}-child`, rootId: id, parentId: id, type: "TASK" as const };
-    const next = {
+    const next: WorkItem & { children?: WorkItem[] } = {
       ...item,
       id,
       rootId: id,
-      ...(reopened ? { children: [{ ...child, status: "COMPLETED" as const }] } : {}),
+      ...(outside
+        ? { children: [{ ...child, ownerId: "colleague" }] }
+        : reopened
+          ? { children: [{ ...child, status: "COMPLETED" as const }] }
+          : {}),
     };
     let rows: WorkItem[] = [next, ...(next.children ?? [])];
     const collect = (state: string) =>
@@ -1169,11 +1179,18 @@ for (const recovery of [
         ".tracker.item.description.startsWith('requirements')===false",
       ),
     );
+    if (ruled)
+      writeFileSync(
+        pi,
+        readFileSync(pi, "utf8").replace(
+          "if(!process.argv.includes('rpc'))",
+          "if(process.argv.includes('--no-session') && process.argv.includes('-p')) { console.log(JSON.parse(readFileSync(3,'utf8')).digest); process.exit(0); } if(!process.argv.includes('rpc'))",
+        ),
+      );
     writeFileSync(itemPath, JSON.stringify(next));
-    writeFileSync(
-      alignmentOutput,
-      `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-confirm", title: "确认恢复前需求", text: "范围：头像\n验收项：显示头像\n待验项：无", options: ["确认整份约定", "继续讨论"] }] })}\n\`\`\``,
-    );
+    const draft = `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-confirm", title: "确认恢复前需求", text: `范围：头像${outside ? `〔范围外子项：${child.id}〕` : ""}\n验收项：显示头像\n待验项：无`, options: ["确认整份约定", "继续讨论"] }] })}\n\`\`\``,
+      conflict = `资料有分歧\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-material-conflict:avatar", title: "请选择头像验收要求", text: "工单要求显示头像，设计稿只显示头像预览。", options: ["显示头像", "继续讨论"] }] })}\n\`\`\``;
+    writeFileSync(alignmentOutput, ruled ? conflict : draft);
     writeFileSync(developmentOutput, "已完成开发");
     writeFileSync(developmentEdit, "verified edit");
     writeFileSync(checkAction, JSON.stringify({ path: trackerDown, value: "down" }));
@@ -1199,7 +1216,7 @@ for (const recovery of [
           type: "issue.ready",
           subject: next.id,
           summary: "ready",
-          detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
+          detail: JSON.stringify({ id: next.id, excluded: outside ? [child.id] : [], unassigned: [] }),
         });
       const waitCard = async (title: string) => {
         for (let i = 0; i < 200; i++) {
@@ -1212,16 +1229,63 @@ for (const recovery of [
         }
         throw new Error(`Missing card ${title}`);
       };
+      if (ruled) {
+        const question = await waitCard("请选择头像验收要求");
+        writeFileSync(alignmentOutput, draft);
+        await owner.answer(question.id, { choice: 0 });
+      }
       const card = await waitCard("确认恢复前需求");
       const worktree = join(home, `hasaki-worktree-${id}-avatar`);
       const before = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
+      if (outside) rmSync(developmentOutput);
       await approveAgreement(card);
+      if (outside) {
+        const question = await waitCard("开发问题");
+        writeFileSync(itemPath, JSON.stringify({ ...next, children: [{ ...child, ownerId: "another-colleague" }] }));
+        const state = join(repo, ".git", "issue-tracker-workspaces");
+        const digest = createHash("sha256").update(id).digest("hex");
+        const active = JSON.parse(readFileSync(join(state, `${digest}.development-current.json`), "utf8"));
+        const config = JSON.parse(readFileSync(configPath, "utf8"));
+        const manualLauncher = join(home, "manual-launcher.mjs");
+        const manualConfig = join(home, "manual-receiver.json");
+        writeFileSync(
+          manualLauncher,
+          readFileSync(launcher, "utf8")
+            .replace(`writeFileSync(${JSON.stringify(developmentContext)},readFileSync(4));`, "")
+            .replace("['inherit','inherit','inherit',3,4]", "['inherit','inherit','inherit',3]"),
+          { mode: 0o700 },
+        );
+        writeFileSync(manualConfig, JSON.stringify({ ...config, developmentLauncher: manualLauncher }));
+        const reopen = spawnSync(
+          process.execPath,
+          [
+            fileURLToPath(new URL("../examples/recipes/issue-tracker/open-session.ts", import.meta.url)),
+            manualConfig,
+            "/fake/adapter",
+            state,
+            id,
+            active.entry.session,
+            config.alignmentSessionDir,
+            "development",
+            active.route.hash,
+            active.token,
+            active.entry.window,
+            active.entry.workspace,
+          ],
+          { cwd: worktree, encoding: "utf8" },
+        );
+        assert.equal(reopen.status, 0, reopen.stderr);
+        writeFileSync(developmentOutput, "已完成开发");
+        await owner.answer(question.id, { choice: 0 });
+      }
       const outage = await waitCard("请核对工作项和访问权限");
       if (legacy) makeLegacyApproval(id);
       if (recovery === "legacy split") makeLegacyApproval(id, "no-child-allocations");
-      const fresh = split
+      const fresh: typeof next = split
         ? { ...next, children: [child] }
-        : { ...next, description: "requirements changed during outage" };
+        : outside
+          ? { ...next, children: [{ ...child, ownerId: "third-colleague" }] }
+          : { ...next, description: "requirements changed during outage" };
       writeFileSync(itemPath, JSON.stringify(fresh));
       rows = [fresh, ...(fresh.children ?? [])];
       const intents = join(repo, ".git", "issue-tracker-workspaces", "commit-intents");
@@ -1232,8 +1296,9 @@ for (const recovery of [
       const pending = readFileSync(intentFile, "utf8");
       const candidate = JSON.parse(pending);
       assert.equal(candidate.installState, "unattempted");
-      const ambiguous = ["ambiguous split", "rewind-only split", "missing reflog split"].includes(recovery);
-      if (recovery === "ambiguous split" || recovery === "rewind-only split") {
+      const ambiguous =
+        recovery.includes("ambiguous split") || ["rewind-only split", "missing reflog split"].includes(recovery);
+      if (recovery.includes("ambiguous split") || recovery === "rewind-only split") {
         execFileSync("git", ["update-ref", candidate.ref, candidate.commit, before], { cwd: worktree });
         execFileSync("git", ["update-ref", candidate.ref, before, candidate.commit], { cwd: worktree });
       }
@@ -1258,6 +1323,22 @@ for (const recovery of [
       rmSync(trackerDown);
       rmSync(checkAction);
       await owner.answer(outage.id, { choice: 0 });
+      if (outside) {
+        for (let i = 0; i < 200; i++) {
+          await worker.tick();
+          if (
+            worker.entries().length === 0 &&
+            execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim() === candidate.commit
+          )
+            break;
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        assert.equal(
+          execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(),
+          candidate.commit,
+        );
+        return;
+      }
       const recheck = await waitCard("请核对工作项和访问权限");
       assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), before);
       assert.equal(readFileSync(join(worktree, "file"), "utf8"), "verified edit");
@@ -1271,11 +1352,20 @@ for (const recovery of [
         );
         assert.deepEqual((await collect("accepted")).events, [], "the eligible overlapping child stays covered");
         const title = "确认拆分后的父项范围";
-        writeFileSync(
-          alignmentOutput,
-          `重新对齐\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-confirm", title, text: `范围：保留父项已有头像改动，子项后续独立处理〔范围外子项：${child.id}〕\n验收项：显示头像\n待验项：无`, options: ["确认整份约定", "继续讨论"] }] })}\n\`\`\``,
+        const revised = `重新对齐\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-confirm", title, text: `范围：保留父项已有头像改动，子项后续独立处理〔范围外子项：${child.id}〕\n验收项：显示头像\n待验项：无`, options: ["确认整份约定", "继续讨论"] }] })}\n\`\`\``;
+        assert.match(recheck.text, /范围/);
+        assert.equal(existsSync(intentFile), false);
+        assert.equal(
+          readFileSync(join(intents, "..", "commit-intents-invalidated", basename(intentFile)), "utf8"),
+          pending,
         );
+        writeFileSync(alignmentOutput, ruled ? conflict : revised);
         await owner.answer(recheck.id, { choice: 0 });
+        if (ruled) {
+          const question = await waitCard("请选择头像验收要求");
+          writeFileSync(alignmentOutput, revised);
+          await owner.answer(question.id, { choice: 0 });
+        }
         const adjudication = await waitCard(title);
         const calls = () =>
           readFileSync(piLog, "utf8")
@@ -6931,78 +7021,96 @@ test("tracker recovery resumes development with the original answer and session"
   rmSync(alignmentOutput);
 });
 
-test("an old development continuation cannot resume after material-conflict generation advances", async () => {
-  const next = { ...item, id: "STALE-ANSWER-199", rootId: "STALE-ANSWER-199" };
-  const developments = () =>
-    readFileSync(itemLaunchLog, "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line))
-      .filter((entry) => entry.phase === "development" && entry.cwd.endsWith(`/hasaki-worktree-${next.id}-avatar`));
-  try {
-    writeFileSync(itemPath, JSON.stringify(next));
-    const proposal = (title: string, text: string) =>
-      `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({
-        ask: [{ key: "issue-confirm", title, text, options: ["确认整份约定", "继续讨论"] }],
-      })}\n\`\`\``;
-    const send = async (id: string) => {
-      await source.event({
-        id,
-        type: "issue.ready",
-        subject: next.id,
-        summary: "ready",
-        detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
-      });
-    };
-    const waitCard = async (title: string) => {
-      for (let i = 0; i < 150; i++) {
-        await worker.tick();
-        const card = (await owner.state()).cards.find(
-          (c: { title: string; text: string }) =>
-            c.title === title && (title !== "请核对工作项和访问权限" || c.text.includes(next.id)),
-        );
-        if (card && worker.entries().length === 0) return card;
-        await new Promise((resolve) => setTimeout(resolve, 20));
+for (const generationChange of [false, true])
+  test(
+    generationChange
+      ? "an old development continuation cannot resume after material-conflict generation advances"
+      : "an old development answer cannot reopen work after a newer agreement is accepted on the same materials",
+    async () => {
+      const id = generationChange ? "STALE-GENERATION-199" : "STALE-ANSWER-199";
+      const next = { ...item, id, rootId: id };
+      const developments = () =>
+        readFileSync(itemLaunchLog, "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line))
+          .filter((entry) => entry.phase === "development" && entry.cwd.endsWith(`/hasaki-worktree-${next.id}-avatar`));
+      try {
+        writeFileSync(itemPath, JSON.stringify(next));
+        const proposal = (title: string, text: string) =>
+          `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({
+            ask: [{ key: "issue-confirm", title, text, options: ["确认整份约定", "继续讨论"] }],
+          })}\n\`\`\``;
+        const send = async (id: string) => {
+          await source.event({
+            id,
+            type: "issue.ready",
+            subject: next.id,
+            summary: "ready",
+            detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
+          });
+        };
+        const waitCard = async (title: string) => {
+          for (let i = 0; i < 150; i++) {
+            await worker.tick();
+            const card = (await owner.state()).cards.find(
+              (c: { title: string; text: string }) =>
+                c.title === title && (title !== "请核对工作项和访问权限" || c.text.includes(next.id)),
+            );
+            if (card && worker.entries().length === 0) return card;
+            await new Promise((resolve) => setTimeout(resolve, 20));
+          }
+          throw new Error(`Missing card ${title}`);
+        };
+        const question = (title: string) =>
+          `需要确认\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ title, text: "请选择", options: ["继续", "稍后"] }] })}\n\`\`\``;
+        writeFileSync(alignmentOutput, proposal("旧约定", "范围：旧\n验收项：旧\n待验项：无"));
+        writeFileSync(developmentOutput, question("旧开发问题"));
+        await send(`stale-first-${id}`);
+        await approveAgreement(await waitCard("旧约定"));
+        const oldQuestion = await waitCard("旧开发问题");
+        if (!generationChange) {
+          writeFileSync(alignmentOutput, proposal("新约定", "范围：新\n验收项：新\n待验项：无"));
+          await send("stale-second");
+          await approveAgreement(await waitCard("新约定"));
+          for (let i = 0; i < 150; i++) {
+            await worker.tick();
+            if (developments().length === 2 && worker.entries().length === 0) break;
+            await new Promise((resolve) => setTimeout(resolve, 20));
+          }
+        }
+        const stateDir = join(repo, ".git", "issue-tracker-workspaces");
+        const digest = createHash("sha256").update(next.id).digest("hex");
+        const generation = join(stateDir, `${digest}.conflict-generation`);
+        const agreement = join(stateDir, `${digest}.agreement-current.json`);
+        const binding = join(stateDir, `${digest}.development-current.json`);
+        const oldAgreement = readFileSync(agreement, "utf8");
+        const oldBinding = readFileSync(binding, "utf8");
+        const before = developments().length;
+        assert.equal(before, generationChange ? 1 : 2);
+        if (generationChange) writeFileSync(generation, "1");
+        await owner.answer(oldQuestion.id, { choice: 0 });
+        for (let i = 0; i < 150; i++) {
+          await worker.tick();
+          if (
+            worker.entries().length === 0 &&
+            (await owner.state()).runs.some((run: { events: { summary: string }[] }) =>
+              run.events.some((event) => event.summary === "旧开发问题"),
+            )
+          )
+            break;
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        assert.equal(developments().length, before);
+        assert.equal(readFileSync(binding, "utf8"), oldBinding);
+        assert.equal(readFileSync(agreement, "utf8"), oldAgreement);
+      } finally {
+        writeFileSync(itemPath, JSON.stringify(item));
+        for (const path of [alignmentOutput, developmentOutput, cmuxState, piLog, launchLog])
+          rmSync(path, { force: true });
       }
-      throw new Error(`Missing card ${title}`);
-    };
-    const question = (title: string) =>
-      `需要确认\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ title, text: "请选择", options: ["继续", "稍后"] }] })}\n\`\`\``;
-    writeFileSync(alignmentOutput, proposal("旧约定", "范围：旧\n验收项：旧\n待验项：无"));
-    writeFileSync(developmentOutput, question("旧开发问题"));
-    await send("stale-first");
-    await approveAgreement(await waitCard("旧约定"));
-    const oldQuestion = await waitCard("旧开发问题");
-    const stateDir = join(repo, ".git", "issue-tracker-workspaces");
-    const digest = createHash("sha256").update(next.id).digest("hex");
-    const generation = join(stateDir, `${digest}.conflict-generation`);
-    const agreement = join(stateDir, `${digest}.agreement-current.json`);
-    const binding = join(stateDir, `${digest}.development-current.json`);
-    const oldAgreement = readFileSync(agreement, "utf8");
-    const oldBinding = readFileSync(binding, "utf8");
-    const before = developments().length;
-    assert.equal(before, 1);
-    writeFileSync(generation, "1");
-    await owner.answer(oldQuestion.id, { choice: 0 });
-    for (let i = 0; i < 150; i++) {
-      await worker.tick();
-      if (
-        worker.entries().length === 0 &&
-        (await owner.state()).runs.some((run: { events: { summary: string }[] }) =>
-          run.events.some((event) => event.summary === "旧开发问题"),
-        )
-      )
-        break;
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    }
-    assert.equal(developments().length, before);
-    assert.equal(readFileSync(binding, "utf8"), oldBinding);
-    assert.equal(readFileSync(agreement, "utf8"), oldAgreement);
-  } finally {
-    writeFileSync(itemPath, JSON.stringify(item));
-    for (const path of [alignmentOutput, developmentOutput, cmuxState, piLog, launchLog]) rmSync(path, { force: true });
-  }
-});
+    },
+  );
 
 test("mixed stale and current answers continue only current development after recovery", async () => {
   const next = { ...item, id: "MIXED-RECOVERY-05", rootId: "MIXED-RECOVERY-05" };

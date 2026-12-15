@@ -18,7 +18,7 @@ import { lockWorkspace } from "./workspace-lock.ts";
 import { preflight, protectedWorkspace } from "./launcher-preflight.ts";
 import { stopWorkspace } from "./cmux.ts";
 import { stopFencePending, withStopFence } from "./stop-fence.ts";
-import { conflictAgreementCurrent, conflictEvidence } from "./conflict-freshness.ts";
+import { conflictAgreementCurrent, conflictSnapshotForAgreement } from "./conflict-freshness.ts";
 import { includedChildUnavailable, materialsChanged, unresolvedScopeExpansion } from "./material-comparison.ts";
 import { verifyDesign } from "./design-evidence.ts";
 
@@ -65,7 +65,7 @@ try {
   let developmentSkill = config.developmentSkill;
   let previousMaterials: Parameters<typeof materialsChanged>[0] | undefined;
   let agreementText: string | undefined;
-  let conflictCurrent: ((materials: unknown) => boolean) | undefined;
+  let conflictCurrent: ((materials: Parameters<typeof materialsChanged>[0]) => boolean) | undefined;
   let alignmentSessionId: string | undefined;
   if (phase !== undefined) {
     if (
@@ -106,12 +106,8 @@ try {
       throw new Error("Development route changed");
     previousMaterials = route.materials;
     conflictCurrent = (materials) =>
-      conflictAgreementCurrent(
-        itemId,
-        stateDir,
-        route,
-        agreement,
-        () => conflictEvidence(config, itemId, materials).snapshot,
+      conflictAgreementCurrent(itemId, stateDir, route, agreement, () =>
+        conflictSnapshotForAgreement(config, itemId, materials, route.materials, agreement),
       );
     if (agreement.materialSnapshot !== undefined) agreementText = agreement.text;
     alignmentSessionId = alignment.entry?.session;
