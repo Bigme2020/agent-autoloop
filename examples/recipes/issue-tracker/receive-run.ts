@@ -1046,7 +1046,15 @@ try {
       comparison: string;
     };
     const materialRulings = new Map<string, ConflictRuling>();
+    const conflictPrefix = "issue-material-conflict:";
+    const isConflictKey = (key: unknown): key is string =>
+      typeof key === "string" &&
+      key.startsWith(conflictPrefix) &&
+      !/[\r\n]/.test(key) &&
+      key.slice(conflictPrefix.length).trim().length > 0;
     for (const question of savedConflicts) {
+      const key = typeof question === "string" ? question : question?.key;
+      if (!isConflictKey(key)) continue;
       if (question?.kind === "ruling") {
         const { key, card, title, choice, snapshot, comparison } = question;
         if (
@@ -1076,10 +1084,16 @@ try {
         } else previousMaterialConflicts.set(key, null);
       } else throw new Error("Invalid unresolved material conflict");
     }
-    const conflictKey = (about: unknown) =>
-      typeof about === "string"
-        ? /^issue-tracker-dispatch:[a-f0-9]{64}\n(issue-material-conflict:[^\n]+)(?:\n[0-9a-f]{32})?$/.exec(about)?.[1]
+    const conflictKey = (about: unknown) => {
+      if (typeof about !== "string") return undefined;
+      const [dispatch, key, nonce, extra] = about.split("\n");
+      return /^issue-tracker-dispatch:[a-f0-9]{64}$/.test(dispatch) &&
+        isConflictKey(key) &&
+        (nonce === undefined || /^[0-9a-f]{32}$/.test(nonce)) &&
+        extra === undefined
+        ? key
         : undefined;
+    };
     const conflictGenerationPath = join(stateDir, `${digest}.conflict-generation`);
     const conflictGeneration = conflictGenerationAt(conflictGenerationPath);
     const currentAgreementPath = join(stateDir, `${digest}.agreement-current.json`);
@@ -1276,6 +1290,28 @@ try {
       },
     );
     const agreementDir = join(stateDir, "agreements");
+    const agreementDisplayPath = (hash: string) => join(agreementDir, `${digest}.${hash}.txt`);
+    const agreementDisplayBytes = (text: string) => Buffer.from(`${text}\n`);
+    const finalAgreementText = (agreement: { text: string; design?: { reference: string; revision: string } }) =>
+      `${agreement.text}${agreement.design ? `\n设计资料：${agreement.design.reference}\n设计版本：${agreement.design.revision}` : ""}`;
+    const invalidDisplays = new Set<string>();
+    if (!replay) {
+      for (const candidate of routed) {
+        if (candidate.kind !== "design" && candidate.kind !== "agreement") continue;
+        const path = join(agreementDir, `${digest}.${candidate.hash}.json`);
+        if (!existsSync(path)) continue;
+        const agreement = JSON.parse(readFileSync(path, "utf8"));
+        if (createHash("sha256").update(JSON.stringify(agreement)).digest("hex") !== candidate.hash) continue;
+        const text = candidate.kind === "design" ? agreement.text : finalAgreementText(agreement);
+        if (typeof text !== "string" || [...text].length <= 4000) continue;
+        try {
+          if (readFileSync(agreementDisplayPath(candidate.hash)).equals(agreementDisplayBytes(text))) continue;
+        } catch {
+          // A missing or unreadable display needs a fresh card too.
+        }
+        invalidDisplays.add(candidate.hash);
+      }
+    }
     const authenticatedAgreementFor = (candidate: { kind: string; hash: string; materials?: unknown }) => {
       if (candidate.kind === "design") return undefined;
       const path = join(agreementDir, `${digest}.${candidate.hash}.json`);
@@ -1303,6 +1339,7 @@ try {
         typeof reference === "string" &&
         recovered.references.includes(reference) &&
         candidate?.kind === "agreement" &&
+        !invalidDisplays.has(candidate.hash) &&
         authenticatedAgreementFor(candidate) !== undefined
       )
         acceptedAgreementCards.add(answer.card);
@@ -1315,7 +1352,8 @@ try {
       cmuxEntry = undefined;
       throw new Error("Multiple development agreements");
     }
-    let unboundAnswer = false;
+    let unboundAnswer = invalidDisplays.size > 0;
+    if (unboundAnswer) route = undefined;
     if (route && !replay) {
       if (route.kind === "agreement" && route.baseAgreement === undefined && currentAgreement !== route.hash) {
         unboundAnswer = true;
@@ -1358,7 +1396,8 @@ try {
       answers: recovered.context.answers
         .filter(
           (answer: { about?: unknown }) =>
-            (!conflictKey(answer.about) || currentConflictAnswer(answer)) &&
+            (!(typeof answer.about === "string" && answer.about.split("\n", 2)[1]?.startsWith(conflictPrefix)) ||
+              currentConflictAnswer(answer)) &&
             (!unboundAnswer || !routeFor(answer, itemId)),
         )
         .map((answer: { about?: unknown }) => ({
@@ -1483,13 +1522,28 @@ try {
       );
     const agreementCardText = (hash: string, text: string) => {
       if ([...text].length <= 4000) return text;
-      const path = join(agreementDir, `${digest}.${hash}.txt`);
-      const contents = `${text}\n`;
+      const path = agreementDisplayPath(hash);
+      const contents = agreementDisplayBytes(text);
       if (!existsSync(path)) writeFileSync(path, contents, { mode: 0o600, flag: "wx" });
-      if (readFileSync(path, "utf8") !== contents) throw new Error("Agreement display changed");
+      if (!readFileSync(path).equals(contents)) throw new Error("Agreement display changed");
       return `请在接单机上读完整份约定，再回答本卡。\n完整约定文件：${path}\n查看命令：less -- ${quote(path)}`;
     };
-    if (route?.kind === "design") {
+    if (invalidDisplays.size > 0) {
+      const ask = alignmentRetry(
+        "请重新确认完整约定",
+        "完整约定文件已变化或无法读取。请回到需求对齐会话重新生成约定，再用新卡确认。",
+        "issue-agreement-display",
+      );
+      const outputText = withPendingTimer(
+        `待你处理：请重新确认完整约定\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [ask] })}\n\`\`\`\n`,
+      );
+      saveInventory();
+      const temporary = `${receiptPath}.${process.pid}.tmp`;
+      writeFileSync(temporary, outputText, { mode: 0o600 });
+      renameSync(temporary, receiptPath);
+      notifyAlignment(cmux, entry);
+      process.stdout.write(outputText);
+    } else if (route?.kind === "design") {
       const answer = recovered.context.answers.find(
         (candidate: { about?: unknown }) => JSON.stringify(routeFor(candidate, itemId)) === JSON.stringify(route),
       );
@@ -1525,7 +1579,7 @@ try {
         writeFileSync(bindingPath, JSON.stringify(selected), { mode: 0o600, flag: "wx" });
       }
       const options = [mode === "frontend" ? "确认前端设计开发" : "确认逻辑开发", "继续讨论"];
-      const confirmationText = `${agreement.text}${selected.design ? `\n设计资料：${selected.design.reference}\n设计版本：${selected.design.revision}` : ""}`;
+      const confirmationText = finalAgreementText(acceptedAgreement);
       const ask =
         [...confirmationText].length > 4000 && !agreement.rulings?.length
           ? shorterAgreementQuestion()
@@ -2921,8 +2975,11 @@ try {
           }
         }
         const newQuestions = new Map<string, string>();
+        const malformedConflict = (ask: { key?: unknown } | null) =>
+          typeof ask?.key === "string" && ask.key.startsWith(conflictPrefix) && !isConflictKey(ask.key);
+        const hasMalformedConflict = asks.some(malformedConflict);
         for (const ask of asks) {
-          if (typeof ask?.key !== "string" || !ask.key.startsWith("issue-material-conflict:")) continue;
+          if (!isConflictKey(ask?.key)) continue;
           const key = ask.key;
           const pendingAbout = unresolvedMaterialConflicts.get(key);
           const reuse = pendingAbout && /\n[0-9a-f]{32}$/.test(pendingAbout);
@@ -2944,11 +3001,11 @@ try {
         const normalized = asks
           .filter(
             (ask: unknown) =>
-              !hasUnresolvedMaterialConflict ||
               !ask ||
               typeof ask !== "object" ||
               !("key" in ask) ||
-              ask.key !== "issue-confirm",
+              (!malformedConflict(ask) &&
+                (!(hasUnresolvedMaterialConflict || hasMalformedConflict) || ask.key !== "issue-confirm")),
           )
           .map((ask: unknown, index: number) => {
             if (!ask || typeof ask !== "object") throw new Error("Invalid alignment question");
@@ -3004,9 +3061,7 @@ try {
                 ? { once: true, key: `issue-conflict-card:${createHash("sha256").update(conflictAbout).digest("hex")}` }
                 : {}),
               ...(entry.key === undefined ||
-              (wakeKeys.length > 0 &&
-                entry.key !== "issue-material" &&
-                !(typeof entry.key === "string" && entry.key.startsWith("issue-material-conflict:")))
+              (wakeKeys.length > 0 && entry.key !== "issue-material" && !isConflictKey(entry.key))
                 ? { key: `issue-question:${turnKey}:${index}`, once: true }
                 : {}),
               ...(entry.key === "issue-material" && typeof entry.text === "string"
@@ -3020,6 +3075,14 @@ try {
               about: conflictAbout ?? `${reference}\n核对资料后继续需求对齐。`,
             };
           });
+        if (hasMalformedConflict)
+          normalized.push(
+            alignmentRetry(
+              "请补全资料分歧编号",
+              "请回到需求对齐会话，为每项分歧填写非空的稳定编号后重新提问。",
+              "issue-conflict-key",
+            ),
+          );
         if (hasUnresolvedMaterialConflict && asks.length && !normalized.length)
           normalized.push(
             alignmentRetry(

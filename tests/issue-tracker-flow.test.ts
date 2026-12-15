@@ -2598,7 +2598,11 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
     const digest = createHash("sha256").update(id).digest("hex");
     const agreementsDir = join(repo, ".git", "issue-tracker-workspaces", "agreements");
     const preConflictAgreements = readdirSync(agreementsDir).filter((name: string) => name.startsWith(`${digest}.`));
-    writeFileSync(alignmentOutput, `发现资料分歧\n\n\`\`\`agent-autoloop\n${JSON.stringify(conflict)}\n\`\`\``);
+    const malformed = { ...conflict.ask[0], key: "issue-material-conflict:", title: "无编号分歧" };
+    writeFileSync(
+      alignmentOutput,
+      `发现资料分歧\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [malformed, ...conflict.ask] })}\n\`\`\``,
+    );
     await source.event({
       id: "material-conflict",
       type: "issue.ready",
@@ -2627,7 +2631,17 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
     );
     assert.ok(scopeConflict);
     const conflictStatePath = join(repo, ".git", "issue-tracker-workspaces", "material-conflicts", `${digest}.json`);
+    assert.ok(!cardsAfterConflict.some((card: { title: string }) => card.title === malformed.title));
+    assert.ok(cardsAfterConflict.some((card: { title: string }) => card.title === "请补全资料分歧编号"));
     const initialQuestions = JSON.parse(readFileSync(conflictStatePath, "utf8"));
+    assert.deepEqual(
+      initialQuestions.map(({ key }: { key: string }) => key),
+      conflict.ask.slice(0, 2).map(({ key }) => key),
+    );
+    writeFileSync(
+      conflictStatePath,
+      JSON.stringify([...initialQuestions, { ...initialQuestions[0], key: malformed.key }]),
+    );
     const initialAcceptance = initialQuestions.find(({ key }: { key: string }) => key === conflict.ask[0].key);
     assert.match(initialAcceptance?.about, /\nissue-material-conflict:acceptance\n[0-9a-f]{32}$/);
     assert.match(initialAcceptance?.snapshot, /^[0-9a-f]{64}$/);
@@ -2817,18 +2831,39 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
       readFileSync(join(repo, ".git", "issue-tracker-workspaces", `${digest}.materials.json`), "utf8"),
     );
     assert.equal(materials.tracker.item.titleDocumentUrl, next.titleDocumentUrl);
+    assert.deepEqual(materials.unresolvedMaterialConflicts, []);
     const alignmentLaunches = Array<string>(10).fill("alignment");
     assert.deepEqual(readFileSync(launchLog, "utf8").trim().split("\n"), alignmentLaunches);
-    await owner.answer(agreement.id, { choice: 1 });
-    let confirmation;
-    for (let i = 0; i < 150; i++) {
-      await worker.tick();
-      confirmation = (await owner.state()).cards.find(
-        (card: { title: string; state: string }) => card.title === "确认裁定后的需求" && card.state === "open",
-      );
-      if (confirmation && confirmation.id !== agreement.id && worker.entries().length === 0) break;
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    }
+    const recoverDisplay = async (card: { id: number }) => {
+      const waitForOpen = async (title: string) => {
+        for (let i = 0; i < 150; i++) {
+          await worker.tick();
+          const found = (await owner.state()).cards.find(
+            (candidate: { title: string; state: string }) => candidate.title === title && candidate.state === "open",
+          );
+          if (found && !worker.entries().length) return found;
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        assert.fail(`Missing card: ${title}`);
+      };
+      await owner.answer(card.id, { choice: 0 });
+      const retry = await waitForOpen("请重新确认完整约定");
+      assert.deepEqual(readFileSync(launchLog, "utf8").trim().split("\n"), alignmentLaunches);
+      await owner.answer(retry.id, { choice: 0 });
+      const fresh = await waitForOpen("确认裁定后的需求");
+      assert.notEqual(fresh.id, card.id);
+      assert.deepEqual(fresh.options, ["有设计稿", "没有设计稿", "继续讨论"]);
+      alignmentLaunches.push("alignment", "alignment");
+      return fresh;
+    };
+    rmSync(fullProposalPath);
+    agreement = await recoverDisplay(agreement);
+    let confirmation = await chooseDesign(agreement, false);
+    const alteredPath = confirmation.text.match(/完整约定文件：([^\n]+)/)?.[1];
+    assert.ok(alteredPath);
+    writeFileSync(alteredPath, "与完整约定不一致\n");
+    agreement = await recoverDisplay(confirmation);
+    confirmation = await chooseDesign(agreement, false);
     assert.ok(confirmation);
     assert.deepEqual(confirmation.options, ["确认逻辑开发", "继续讨论"]);
     const fullConfirmationPath = confirmation.text.match(/完整约定文件：([^\n]+)/)?.[1];
