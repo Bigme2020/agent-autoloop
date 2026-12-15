@@ -82,20 +82,17 @@ export function scopedMaterials(source: Materials, agreement?: string) {
   const children = source.children ?? [];
   const outsideUrls = documentUrls(children.filter(({ id }) => !relevant(id)));
   const retainedUrls = documentUrls([source.item, ...source.parents, ...children.filter(({ id }) => relevant(id))]);
-  const scopeItem = <T extends MaterialItem>(item: T) =>
-    "children" in item && Array.isArray(item.children)
-      ? {
-          ...item,
-          children: item.children.filter(
-            (child: unknown) =>
-              !child ||
-              typeof child !== "object" ||
-              !("id" in child) ||
-              typeof child.id !== "string" ||
-              relevant(child.id),
-          ),
-        }
-      : item;
+  const scopeItem = (item: MaterialItem) => {
+    const scoped = { ...item };
+    // The tracker already uses this counter to validate each read. Compare the retained evidence across reads.
+    if ("treeVersion" in scoped && Number.isSafeInteger(scoped.treeVersion)) delete scoped.treeVersion;
+    if ("children" in scoped && Array.isArray(scoped.children))
+      scoped.children = scoped.children.filter(
+        (child: unknown) =>
+          !child || typeof child !== "object" || !("id" in child) || typeof child.id !== "string" || relevant(child.id),
+      );
+    return scoped;
+  };
   return {
     ...source,
     item: scopeItem(source.item),

@@ -1775,7 +1775,10 @@ try {
       )
         throw new Error("Agreement content changed");
       // A pending split must reach the Git proof before an old ruling can strand the intent.
-      const scopeRecovery = verificationIntent && unresolvedScopeExpansion(result.scopeExpansion, agreement.text);
+      const scopeRecovery =
+        verificationIntent?.installState === "unattempted" &&
+        verificationIntent.installed === undefined &&
+        unresolvedScopeExpansion(result.scopeExpansion, agreement.text);
       if (
         !installedProof &&
         !scopeRecovery &&
@@ -2213,6 +2216,8 @@ try {
               throw new Error("Invalid commit intent");
             if (pending.installed === pending.commit && pinnedHead !== pending.commit)
               throw new Error("Commit installation is ambiguous");
+            if (pending.installed !== pending.commit && markerlessInstallJournal !== pendingJournal)
+              rejectExpandedScope(result, pending.head === pinnedHead && pending.installState === "unattempted");
             try {
               // Installed intents retry tracker writeback without inspecting later edits.
               if (pending.installed !== pending.commit && markerlessInstallJournal !== pendingJournal)

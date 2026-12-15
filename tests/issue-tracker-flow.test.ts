@@ -1142,7 +1142,7 @@ for (const recovery of [
     const reopened = recovery === "reopened split";
     const id = ruled || split ? `RECOVERY-${recovery.replaceAll(" ", "-")}` : legacy ? "ABC-199" : "ABC-99";
     const child = { ...item, id: `${id}-child`, rootId: id, parentId: id, type: "TASK" as const };
-    const next: WorkItem & { children?: WorkItem[] } = {
+    const next: WorkItem & { treeVersion: number; children?: WorkItem[] } = {
       ...item,
       id,
       rootId: id,
@@ -1241,7 +1241,10 @@ for (const recovery of [
       await approveAgreement(card);
       if (outside) {
         const question = await waitCard("开发问题");
-        writeFileSync(itemPath, JSON.stringify({ ...next, children: [{ ...child, ownerId: "another-colleague" }] }));
+        writeFileSync(
+          itemPath,
+          JSON.stringify({ ...next, treeVersion: 2, children: [{ ...child, ownerId: "another-colleague" }] }),
+        );
         const state = join(repo, ".git", "issue-tracker-workspaces");
         const digest = createHash("sha256").update(id).digest("hex");
         const active = JSON.parse(readFileSync(join(state, `${digest}.development-current.json`), "utf8"));
@@ -1284,7 +1287,7 @@ for (const recovery of [
       const fresh: typeof next = split
         ? { ...next, children: [child] }
         : outside
-          ? { ...next, children: [{ ...child, ownerId: "third-colleague" }] }
+          ? { ...next, treeVersion: 3, children: [{ ...child, ownerId: "third-colleague" }] }
           : { ...next, description: "requirements changed during outage" };
       writeFileSync(itemPath, JSON.stringify(fresh));
       rows = [fresh, ...(fresh.children ?? [])];
@@ -3973,6 +3976,7 @@ async function screenshotRecovery(
     | "rewind-drift"
     | "foreign-lock"
     | "attempted"
+    | "attempted-split"
     | "stopped-partial"
     | "hidden-ita"
     | "hidden-gitlink"
@@ -4023,7 +4027,9 @@ async function screenshotRecovery(
                                   : installState === "ambiguous"
                                     ? "SHOT-3"
                                     : installState
-                                      ? "SHOT-1"
+                                      ? installState === "attempted-split"
+                                        ? "SHOT-19"
+                                        : "SHOT-1"
                                       : "SHOT-2";
   const title = `确认截图需求 ${id}`;
   const next = { ...item, id, rootId: id };
@@ -4257,6 +4263,27 @@ async function screenshotRecovery(
     const pending = JSON.parse(readFileSync(pendingPath, "utf8"));
     assertAgreementOnly();
     assert.equal(pending.installed, undefined);
+    if (installState === "attempted-split") {
+      assert.equal(pending.installState, "unattempted");
+      const attempted = JSON.stringify({ ...pending, installState: "attempted" });
+      writeFileSync(pendingPath, attempted);
+      const child = { ...item, id: `${id}-split`, rootId: id, parentId: id, ownerId: null, type: "TASK" };
+      writeFileSync(itemPath, JSON.stringify({ ...next, treeVersion: 2, children: [child] }));
+      writeFileSync(join(worktree, "file"), "changed after screenshot approval");
+      const git = (...args: string[]) => execFileSync(realGit, args, { cwd: worktree, encoding: "utf8" }).trim();
+      const indexPath = git("rev-parse", "--path-format=absolute", "--git-path", "index");
+      const index = readFileSync(indexPath);
+      await owner.answer(outage.id, { choice: 0 });
+      const blocked = await waitCard("请核对工作项和访问权限");
+      assert.notEqual(blocked.id, outage.id);
+      assert.ok(existsSync(pendingPath), "split recovery must retain the attempted journal");
+      assert.equal(readFileSync(pendingPath, "utf8"), attempted);
+      assert.equal(git("rev-parse", pending.ref), before);
+      assert.deepEqual(readFileSync(indexPath), index);
+      assertAgreementOnly();
+      await owner.resolve(blocked.id, "测试结束");
+      return;
+    }
     if (installState === "foreign-lock") {
       const localGit = (...args: string[]) => execFileSync(realGit, args, { cwd: worktree, encoding: "utf8" }).trim();
       const index = localGit("rev-parse", "--path-format=absolute", "--git-path", "index");
@@ -4734,6 +4761,9 @@ async function screenshotRecovery(
 
 for (const installState of ["late-new", "late-recovery", "late-ambiguous"] as const)
   test(`late design drift permits fresh approval (${installState})`, () => screenshotRecovery(installState));
+
+test("frontend split recovery preserves an attempted intent with stale screenshot evidence", () =>
+  screenshotRecovery("attempted-split"));
 
 test("receiver rejects a rewind after classifying partial repair", () => screenshotRecovery("rewind-drift"));
 
@@ -7089,18 +7119,18 @@ for (const generationChange of [false, true])
         const before = developments().length;
         assert.equal(before, generationChange ? 1 : 2);
         if (generationChange) writeFileSync(generation, "1");
-        await owner.answer(oldQuestion.id, { choice: 0 });
+        const answer = await owner.answer(oldQuestion.id, { choice: 0 });
+        assert.deepEqual(answer, { changed: true, state: "decided" });
+        const answerProcessed = async () =>
+          (await owner.state()).recentCards.some(
+            (card: { id: number; state: string }) => card.id === oldQuestion.id && card.state === "done",
+          );
         for (let i = 0; i < 150; i++) {
           await worker.tick();
-          if (
-            worker.entries().length === 0 &&
-            (await owner.state()).runs.some((run: { events: { summary: string }[] }) =>
-              run.events.some((event) => event.summary === "旧开发问题"),
-            )
-          )
-            break;
+          if (worker.entries().length === 0 && (await answerProcessed())) break;
           await new Promise((resolve) => setTimeout(resolve, 20));
         }
+        assert.ok(await answerProcessed(), `Answer to card ${oldQuestion.id} did not finish processing`);
         assert.equal(developments().length, before);
         assert.equal(readFileSync(binding, "utf8"), oldBinding);
         assert.equal(readFileSync(agreement, "utf8"), oldAgreement);
