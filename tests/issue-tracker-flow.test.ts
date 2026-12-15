@@ -2493,8 +2493,15 @@ test("hub dispatch, answer and revalidation resume the same alignment session", 
   assert.ok(cmuxCalls.some((args: string[]) => args.includes("notify") && args.includes("surface-1")));
 });
 
-test("a material conflict pauses in A until the whole ruled agreement is explicitly confirmed", async () => {
-  const id = "CONFLICT-1";
+test("a material conflict pauses in A until the whole ruled agreement is explicitly confirmed", () =>
+  materialConflictFlow("full"));
+test("a first malformed conflict survives fallback for an invalid ordinary question", () =>
+  materialConflictFlow("mixed"));
+test("ruling on an unrelated conflict leaves a malformed conflict pending until its own card is repaired", () =>
+  materialConflictFlow("unrelated"));
+
+async function materialConflictFlow(scenario: "full" | "mixed" | "unrelated") {
+  const id = `CONFLICT-${scenario}`;
   const next = { ...item, id, rootId: id, description: "PRD 原要求：显示所有头像。" };
   const priorConfig = readFileSync(configPath);
   const priorPi = readFileSync(pi, "utf8");
@@ -2573,7 +2580,7 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
       })}\n\`\`\``,
     );
     await source.event({
-      id: "pre-conflict-agreement",
+      id: `pre-conflict-agreement-${scenario}`,
       type: "issue.ready",
       subject: id,
       summary: "ready",
@@ -2598,11 +2605,11 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
     const digest = createHash("sha256").update(id).digest("hex");
     const agreementsDir = join(repo, ".git", "issue-tracker-workspaces", "agreements");
     const preConflictAgreements = readdirSync(agreementsDir).filter((name: string) => name.startsWith(`${digest}.`));
-    const missingKey = { ...conflict.ask[0], key: "issue-material-conflict:", title: "无编号分歧" };
+    const missingKey = { ...conflict.ask[0], key: "issue-material-conflict:" };
     const emitConflictTurn = async (eventId: string, ask: typeof conflict.ask) => {
       writeFileSync(alignmentOutput, `发现资料分歧\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask })}\n\`\`\`\n`);
       await source.event({
-        id: eventId,
+        id: `${scenario}-${eventId}`,
         type: "issue.ready",
         subject: id,
         summary: "ready",
@@ -2610,6 +2617,21 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
       });
       await drain();
     };
+    if (scenario === "mixed") {
+      await emitConflictTurn("mixed-first-conflict", [
+        missingKey,
+        { ...conflict.ask[0], key: `ordinary:${"坏".repeat(101)}`, title: "超长普通问题编号" },
+      ]);
+      const cards = (await owner.state()).cards;
+      assert.ok(cards.some((card: { title: string }) => card.title === "请核对需求对齐会话"));
+      assert.ok(!cards.some((card: { title: string }) => card.title === "超长普通问题编号"));
+      await owner.answer(preConflictConfirmation.id, { choice: 0 });
+      await drain();
+      assert.doesNotMatch(readFileSync(launchLog, "utf8"), /development/);
+      await emitConflictTurn("premature-after-fallback", [conflict.ask[2]]);
+      assert.ok(!(await owner.state()).cards.some((card: { title: string }) => card.title === conflict.ask[2].title));
+      return;
+    }
     await emitConflictTurn("malformed-only", [missingKey]);
     const recovery = (await owner.state()).cards.find(
       (card: { title: string; state: string }) => card.title === "请补全资料分歧编号" && card.state === "open",
@@ -2634,7 +2656,48 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
       originalSessionArgs[originalSessionArgs.indexOf("--session-id") + 1],
     );
     assert.equal(readFileSync(launchLog, "utf8").trim().split("\n").length, 3);
-    const malformed = { ...conflict.ask[0], key: `issue-material-conflict:${"坏".repeat(101)}`, title: "超长编号分歧" };
+    if (scenario === "unrelated") {
+      writeFileSync(
+        pi,
+        readFileSync(pi, "utf8").replace(
+          "if(!process.argv.includes('rpc'))",
+          `if(process.argv.includes('--no-session') && process.argv.includes('-p')) {
+          console.log(JSON.parse(readFileSync(3, 'utf8')).digest);
+          process.exit(0);
+        } if(!process.argv.includes('rpc'))`,
+        ),
+      );
+      const open = async (title: string) =>
+        (await owner.state()).cards.find(
+          (card: { title: string; state: string }) => card.title === title && card.state === "open",
+        );
+      const answerAndDraft = async (card: number) => {
+        const ask = [
+          {
+            ...conflict.ask[2],
+            title: "确认新约定",
+            text: "范围：头像预览\n验收项：在头像预览中按工单显示头像\n待验项：无",
+          },
+        ];
+        writeFileSync(alignmentOutput, `确认约定\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask })}\n\`\`\`\n`);
+        await owner.answer(card, { choice: 0 });
+        await drain();
+      };
+      await emitConflictTurn("unrelated-sibling", [conflict.ask[1]]);
+      const sibling = await open(conflict.ask[1].title);
+      assert.ok(sibling);
+      await answerAndDraft(sibling.id);
+      assert.ok(!(await open("确认新约定")), "the sibling ruling must leave confirmation blocked");
+      await emitConflictTurn("repair-original", [{ ...conflict.ask[0], text: ` ${conflict.ask[0].text} ` }]);
+      const replacement = await open(conflict.ask[0].title);
+      assert.ok(replacement);
+      assert.ok(!(await open("确认新约定")));
+      await answerAndDraft(replacement.id);
+      assert.ok(await open("确认新约定"), "ruling on the repaired question permits a new confirmation");
+      assert.doesNotMatch(readFileSync(launchLog, "utf8"), /development/);
+      return;
+    }
+    const malformed = { ...missingKey, key: `issue-material-conflict:${"坏".repeat(101)}` };
     await emitConflictTurn("invalid-unrelated-key", [
       malformed,
       { ...conflict.ask[0], key: `ordinary:${"坏".repeat(101)}`, title: "超长普通问题编号" },
@@ -2661,7 +2724,7 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
     );
     assert.ok(scopeConflict);
     const conflictStatePath = join(repo, ".git", "issue-tracker-workspaces", "material-conflicts", `${digest}.json`);
-    assert.ok(!cardsAfterConflict.some((card: { title: string }) => card.title === malformed.title));
+    assert.equal(cardsAfterConflict.filter((card: { title: string }) => card.title === malformed.title).length, 1);
     assert.ok(
       cardsAfterConflict.some(
         (card: { id: number; title: string; state: string }) =>
@@ -2701,7 +2764,7 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
     const cmuxCalls = JSON.parse(readFileSync(cmuxState, "utf8")).calls;
     assert.ok(cmuxCalls.some((args: string[]) => args.includes("notify") && args.includes("surface-1")));
     await source.event({
-      id: "material-conflict",
+      id: "full-material-conflict",
       type: "issue.ready",
       subject: id,
       summary: "ready",
@@ -3013,7 +3076,7 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
     writeFileSync(pi, priorPi);
     writeFileSync(configPath, priorConfig);
   }
-});
+}
 
 for (const long of [false, true])
   test(
