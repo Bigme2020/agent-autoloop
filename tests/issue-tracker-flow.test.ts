@@ -1,5 +1,5 @@
 // Failure modes: operator reconciliation leaves a partial install permanently blocked or loses evidence; a design revision changes at the final pre-write check and leaves an intent that blocks realignment; a reopened unassigned terminal child allows partially installed commit recovery to alter the index or publish before scope is resolved; accepted parent scope changes are blocked before realignment or start duplicate child work; a snapshot-less frontend intent with stale screenshot evidence launches B, issues a new screenshot route, or completes a partially installed commit without approved material provenance; confirmed eligibility loss is mistaken for an access outage or replayed into new work; frontend selection can be forged or lost, or commit activity can bypass screenshot approval and actual installation; Git objects, refs or the real index are not hardened before the installed checkpoint; staged edits after an installed commit's lost writeback response are overwritten or block recovery; mixed and repeated wake-ups duplicate work or suppress unrelated questions; a completed claim loses wrapped pending timers; a pending bundle becomes unreachable after its claiming run expires while a late result remains valid; an old development answer restarts work after a newer agreement was accepted; distinct dispatches for one item lose recovery cards during an outage; a successful checked development result is rerun after a tracker outage; a failed development result is cached across hub retries; a cached receipt loses inputs merged into the same run; a claimed job loses its session or pending answers across separate outage turns and deferral; a fresh dispatch hides an agreement or development answer; batched dispatches are stranded or exceed the receipt timer limit; full receipts delay cancellation or moves of imminent timers; cached commit completions lack proof or use indirect HEAD refs.
-// Failure mode for explicit recovery: a fired dispatch wake coalesced with final confirmation strands the dispatch.
+// Failure mode for explicit recovery: a fired dispatch wake coalesced with final confirmation strands the dispatch, including when confirmation is replayed before submission.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
@@ -4524,18 +4524,41 @@ test("failed checks, changed content and lost eligibility never install a commit
       );
       const confirmationInput = join(home, "resume-confirmation.json");
       writeFileSync(confirmationInput, JSON.stringify(confirmation.context));
-      const confirmed = spawnSync(process.execPath, [`--import=${traceModule}`, receiver], {
-        cwd: repo,
-        env: {
-          ...process.env,
-          AGENT_AUTOLOOP_CONTEXT: confirmationInput,
-          AGENT_AUTOLOOP_RUN: String(confirmation.run),
-        },
-        encoding: "utf8",
-      });
+      const confirmationEnv = {
+        ...process.env,
+        AGENT_AUTOLOOP_CONTEXT: confirmationInput,
+        AGENT_AUTOLOOP_RUN: String(confirmation.run),
+      };
+      const runConfirmation = () =>
+        spawnSync(process.execPath, [`--import=${traceModule}`, receiver], {
+          cwd: repo,
+          env: confirmationEnv,
+          encoding: "utf8",
+        });
+      const confirmed = runConfirmation();
       assert.equal(confirmed.status, 0, confirmed.stderr);
-      const confirmationResult = resultFrom(readMessage(confirmed.stdout), {}).result;
-      assert.ok(confirmationResult, confirmed.stderr);
+      const confirmationReplay = runConfirmation();
+      assert.equal(confirmationReplay.status, 0, confirmationReplay.stderr);
+      assert.equal(confirmationReplay.stdout, confirmed.stdout, confirmationReplay.stderr);
+      const confirmationResult = resultFrom(readMessage(confirmationReplay.stdout), {}).result;
+      assert.ok(confirmationResult, confirmationReplay.stderr);
+      const confirmationKey = createHash("sha256").update(`issue-receiver-pending:${deferredTimer.key}`).digest("hex");
+      const confirmationCache = join(stateDir, "receipts", `${confirmationKey}.txt`);
+      const cachedConfirmation = readFileSync(confirmationCache, "utf8");
+      const replacement = confirmationResult.later?.[0];
+      assert.ok(replacement?.at);
+      const changedWake = JSON.stringify({
+        ...replacement,
+        at: new Date(Date.parse(replacement.at) + 1).toISOString(),
+      });
+      const cachedWake = JSON.stringify(replacement);
+      assert.ok(cachedConfirmation.includes(cachedWake));
+      writeFileSync(confirmationCache, cachedConfirmation.replace(cachedWake, changedWake));
+      const conflictingReplay = runConfirmation();
+      assert.match(conflictingReplay.stderr, /Pending dispatch timer conflicts with receipt/);
+      assert.ok(readMessage(conflictingReplay.stdout).receipt?.ask);
+      assert.equal(readMessage(conflictingReplay.stdout).receipt?.later, undefined);
+      writeFileSync(confirmationCache, cachedConfirmation);
       hub.finish(confirmation.run, confirmation.token, confirmationResult, confirmationTime);
       assert.equal(existsSync(marker), false);
       const wakeTime = Math.max(confirmationTime, Date.now());

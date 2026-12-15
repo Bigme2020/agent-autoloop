@@ -19,6 +19,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { readMessage, repairPrompt, resultFrom } from "../../../worker/contract.ts";
 import {
   alignmentEntry,
@@ -118,15 +119,30 @@ const storePending = (token: string, data: object): PendingTimer => {
   const key = `issue-pending:${token}`;
   return { key, about: key, at: new Date().toISOString(), once: true };
 };
-const withPendingTimer = (text: string) => {
+const withPendingTimer = (text: string, cached = false) => {
   if (!pendingTimers.size && !pendingOperations.length) return text;
   const parsed = readMessage(text);
   if (parsed.outcome === "failed") return text;
-  const later = [...pendingOperations, ...(Array.isArray(parsed.receipt?.later) ? parsed.receipt.later : [])];
-  const other = later.slice();
-  if (other.some((item: { key?: string }) => item.key && pendingTimers.has(item.key)))
-    throw new Error("Pending dispatch timer conflicts with receipt");
-  let timers: PendingTimer[] = [...pendingTimers.values()].map((timer) => ({ ...timer, once: true }));
+  const summary = parsed.outcome === "nothing" ? `没事可做：${parsed.summary}` : parsed.summary;
+  const later = Array.isArray(parsed.receipt?.later) ? parsed.receipt.later : [];
+  const other = [...pendingOperations, ...later];
+  const included = new Set<string>();
+  for (const item of other) {
+    const timer = pendingTimers.get(item.key);
+    if (!timer) continue;
+    if (
+      !cached ||
+      pendingOperations.includes(item) ||
+      included.has(timer.key) ||
+      !isDeepStrictEqual(item, { ...timer, once: true })
+    )
+      throw new Error("Pending dispatch timer conflicts with receipt");
+    included.add(timer.key);
+  }
+  const timers: PendingTimer[] = [...pendingTimers.values()]
+    .filter((timer) => !included.has(timer.key))
+    .map((timer) => ({ ...timer, once: true }));
+  if (!timers.length && !pendingOperations.length) return text;
   if (timers.length > 10 - other.length) {
     if (other.length >= 10) {
       if (other.length !== 10) throw new Error("Too many pending timer operations");
@@ -149,7 +165,7 @@ const withPendingTimer = (text: string) => {
           )
             throw new Error("Pending dispatch continuation changed");
         }
-        const output = `${parsed.summary}\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ...parsed.receipt, later: other }).replace(/`/g, "\\u0060")}\n\`\`\`\n`;
+        const output = `${summary}\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ...parsed.receipt, later: other }).replace(/`/g, "\\u0060")}\n\`\`\`\n`;
         if (resultFrom(readMessage(output), {}).problem) throw new Error("Invalid pending dispatch receipt");
         return output;
       }
@@ -163,7 +179,7 @@ const withPendingTimer = (text: string) => {
         key: `issue-pending-card:${token}`,
         once: true,
       };
-      const output = `${parsed.summary}\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ...parsed.receipt, ask: [...asks, ask], later: other }).replace(/`/g, "\\u0060")}\n\`\`\`\n`;
+      const output = `${summary}\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ...parsed.receipt, ask: [...asks, ask], later: other }).replace(/`/g, "\\u0060")}\n\`\`\`\n`;
       if (resultFrom(readMessage(output), {}).problem) throw new Error("Invalid pending dispatch receipt");
       return output;
     } else {
@@ -176,7 +192,7 @@ const withPendingTimer = (text: string) => {
       timers.push(relay);
     }
   }
-  const output = `${parsed.summary}\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ...parsed.receipt, later: [...other, ...timers] }).replace(/`/g, "\\u0060")}\n\`\`\`\n`;
+  const output = `${summary}\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ...parsed.receipt, later: [...other, ...timers] }).replace(/`/g, "\\u0060")}\n\`\`\`\n`;
   if (resultFrom(readMessage(output), {}).problem) throw new Error("Invalid pending dispatch receipt");
   return output;
 };
@@ -1091,7 +1107,7 @@ try {
         );
       }
     }
-    const cachedReceipt = withPendingTimer(readFileSync(receiptPath, "utf8"));
+    const cachedReceipt = withPendingTimer(readFileSync(receiptPath, "utf8"), true);
     if (pendingTimers.size) {
       // Persist directory entries created by the replay before returning its wake-up receipt.
       for (const path of [stateDir, dirname(stateDir)]) {
