@@ -44,6 +44,7 @@ import { prepareRefTransaction } from "./ref-transaction.ts";
 import { cleanupOwnedIndex } from "./index-lock.ts";
 import {
   classifyCommitInstallOperation,
+  installedIntentKeys,
   installReflogMessage,
   proveLocalCommitInstall,
 } from "./local-install-proof.ts";
@@ -920,6 +921,11 @@ try {
     }
     throw new Error("Work item no longer eligible");
   }
+  const rejectDelivered = () => {
+    const delivered = installedIntentKeys(stateDir, stoppedItem);
+    if (delivered.length && !delivered.includes(intentKey)) throw new Error("Work item already delivered");
+  };
+  rejectDelivered();
   continuationIndex = join(
     stateDir,
     "continuations",
@@ -993,6 +999,7 @@ try {
           stoppedTitle = JSON.parse(readFileSync(path, "utf8")).title;
           throw new Error("Work item no longer eligible");
         }
+        rejectDelivered();
         process.stdout.write(cachedReceipt);
       },
       true,
@@ -1030,6 +1037,7 @@ try {
     const digest = createHash("sha256").update(itemId).digest("hex");
     const currentAgreementPath = join(stateDir, `${digest}.agreement-current.json`);
     const currentAgreement = existsSync(currentAgreementPath) ? readFileSync(currentAgreementPath, "utf8") : undefined;
+    rejectDelivered();
     const replay = restoredIntentKey || existsSync(join(stateDir, "commit-intents", `${turnKey}.json`));
     if (!replay) {
       const answers = recovered.context.answers.filter(
@@ -2795,6 +2803,8 @@ try {
     // The stopped journal is repaired locally; publishing remains forbidden.
   } else if (!(error instanceof Error && error.message === "Work item no longer eligible") && confirmedStopped()) {
     process.stdout.write(withPendingTimer("工作项已停止，已有改动和会话已保留。\n"));
+  } else if (error instanceof Error && error.message === "Work item already delivered") {
+    process.stdout.write(withPendingTimer("没事可做：工作项已本地交付，新增范围请另开工作项。\n"));
   } else if (error instanceof Error && error.message === "Development agreement is no longer current") {
     process.stdout.write(withPendingTimer("旧卡片已失效，当前工作保持不变。\n"));
   } else if (error instanceof Error && error.message === "Work item no longer eligible" && stoppedPath) {

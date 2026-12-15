@@ -4190,6 +4190,7 @@ test("failed checks, changed content and lost eligibility never install a commit
         dirname(fileURLToPath(import.meta.url)),
         "../examples/recipes/issue-tracker/receive-run.ts",
       );
+      writeFileSync(itemPath, JSON.stringify(next));
       const replay = spawnSync(process.execPath, [receiver], {
         cwd: repo,
         env: { ...process.env, AGENT_AUTOLOOP_CONTEXT: context },
@@ -4205,6 +4206,61 @@ test("failed checks, changed content and lost eligibility never install a commit
         1,
       );
       assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), before);
+      const stateDir = join(repo, ".git", "issue-tracker-workspaces");
+      const digest = createHash("sha256").update(id).digest("hex");
+      const marker = join(stateDir, `${digest}.stopped.json`);
+      const saved = readFileSync(marker, "utf8");
+      const alignment = JSON.parse(readFileSync(join(stateDir, `${digest}.alignment.json`), "utf8"));
+      const current = JSON.parse(readFileSync(join(stateDir, `${digest}.development-current.json`), "utf8"));
+      writeFileSync(
+        context,
+        JSON.stringify({
+          events: [],
+          answers: [
+            {
+              about: `${current.route.reference}\nissue-route:${current.token}`,
+              title: current.route.title,
+              options: current.route.options,
+              choice: 0,
+            },
+          ],
+        }),
+      );
+      const oldCard = spawnSync(process.execPath, [receiver], {
+        cwd: repo,
+        env: { ...process.env, AGENT_AUTOLOOP_CONTEXT: context },
+        encoding: "utf8",
+      });
+      assert.equal(oldCard.status, 0, oldCard.stderr);
+      assert.match(oldCard.stdout, /已停止/);
+      assert.equal(readFileSync(marker, "utf8"), saved);
+      const command = [
+        join(dirname(receiver), "open-session.ts"),
+        configPath,
+        "/adapter",
+        stateDir,
+        id,
+        alignment.entry.session,
+        join(stateDir, "sessions"),
+      ];
+      const run = (args: string[]) => spawnSync(process.execPath, args, { cwd: worktree, encoding: "utf8" });
+      assert.notEqual(run(command).status, 0);
+      const explicit = [...command, "--resume-stopped"];
+      writeFileSync(trackerDown, "denied");
+      assert.notEqual(run(explicit).status, 0);
+      rmSync(trackerDown);
+      writeFileSync(itemPath, JSON.stringify({ ...next, ownerId: "other" }));
+      assert.notEqual(run(explicit).status, 0);
+      assert.equal(readFileSync(marker, "utf8"), saved);
+      assert.equal(readFileSync(launchLog, "utf8"), beforeLaunch);
+      writeFileSync(itemPath, JSON.stringify(next));
+      const resumed = run(explicit);
+      assert.equal(resumed.status, 0, resumed.stderr);
+      assert.equal(existsSync(marker), false);
+      assert.equal(readFileSync(launchLog, "utf8"), `${beforeLaunch}alignment\n`);
+      const resumedArgs = JSON.parse(readFileSync(piLog, "utf8").trim().split("\n").at(-1)!);
+      assert.equal(resumedArgs[resumedArgs.indexOf("--session-id") + 1], alignment.entry.session);
+      assert.equal(readFileSync(join(worktree, "file"), "utf8"), "candidate");
     }
     rmSync(checkAction);
   }
@@ -6362,6 +6418,7 @@ for (const legacy of [false, true])
         itemPath,
         JSON.stringify({
           ...next,
+          description: "material drift after local delivery",
           children: [{ ...item, id: `${id}-new-child`, rootId: id, parentId: id, type: "TASK", ownerId: null }],
         }),
       );
@@ -6369,6 +6426,7 @@ for (const legacy of [false, true])
       execFileSync("git", ["add", "file"], { cwd: worktree });
       const indexBefore = execFileSync("git", ["write-tree"], { cwd: worktree, encoding: "utf8" }).trim();
       const statusBefore = execFileSync("git", ["status", "--porcelain=v1"], { cwd: worktree, encoding: "utf8" });
+      const launches = readFileSync(launchLog, "utf8");
       await owner.answer(retry.id, { choice: 0 });
       for (let i = 0; i < 250; i++) {
         await worker.tick();
@@ -6387,6 +6445,31 @@ for (const legacy of [false, true])
         .filter((entry) => entry.data.target.id === next.id);
       assert.equal(attempts.length, 3);
       assert.deepEqual(attempts[1], attempts[2]);
+      const entry = new URL("../examples/recipes/issue-tracker/receive-run.ts", import.meta.url);
+      const context = join(home, `delivered-${id}.json`);
+      writeFileSync(
+        context,
+        JSON.stringify({
+          events: [
+            {
+              id: `redispatch-${id}`,
+              source: "issue-tracker",
+              type: "issue.ready",
+              subject: id,
+              detail: JSON.stringify({ id, excluded: [], unassigned: [] }),
+            },
+          ],
+          answers: [],
+        }),
+      );
+      const redispatch = spawnSync(process.execPath, [fileURLToPath(entry)], {
+        cwd: repo,
+        encoding: "utf8",
+        env: { ...process.env, AGENT_AUTOLOOP_CONTEXT: context },
+      });
+      assert.equal(redispatch.status, 0, redispatch.stderr);
+      assert.match(redispatch.stdout, /已本地交付/);
+      assert.equal(readFileSync(launchLog, "utf8"), launches);
       const ledger = Object.values(JSON.parse(readFileSync(join(home, "progress-ledger.json"), "utf8"))).filter(
         (entry: any) => entry.data.target.id === next.id,
       );

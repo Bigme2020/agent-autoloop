@@ -239,6 +239,18 @@ export function finishStopAttempt(
   );
 }
 
+// Called under the stop fence after the verified original session has exited successfully.
+export function archiveRecoveredStop(path: string, contents: string): void {
+  if (readFileSync(path, "utf8") !== contents) throw new Error("Stop fence changed during recovery");
+  const archive = `${path}.recovered-${randomUUID()}`;
+  durableMarker(archive, contents);
+  for (const suffix of [".cancelled", ".notified"]) {
+    if (existsSync(`${path}${suffix}`)) renameSync(`${path}${suffix}`, `${archive}${suffix}`);
+  }
+  unlinkSync(path);
+  syncDirectory(path);
+}
+
 export class StopFencePausedError extends Error {
   constructor() {
     super("Work item paused: a Git reference transaction may still be active");

@@ -50,7 +50,13 @@ export default function extension(pi: Pi) {
         writeFileSync(output, JSON.stringify({ acknowledged: true }), { mode: 0o600 });
       } else {
         try {
-          const result = await receive(input, config, tracker);
+          const result = await receive(
+            input,
+            config,
+            tracker,
+            undefined,
+            process.env.ISSUE_TRACKER_EXISTING_WORKTREE === "1",
+          );
           writeFileSync(output, JSON.stringify(result), { mode: 0o600 });
         } catch (error) {
           if (!(error instanceof IneligibleItem)) throw error;

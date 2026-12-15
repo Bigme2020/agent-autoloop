@@ -16,13 +16,17 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { lockWorkspace } from "./workspace-lock.ts";
 import { preflight, protectedWorkspace } from "./launcher-preflight.ts";
-import { stopWorkspace } from "./cmux.ts";
-import { stopFencePending, withStopFence } from "./stop-fence.ts";
+import { alignmentSession, stopWorkspace } from "./cmux.ts";
+import { archiveRecoveredStop, stopFencePath, stopFencePending, withStopFence } from "./stop-fence.ts";
+import { prepareWorkspace, workspaceStateDir } from "./workspace.ts";
+import { installedIntentKeys } from "./local-install-proof.ts";
 import { materialsChanged } from "./material-comparison.ts";
 import { verifyDesign } from "./design-evidence.ts";
 
-const [configPath, adapter, stateDir, itemId, session, sessions, phase, hash, token, window, workspace] =
-  process.argv.slice(2);
+const args = process.argv.slice(2);
+const recoverStopped = args.at(-1) === "--resume-stopped";
+if (recoverStopped) args.pop();
+const [configPath, adapter, stateDir, itemId, session, sessions, phase, hash, token, window, workspace] = args;
 if (!configPath || !adapter || !stateDir || !itemId || !session || !sessions)
   throw new Error("Missing session details");
 const config = JSON.parse(readFileSync(configPath, "utf8"));
@@ -42,16 +46,17 @@ if (
 const unlock = lockWorkspace(stateDir, `alignment:${itemId}`);
 try {
   const digest = createHash("sha256").update(itemId).digest("hex");
-  const stopped = join(stateDir, `${digest}.stopped.json`);
+  const stopped = stopFencePath(stateDir, itemId);
   const readStop = () => {
     if (!existsSync(stopped)) return undefined;
-    const value: unknown = JSON.parse(readFileSync(stopped, "utf8"));
+    const contents = readFileSync(stopped, "utf8");
+    const value: unknown = JSON.parse(contents);
     if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid stop fence");
     const saved = value as Record<string, unknown>;
     if (typeof saved.title !== "string") throw new Error("Invalid stop fence");
     if (saved.id !== undefined && saved.id !== itemId) throw new Error("Conflicting stop fence");
     if (saved.run !== undefined && !Number.isSafeInteger(saved.run)) throw new Error("Invalid stop fence");
-    return { title: saved.title, id: saved.id, pending: stopFencePending(saved) };
+    return { title: saved.title, id: saved.id, pending: stopFencePending(saved), attempt: saved.attempt, contents };
   };
   const rejectStop = (saved: NonNullable<ReturnType<typeof readStop>>) => {
     if (saved.pending) throw new Error("工作项停止请求待确认，请稍后重试。");
@@ -59,7 +64,22 @@ try {
     throw new Error("工作项已停止，已有改动和会话已保留。");
   };
   const initialStop = readStop();
-  if (initialStop) rejectStop(initialStop);
+  if (installedIntentKeys(stateDir, itemId).length) throw new Error("工作项已本地交付，新增范围请另开工作项。");
+  if (initialStop && !recoverStopped) rejectStop(initialStop);
+  if (recoverStopped) {
+    if (!initialStop || initialStop.id !== itemId || initialStop.pending || initialStop.attempt !== undefined)
+      throw new Error("缺少已确认且与工作项匹配的停止记录。");
+    if (realpathSync(stateDir) !== realpathSync(workspaceStateDir(config.repo)))
+      throw new Error("工作项状态目录不匹配。");
+    const alignment = JSON.parse(readFileSync(join(stateDir, `${digest}.alignment.json`), "utf8"));
+    if (
+      alignment.entry?.session !== alignmentSession(itemId) ||
+      (phase === undefined && session !== alignment.entry.session) ||
+      realpathSync(alignment.path) !== realpathSync(process.cwd()) ||
+      realpathSync(prepareWorkspace(config.repo, itemId, initialStop.title, true)) !== realpathSync(process.cwd())
+    )
+      throw new Error("原工作区或会话不匹配。");
+  }
   let agreementPath: string | undefined;
   let developmentSkill = config.developmentSkill;
   let previousMaterials: Parameters<typeof materialsChanged>[0] | undefined;
@@ -145,6 +165,8 @@ try {
   };
   delete env.ISSUE_TRACKER_SOURCE_KEY_FILE;
   delete env.ISSUE_TRACKER_PROGRESS_INPUT;
+  delete env.ISSUE_TRACKER_EXISTING_WORKTREE;
+  if (recoverStopped) env.ISSUE_TRACKER_EXISTING_WORKTREE = "1";
   const materialPath = join(stateDir, `${createHash("sha256").update(itemId).digest("hex")}.materials.json`);
   const dir = mkdtempSync(join(tmpdir(), "issue-manual-verify-"));
   try {
@@ -186,7 +208,8 @@ try {
     }
     const result = JSON.parse(readFileSync(output, "utf8"));
     if (result?.ineligible === true && result.item?.id === itemId && typeof result.item?.title === "string") {
-      stopWorkspace(process.env.ISSUE_TRACKER_CMUX ?? "cmux", stateDir, itemId, result.item.title, true);
+      if (!recoverStopped)
+        stopWorkspace(process.env.ISSUE_TRACKER_CMUX ?? "cmux", stateDir, itemId, result.item.title, true);
       throw new Error("工作项已停止，已有改动和会话已保留。");
     }
     if (
@@ -206,6 +229,7 @@ try {
       JSON.stringify({
         ...context,
         ...(changed ? { previousTracker: previousMaterials } : {}),
+        ...(recoverStopped && !agreementPath && context.tracker ? { previousTracker: context.tracker } : {}),
         tracker: result.materials,
       }),
       { mode: 0o600 },
@@ -214,7 +238,18 @@ try {
     if (changed) {
       if (typeof alignmentSessionId !== "string" || !alignmentSessionId) throw new Error("缺少原需求对齐会话。");
       const quote = (value: string) => `'${value.replace(/'/g, "'\\''")}'`;
-      const reopen = `cd ${quote(process.cwd())} && ${[process.execPath, process.argv[1], configPath, adapter, stateDir, itemId, alignmentSessionId, sessions].map(quote).join(" ")}`;
+      const alignmentArgs = [
+        process.execPath,
+        process.argv[1],
+        configPath,
+        adapter,
+        stateDir,
+        itemId,
+        alignmentSessionId,
+        sessions,
+      ];
+      if (recoverStopped) alignmentArgs.push("--resume-stopped");
+      const reopen = `cd ${quote(process.cwd())} && ${alignmentArgs.map(quote).join(" ")}`;
       throw new Error(`需求资料已变化，请回原会话只确认受影响的部分。打开需求对齐会话：${reopen}`);
     }
   } finally {
@@ -259,7 +294,9 @@ try {
       itemId,
       () => {
         const stopped = readStop();
-        if (stopped) return { stopped };
+        if (recoverStopped) {
+          if (!stopped || stopped.contents !== initialStop?.contents) throw new Error("核对期间停止记录有变化。");
+        } else if (stopped) return { stopped };
         return { child: spawn(config.developmentLauncher, launchArgs, launchOptions) };
       },
       true,
@@ -272,6 +309,8 @@ try {
       run.once("exit", (code) => resolve(code));
     });
     if (status !== 0) process.exitCode = status ?? 1;
+    else if (recoverStopped && initialStop)
+      withStopFence(stateDir, itemId, (path) => archiveRecoveredStop(path, initialStop.contents), true);
   } finally {
     closeSync(materialFd);
   }
