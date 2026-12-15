@@ -16,7 +16,7 @@ const object = (value: unknown): Record<string, unknown> => {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid tracker response");
   return value as Record<string, unknown>;
 };
-function workItem(value: unknown): WorkItem {
+export function parseWorkItem(value: unknown): WorkItem {
   const row = object(value);
   if (
     typeof row.id !== "string" ||
@@ -102,11 +102,11 @@ export function trackerFromEvents(events: Events): Tracker & {
         throw new Error("Invalid tracker page");
       return {
         metadata: { page: { offset: page.offset, total: page.total, nextOffset: page.nextOffset } },
-        data: { items: data.items.map(workItem), treeItems: data.treeItems.map(workItem) },
+        data: { items: data.items.map(parseWorkItem), treeItems: data.treeItems.map(parseWorkItem) },
       };
     },
     async detail(id) {
-      return { data: workItem((await call("issue_tracker_detail", { data: { target: { id } } })).data) };
+      return { data: parseWorkItem((await call("issue_tracker_detail", { data: { target: { id } } })).data) };
     },
   };
 }
