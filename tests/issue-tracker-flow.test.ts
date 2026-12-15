@@ -96,7 +96,7 @@ writeFileSync(
 );
 writeFileSync(
   pi,
-  `#!${process.execPath}\nimport {readFileSync,appendFileSync,existsSync,writeFileSync,rmSync} from 'node:fs'; import extension from ${JSON.stringify(new URL("../examples/recipes/issue-tracker/receive-extension.ts", import.meta.url).href)}; if(!process.argv.includes('rpc')) {if(!process.argv.includes('/ship-logic') && JSON.parse(readFileSync(3,'utf8')).tracker.item.description!=='requirements') process.exit(8); appendFileSync(process.env.FAKE_PI_LOG,JSON.stringify(process.argv)+'\\n'); console.log(process.argv.includes('/ship-logic') ? process.env.FAKE_DEVELOPMENT_OUTPUT ?? '需要确认开发细节\\n\\n\\x60\\x60\\x60agent-autoloop\\n{"ask":[{"title":"开发问题","text":"请选择","options":["继续","稍后"]}]}\\n\\x60\\x60\\x60' : process.env.FAKE_PI_OUTPUT ?? '范围已整理\\n\\n\\x60\\x60\\x60agent-autoloop\\n{"ask":[{"title":"请确认","text":"核对范围","options":["继续","稍后"]}]}\\n\\x60\\x60\\x60'); } else {if(existsSync(${JSON.stringify(trackerDown)})) process.exit(7); const item=JSON.parse(readFileSync(process.env.FAKE_ITEM,'utf8')); let start; extension({events:{emit(_n,r){if(r.tool==='issue_tracker_publish_activity') { appendFileSync(process.env.FAKE_PROGRESS_LOG ?? ${JSON.stringify(progressLog)},JSON.stringify(r.args)+'\\n'); const ledger=process.env.FAKE_PROGRESS_LEDGER ?? ${JSON.stringify(join(home, "progress-ledger.json"))}; const entries=existsSync(ledger)?JSON.parse(readFileSync(ledger,'utf8')):{}; entries[r.args.metadata.idempotencyKey] ??= r.args; writeFileSync(ledger,JSON.stringify(entries)); const lost=${JSON.stringify(join(home, "lose-progress"))}; if(existsSync(lost) && ((readFileSync(lost,'utf8')==='commit' && r.args.data.activity.content.startsWith('本地提交：')) || (readFileSync(lost,'utf8')==='realignment' && r.args.data.activity.content.startsWith('需求已更新')))) { rmSync(lost); r.result=Promise.resolve({ok:false,error:new Error('response lost')}); return; }} const rows=item.children ? [item,...item.children] : [item]; const offset=r.args.metadata?.page?.offset; const body=r.tool==='issue_tracker_search'?{metadata:{page:{offset,total:1,nextOffset:null}},data:{items:[item],treeItems:rows}}:{data:rows.find(row=>row.id===r.args.data.target.id)}; r.result=Promise.resolve({ok:true,result:{details:{mcpResult:{structuredContent:body}}}})}},on(_n,fn){start=fn}}); await start({}, {shutdown(){}});}`,
+  `#!${process.execPath}\nimport {readFileSync,appendFileSync,existsSync,writeFileSync,rmSync} from 'node:fs'; import extension from ${JSON.stringify(new URL("../examples/recipes/issue-tracker/receive-extension.ts", import.meta.url).href)}; if(!process.argv.includes('rpc')) {if(!process.argv.includes('/ship-logic')) {const input=JSON.parse(readFileSync(3,'utf8')); if(input.tracker.item.description!=='requirements' && input.previousTracker?.item.description!=='requirements') process.exit(8);} appendFileSync(process.env.FAKE_PI_LOG,JSON.stringify(process.argv)+'\\n'); console.log(process.argv.includes('/ship-logic') ? process.env.FAKE_DEVELOPMENT_OUTPUT ?? '需要确认开发细节\\n\\n\\x60\\x60\\x60agent-autoloop\\n{"ask":[{"title":"开发问题","text":"请选择","options":["继续","稍后"]}]}\\n\\x60\\x60\\x60' : process.env.FAKE_PI_OUTPUT ?? '范围已整理\\n\\n\\x60\\x60\\x60agent-autoloop\\n{"ask":[{"title":"请确认","text":"核对范围","options":["继续","稍后"]}]}\\n\\x60\\x60\\x60'); } else {if(existsSync(${JSON.stringify(trackerDown)})) process.exit(7); const item=JSON.parse(readFileSync(process.env.FAKE_ITEM,'utf8')); let start; extension({events:{emit(_n,r){if(r.tool==='issue_tracker_publish_activity') { appendFileSync(process.env.FAKE_PROGRESS_LOG ?? ${JSON.stringify(progressLog)},JSON.stringify(r.args)+'\\n'); const ledger=process.env.FAKE_PROGRESS_LEDGER ?? ${JSON.stringify(join(home, "progress-ledger.json"))}; const entries=existsSync(ledger)?JSON.parse(readFileSync(ledger,'utf8')):{}; entries[r.args.metadata.idempotencyKey] ??= r.args; writeFileSync(ledger,JSON.stringify(entries)); const lost=${JSON.stringify(join(home, "lose-progress"))}; if(existsSync(lost) && ((readFileSync(lost,'utf8')==='commit' && r.args.data.activity.content.startsWith('本地提交：')) || (readFileSync(lost,'utf8')==='realignment' && r.args.data.activity.content.startsWith('需求已更新')))) { rmSync(lost); r.result=Promise.resolve({ok:false,error:new Error('response lost')}); return; }} const rows=item.children ? [item,...item.children] : [item]; const offset=r.args.metadata?.page?.offset; const body=r.tool==='issue_tracker_search'?{metadata:{page:{offset,total:1,nextOffset:null}},data:{items:[item],treeItems:rows}}:{data:rows.find(row=>row.id===r.args.data.target.id)}; r.result=Promise.resolve({ok:true,result:{details:{mcpResult:{structuredContent:body}}}})}},on(_n,fn){start=fn}}); await start({}, {shutdown(){}});}`,
   { mode: 0o700 },
 );
 writeFileSync(
@@ -164,7 +164,7 @@ const rules = {
   rules: [
     {
       name: "Receive",
-      when: { source: "issue-tracker", types: ["issue.ready"] },
+      when: { source: "issue-tracker", types: ["issue.ready", "issue.resume"] },
       to: "receiver",
       cwd: repo,
       parallel: 2,
@@ -4245,72 +4245,127 @@ test("failed checks, changed content and lost eligibility never install a commit
       ];
       const run = (args: string[]) => spawnSync(process.execPath, args, { cwd: worktree, encoding: "utf8" });
       assert.notEqual(run(command).status, 0);
-      const explicit = [...command, "--resume-stopped"];
+      const challenge = run([...command, "--resume-challenge"]);
+      assert.equal(challenge.status, 0, challenge.stderr);
+      assert.match(challenge.stdout.trim(), /^[a-f0-9]{64}$/);
+      assert.equal(run([...command, "--resume-challenge"]).stdout, challenge.stdout);
       writeFileSync(`${marker}.reported`, "reported\n");
       const materialPath = join(stateDir, `${digest}.materials.json`);
       const materialBaseline = readFileSync(materialPath, "utf8");
-      writeFileSync(itemPath, JSON.stringify({ ...next, description: "changed requirements after stop" }));
-      const changed = run(explicit);
-      assert.notEqual(changed.status, 0);
+      const sourceKeyFile = join(home, "resume-source-key");
+      writeFileSync(sourceKeyFile, sourceKey, { mode: 0o600 });
+      const collector = join(dirname(receiver), "run.ts");
+      const post = async () => {
+        const posted = spawn(process.execPath, [collector, "--resume", id, challenge.stdout.trim()], {
+          cwd: home,
+          env: { PATH: process.env.PATH, ISSUE_TRACKER_HUB_URL: url, ISSUE_TRACKER_SOURCE_KEY_FILE: sourceKeyFile },
+          stdio: "pipe",
+        });
+        const stderr: Buffer[] = [];
+        posted.stderr.on("data", (chunk) => stderr.push(chunk));
+        assert.equal(
+          await new Promise((resolve) => posted.once("close", resolve)),
+          0,
+          Buffer.concat(stderr).toString(),
+        );
+      };
+      await post();
+      await post();
+      const changed = { ...next, description: "changed requirements after stop" };
+      writeFileSync(itemPath, JSON.stringify(changed));
+      const freshTitle = `恢复后重新确认 ${id}`;
+      writeFileSync(
+        alignmentOutput,
+        `重新整理范围\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-confirm", title: freshTitle, text: "范围：更新头像\n验收项：显示\n待验项：无", options: ["确认整份约定", "继续讨论"] }] })}\n\`\`\``,
+      );
+      let now = Date.now() + 10_000;
+      const attempt = (number: number) => {
+        const job = hub.claimNext("receiver", `resume-attempt-${number}`, now);
+        assert.ok(job);
+        assert.deepEqual(
+          job.context.events.map((event) => event.type),
+          ["issue.resume"],
+        );
+        const input = join(home, "resume-claim.json");
+        writeFileSync(input, JSON.stringify(job.context));
+        const receiverEnv = { ...process.env, AGENT_AUTOLOOP_CONTEXT: input, AGENT_AUTOLOOP_RUN: String(job.run) };
+        const result = spawnSync(process.execPath, [receiver], { cwd: repo, env: receiverEnv, encoding: "utf8" });
+        assert.equal(result.status, 0, result.stderr);
+        const receipt = resultFrom(readMessage(result.stdout), {});
+        assert.ok(receipt.result, result.stderr);
+        hub.finish(job.run, job.token, receipt.result, now);
+        return { ...result, receiverEnv };
+      };
+      writeFileSync(trackerDown, "denied");
+      assert.match(attempt(1).stdout, /没跑成/);
+      rmSync(trackerDown);
       assert.equal(readFileSync(materialPath, "utf8"), materialBaseline);
       assert.equal(readFileSync(marker, "utf8"), saved);
-      assert.equal(readFileSync(launchLog, "utf8"), beforeLaunch);
-      writeFileSync(trackerDown, "denied");
-      assert.notEqual(run(explicit).status, 0);
-      rmSync(trackerDown);
-      writeFileSync(itemPath, JSON.stringify({ ...next, ownerId: "other" }));
-      assert.notEqual(run(explicit).status, 0);
+      now += 301_000;
+      const failedLauncher = join(home, "resume-failed-launcher");
+      writeFileSync(failedLauncher, `#!/bin/sh\nif [ "$1" = preflight ]; then exec '${launcher}' "$@"; fi\nexit 6\n`, {
+        mode: 0o700,
+      });
+      writeFileSync(configPath, JSON.stringify({ ...config, developmentLauncher: failedLauncher }));
+      assert.match(attempt(2).stdout, /没跑成/);
+      writeFileSync(configPath, JSON.stringify(config));
       assert.equal(readFileSync(marker, "utf8"), saved);
       assert.equal(readFileSync(launchLog, "utf8"), beforeLaunch);
-      writeFileSync(itemPath, JSON.stringify(next));
-      const parkedLauncher = join(home, "parked-launcher");
-      const parked = join(home, "parked");
-      const parkedDone = join(home, "parked-done");
-      writeFileSync(
-        parkedLauncher,
-        `#!/bin/sh\nif [ "$1" = preflight ]; then exec '${launcher}' "$@"; fi\n: > '${parked}'\nwhile [ -e '${parked}' ]; do sleep 0.1; done\n: > '${parkedDone}'\nexit 6\n`,
-        { mode: 0o700 },
-      );
-      writeFileSync(configPath, JSON.stringify({ ...config, developmentLauncher: parkedLauncher }));
-      const opener = spawn(process.execPath, explicit, { cwd: worktree, stdio: "ignore" });
-      try {
-        for (let i = 0; i < 150 && !existsSync(parked); i++) await new Promise((r) => setTimeout(r, 20));
-        assert.ok(existsSync(parked));
-        const exited = new Promise((resolve) => opener.once("exit", resolve));
-        opener.kill("SIGKILL");
-        await exited;
-        writeFileSync(configPath, JSON.stringify(config));
-        assert.notEqual(run(explicit).status, 0, "a surviving launcher still owns admission");
-        assert.equal(readFileSync(marker, "utf8"), saved);
-      } finally {
-        rmSync(parked, { force: true });
-        writeFileSync(configPath, JSON.stringify(config));
+      now += 601_000;
+      const resumed = attempt(3);
+      assert.match(resumed.stdout, new RegExp(freshTitle), resumed.stderr);
+      assert.equal(readFileSync(marker, "utf8"), saved);
+      assert.equal(readFileSync(launchLog, "utf8"), `${beforeLaunch}alignment\n`);
+      const duplicate = spawnSync(process.execPath, [receiver], {
+        cwd: repo,
+        env: resumed.receiverEnv,
+        encoding: "utf8",
+      });
+      assert.equal(duplicate.stdout, resumed.stdout, duplicate.stderr);
+      assert.equal(readFileSync(launchLog, "utf8"), `${beforeLaunch}alignment\n`);
+      const resumedArgs = JSON.parse(readFileSync(piLog, "utf8").trim().split("\n").at(-1)!);
+      assert.equal(resumedArgs[resumedArgs.indexOf("--session-id") + 1], alignment.entry.session);
+      assert.deepEqual(JSON.parse(readFileSync(join(stateDir, `${digest}.alignment.json`), "utf8")), alignment);
+      assert.equal(readFileSync(join(worktree, "file"), "utf8"), "candidate");
+      const freshCard = (await owner.state()).cards.find((entry: { title: string }) => entry.title === freshTitle);
+      assert.ok(freshCard);
+      const confirm = await chooseDesign(freshCard);
+      assert.equal(readFileSync(marker, "utf8"), saved);
+      writeFileSync(developmentOutput, "没事可做：保留改动");
+      await owner.answer(confirm.id, { choice: 0 });
+      for (let i = 0; i < 150 && existsSync(marker); i++) {
+        await worker.tick();
+        await new Promise((resolve) => setTimeout(resolve, 20));
       }
-      for (let i = 0; i < 150 && !existsSync(parkedDone); i++) await new Promise((r) => setTimeout(r, 20));
-      assert.ok(existsSync(parkedDone));
-      let resumed = run(explicit);
-      for (let i = 0; i < 10 && /database is locked/.test(resumed.stderr); i++) {
-        await new Promise((r) => setTimeout(r, 20));
-        resumed = run(explicit);
-      }
-      assert.equal(resumed.status, 0, resumed.stderr);
       assert.equal(existsSync(marker), false);
       assert.equal(existsSync(`${marker}.reported`), false);
       assert.equal(existsSync(`${marker}.notified`), false);
       assert.equal(existsSync(`${marker}.cancelled`), false);
-      assert.equal(readFileSync(launchLog, "utf8"), `${beforeLaunch}alignment\n`);
-      const resumedArgs = JSON.parse(readFileSync(piLog, "utf8").trim().split("\n").at(-1)!);
-      assert.equal(resumedArgs[resumedArgs.indexOf("--session-id") + 1], alignment.entry.session);
-      assert.equal(readFileSync(join(worktree, "file"), "utf8"), "candidate");
-      writeFileSync(itemPath, JSON.stringify({ ...next, ownerId: "other" }));
+      for (let i = 0; i < 150 && worker.entries().length; i++) {
+        await worker.tick();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      const afterConfirmation = readFileSync(launchLog, "utf8");
+      const obsolete = spawnSync(process.execPath, [receiver], {
+        cwd: repo,
+        env: { ...process.env, AGENT_AUTOLOOP_CONTEXT: context },
+        encoding: "utf8",
+      });
+      assert.match(obsolete.stdout, /旧卡片已失效/);
+      assert.equal(readFileSync(launchLog, "utf8"), afterConfirmation);
+      writeFileSync(itemPath, JSON.stringify({ ...changed, ownerId: "other" }));
       assert.notEqual(run(command).status, 0);
       assert.ok(existsSync(marker));
-      assert.equal(
-        JSON.parse(readFileSync(cmuxState, "utf8")).calls.filter(
-          (args: string[]) => args.includes("notify") && args.some((arg) => arg.includes("已停止")),
-        ).length,
-        2,
-      );
+      const nextChallenge = run([...command, "--resume-challenge"]);
+      assert.equal(nextChallenge.status, 0, nextChallenge.stderr);
+      assert.notEqual(nextChallenge.stdout, challenge.stdout);
+      const oldRequest = spawnSync(process.execPath, [receiver], {
+        cwd: repo,
+        env: { ...resumed.receiverEnv, AGENT_AUTOLOOP_RUN: undefined },
+        encoding: "utf8",
+      });
+      assert.match(oldRequest.stdout, /恢复请求已过期/);
+      assert.equal(readFileSync(launchLog, "utf8"), afterConfirmation);
     }
     rmSync(checkAction);
   }

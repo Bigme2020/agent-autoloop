@@ -6,13 +6,32 @@ import { fileURLToPath } from "node:url";
 import { readMessage } from "../../../worker/contract.ts";
 import { lockState } from "./lock.ts";
 import { publishPending } from "./publish.ts";
+import { hubClient } from "../../../protocol/client.ts";
+import { resumeEventId, resumeSubject, validChallenge } from "./stopped-resume.ts";
 
 const keyFile = process.env.ISSUE_TRACKER_SOURCE_KEY_FILE;
 const url = process.env.ISSUE_TRACKER_HUB_URL;
 const adapter = process.env.ISSUE_TRACKER_ADAPTER_EXTENSION;
-if (!keyFile || !url || !adapter) throw new Error("Missing trusted issue tracker source configuration");
+if (!keyFile || !url) throw new Error("Missing trusted issue tracker source configuration");
 const key = readFileSync(keyFile, "utf8").trim();
 if (!key) throw new Error("Missing issue tracker source key");
+if (process.argv.length > 2) {
+  const [command, id, challenge] = process.argv.slice(2);
+  if (process.argv.length !== 5 || command !== "--resume" || !id || !validChallenge(challenge))
+    throw new Error("用法：node run.ts --resume 工作项编号 恢复码");
+  const response = await hubClient(url, key).event({
+    id: resumeEventId(id, challenge),
+    type: "issue.resume",
+    subject: resumeSubject(id),
+    summary: "开发者请求恢复已停止的工作项",
+    detail: JSON.stringify({ id, challenge }),
+  });
+  if (!Array.isArray(response.routed) || !response.routed.length)
+    throw new Error("恢复请求没有匹配接收规则，请检查中台规则。");
+  process.stdout.write("恢复请求已登记。\n");
+  process.exit(0);
+}
+if (!adapter) throw new Error("Missing trusted issue tracker adapter configuration");
 const environment = { ...process.env };
 delete environment.ISSUE_TRACKER_SOURCE_KEY_FILE;
 const unlock = lockState("issue-tracker-state.json");

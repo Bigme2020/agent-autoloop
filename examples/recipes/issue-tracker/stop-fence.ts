@@ -97,7 +97,7 @@ function syncDirectory(target: string): void {
   }
 }
 
-function durableMarker(target: string, marker: object | string): void {
+export function durableMarker(target: string, marker: object | string): void {
   const temporary = `${target}.${process.pid}.${randomUUID()}.tmp`;
   const fd = openSync(temporary, "wx", 0o600);
   try {
@@ -248,7 +248,7 @@ export function archiveRecoveredStop(stateDirectory: string, itemId: string, pat
     if (readFileSync(path, "utf8") !== contents) throw new Error("Stop fence changed during recovery");
     const archive = `${path}.recovered-${randomUUID()}`;
     durableMarker(archive, contents);
-    for (const suffix of [".cancelled", ".notified", ".reported"]) {
+    for (const suffix of [".cancelled", ".notified", ".reported", ".resume"]) {
       if (existsSync(`${path}${suffix}`)) renameSync(`${path}${suffix}`, `${archive}${suffix}`);
     }
     unlinkSync(path);

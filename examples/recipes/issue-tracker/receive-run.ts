@@ -29,10 +29,20 @@ import {
   stopWorkspace,
 } from "./cmux.ts";
 import { resumeDispatch } from "./resume.ts";
-import { workspaceStateDir } from "./workspace.ts";
+import { prepareWorkspace, workspaceStateDir } from "./workspace.ts";
+import {
+  resumeEventId,
+  resumeGeneration,
+  resumeGenerationPath,
+  resumeSubject,
+  stoppedResume,
+  validChallenge,
+} from "./stopped-resume.ts";
 import { lockWorkspace } from "./workspace-lock.ts";
 import {
+  archiveRecoveredStop,
   clearStopFenceRef,
+  durableMarker,
   readStopFencePending,
   registerStopFenceRef,
   StopFencePausedError,
@@ -173,6 +183,7 @@ const withPendingTimer = (text: string) => {
   return output;
 };
 let continuation: { answers: unknown[]; reference: string; stateDir: string; intentKey?: string } | undefined;
+let resumeRetry = false;
 const cmux = process.env.ISSUE_TRACKER_CMUX ?? "cmux";
 try {
   const output = join(dir, "result.json");
@@ -592,6 +603,31 @@ try {
     }
     return alignmentSession(`development:${itemId}:${hash}`);
   };
+  const resumeEvents = original.events.filter(
+    (event: { source?: unknown; type?: unknown }) => event.source === "issue-tracker" && event.type === "issue.resume",
+  );
+  let explicitResume: ReturnType<typeof stoppedResume>;
+  for (const event of resumeEvents) {
+    let request;
+    try {
+      request = JSON.parse(event.detail);
+    } catch {
+      continue;
+    }
+    if (
+      typeof request?.id === "string" &&
+      validChallenge(request.challenge) &&
+      event.subject === resumeSubject(request.id) &&
+      event.id === resumeEventId(request.id, request.challenge)
+    ) {
+      const binding = stoppedResume(stateDir, request.id);
+      if (binding?.challenge === request.challenge) {
+        explicitResume = binding;
+        resumeRetry = true;
+        break;
+      }
+    }
+  }
   const routeFor = (
     answer: { about?: unknown; title?: unknown; options?: unknown; choice?: unknown },
     itemId: string,
@@ -606,6 +642,7 @@ try {
     if (
       route.reference !== match[1] ||
       route.itemId !== itemId ||
+      (!includeDiscussion && route.generation !== resumeGeneration(stateDir, itemId)) ||
       typeof route.hash !== "string" ||
       !/^[a-f0-9]{64}$/.test(route.hash) ||
       (route.session !== developmentSessionFor(itemId, route.hash) &&
@@ -620,6 +657,7 @@ try {
             (!route.binding && route.frontendSkill && answer.choice === 1) ||
             (includeDiscussion && answer.choice === 1))) ||
         route.kind === "development" ||
+        (route.kind === "realign" && includeDiscussion && Number.isSafeInteger(answer.choice)) ||
         (route.kind === "screenshot" && (answer.choice === 0 || answer.choice === 1))
       )
     )
@@ -731,6 +769,18 @@ try {
       };
     }
   }
+  if (
+    resumeEvents.length &&
+    !explicitResume &&
+    !recoveryContext.events.some(trackerDispatch) &&
+    !recoveryContext.answers.length
+  )
+    throw new Error("Resume request expired");
+  if (explicitResume && !earlyIntent) {
+    for (const event of recoveryContext.events.filter(trackerDispatch)) deferDispatch(event);
+    const saved = resumeDispatch({ events: [], answers: [{ about: explicitResume.reference }] }, dispatchDir);
+    recoveryContext = { ...recoveryContext, events: saved.context.events, answers: [] };
+  }
   const recovered = resumeDispatch(recoveryContext, dispatchDir);
   if (earlyIntent && recovered.reference !== earlyIntent.reference) throw new Error("Commit intent route changed");
   reference = recovered.reference;
@@ -831,7 +881,23 @@ try {
       true,
     );
   }
+  let resuming: ReturnType<typeof stoppedResume>;
   if (existsSync(stoppedPath)) {
+    const binding = stoppedResume(stateDir, stoppedItem);
+    if (
+      !earlyIntent &&
+      binding?.reference === reference &&
+      (explicitResume?.challenge === binding.challenge ||
+        (resumeGeneration(stateDir, stoppedItem) === binding.challenge &&
+          recovered.context.answers.some(
+            (answer: { about?: unknown }) => routeFor(answer, stoppedItem, true)?.generation === binding.challenge,
+          )))
+    ) {
+      resuming = binding;
+      resumeRetry = true;
+    }
+  }
+  if (existsSync(stoppedPath) && !resuming) {
     const saved = JSON.parse(readFileSync(stoppedPath, "utf8"));
     if (!saved || typeof saved !== "object" || saved.id !== stoppedItem || typeof saved.title !== "string")
       throw new Error("Invalid stop fence");
@@ -995,7 +1061,7 @@ try {
       stateDir,
       stoppedItem,
       (path) => {
-        if (existsSync(path)) {
+        if (existsSync(path) && !resuming) {
           stoppedTitle = JSON.parse(readFileSync(path, "utf8")).title;
           throw new Error("Work item no longer eligible");
         }
@@ -1031,13 +1097,25 @@ try {
     const itemId: string = detail.id;
     unlock = lockWorkspace(stateDir, `alignment:${itemId}`);
     if (existsSync(stoppedPath)) {
-      stoppedTitle = JSON.parse(readFileSync(stoppedPath, "utf8")).title;
-      throw new Error("Work item no longer eligible");
-    }
+      if (resuming && stoppedResume(stateDir, itemId)?.challenge !== resuming.challenge)
+        throw new Error("Stop fence changed during recovery");
+      if (!resuming) {
+        stoppedTitle = JSON.parse(readFileSync(stoppedPath, "utf8")).title;
+        throw new Error("Work item no longer eligible");
+      }
+    } else if (resuming) throw new Error("Stop fence changed during recovery");
     const digest = createHash("sha256").update(itemId).digest("hex");
     const currentAgreementPath = join(stateDir, `${digest}.agreement-current.json`);
     const currentAgreement = existsSync(currentAgreementPath) ? readFileSync(currentAgreementPath, "utf8") : undefined;
     rejectDelivered();
+    const generation = resuming?.challenge ?? resumeGeneration(stateDir, itemId);
+    if (explicitResume && resuming && resumeGeneration(stateDir, itemId) === generation) {
+      const prior = join(stateDir, `${digest}.resume-receipt`);
+      if (existsSync(prior)) {
+        const saved = JSON.parse(readFileSync(prior, "utf8"));
+        if (saved.generation === generation) throw new Error("Resume request already handled");
+      }
+    }
     const replay = restoredIntentKey || existsSync(join(stateDir, "commit-intents", `${turnKey}.json`));
     if (!replay) {
       const answers = recovered.context.answers.filter(
@@ -1048,6 +1126,7 @@ try {
           const route = routeFor(answer, itemId, true);
           if (!route) return true;
           return !(
+            route.generation !== generation ||
             ((route.kind === "development" || route.kind === "screenshot") &&
               currentAgreement &&
               currentAgreement !== route.hash) ||
@@ -1134,6 +1213,8 @@ try {
     };
     delete env.ISSUE_TRACKER_SOURCE_KEY_FILE;
     delete env.ISSUE_TRACKER_PROGRESS_INPUT;
+    delete env.ISSUE_TRACKER_EXISTING_WORKTREE;
+    if (resuming) env.ISSUE_TRACKER_EXISTING_WORKTREE = "1";
     const pi = process.env.ISSUE_TRACKER_PI ?? "pi";
     const verify = (extraEnv: NodeJS.ProcessEnv = {}) =>
       spawnSync(
@@ -1251,14 +1332,28 @@ try {
     const protectedPaths = protectedWorkspace(result.path, stateDir);
     mkdirSync(sessions, { recursive: true, mode: 0o700 });
     openCommand = commandFor(result.path);
-    const entry = alignmentEntry({
-      command: cmux,
-      stateDir,
-      itemId: result.item.id,
-      title: result.item.title,
-      cwd: result.path,
-      openCommand,
-    });
+    const existingAlignment = resuming && JSON.parse(readFileSync(sessionState, "utf8"));
+    if (
+      resuming &&
+      (!existingAlignment ||
+        existingAlignment.entry?.session !== session ||
+        ![existingAlignment.entry.window, existingAlignment.entry.workspace, existingAlignment.entry.surface].every(
+          (part) => typeof part === "string" && part.length,
+        ) ||
+        realpathSync(existingAlignment.path) !== realpathSync(result.path) ||
+        realpathSync(prepareWorkspace(config.repo, itemId, result.item.title, true)) !== realpathSync(result.path))
+    )
+      throw new Error("Original alignment session or workspace changed");
+    const entry = existingAlignment
+      ? existingAlignment.entry
+      : alignmentEntry({
+          command: cmux,
+          stateDir,
+          itemId: result.item.id,
+          title: result.item.title,
+          cwd: result.path,
+          openCommand,
+        });
     cmuxEntry = entry;
     const sessionTemp = `${sessionState}.${process.pid}.tmp`;
     writeFileSync(sessionTemp, JSON.stringify({ path: result.path, entry }), { mode: 0o600 });
@@ -1276,7 +1371,17 @@ try {
             : {}),
         })),
     };
-    writeFileSync(materialTemp, JSON.stringify({ ...materialContext, tracker: result.materials }), { mode: 0o600 });
+    const baseline = resuming && existsSync(materialPath) ? JSON.parse(readFileSync(materialPath, "utf8")) : undefined;
+    const previousTracker = baseline?.previousTracker ?? baseline?.tracker;
+    writeFileSync(
+      materialTemp,
+      JSON.stringify({
+        ...materialContext,
+        ...(previousTracker ? { previousTracker } : {}),
+        tracker: result.materials,
+      }),
+      { mode: 0o600 },
+    );
     renameSync(materialTemp, materialPath);
     mkdirSync(agreementDir, { recursive: true, mode: 0o700 });
     const routesDir = join(stateDir, "agreement-routes");
@@ -1294,6 +1399,7 @@ try {
         join(routesDir, `${token}.json`),
         JSON.stringify({
           kind,
+          ...(generation ? { generation } : {}),
           hash,
           reference,
           itemId,
@@ -1373,6 +1479,20 @@ try {
       result.path,
       protectedPaths,
     );
+    if (resuming) {
+      const binding = resuming;
+      withStopFence(
+        stateDir,
+        itemId,
+        (path) => {
+          if (stoppedResume(stateDir, itemId)?.challenge !== binding.challenge)
+            throw new Error("Stop fence changed during recovery");
+          if (installedIntentKeys(stateDir, itemId).length) throw new Error("Work item already delivered");
+          durableMarker(resumeGenerationPath(stateDir, itemId), binding.challenge);
+        },
+        true,
+      );
+    }
     if (restoredIntentKey && !route) throw new Error("Missing commit intent agreement");
     if (route?.kind === "design") {
       const answer = recovered.context.answers.find(
@@ -1486,6 +1606,23 @@ try {
         if (JSON.stringify(agreement.design) !== JSON.stringify(selected.design))
           throw new Error("Invalid design evidence");
         verifyDesign(config, itemId, selected.design);
+      }
+      if (resuming) {
+        const binding = resuming;
+        if (route.kind !== "agreement" || route.generation !== binding.challenge || !route.binding)
+          throw new Error("Fresh complete agreement required");
+        withStopFence(
+          stateDir,
+          itemId,
+          (path) => {
+            if (stoppedResume(stateDir, itemId)?.challenge !== binding.challenge)
+              throw new Error("Stop fence changed during confirmation");
+            durableMarker(currentAgreementPath, route.hash);
+            archiveRecoveredStop(stateDir, itemId, path, binding.contents);
+            resumeRetry = false;
+          },
+          true,
+        );
       }
       if (!restoredIntentKey && !existsSync(join(stateDir, "commit-intents", `${turnKey}.json`))) {
         if (route.kind === "agreement" || !currentAgreement) {
@@ -2736,7 +2873,14 @@ try {
                       : `${[...entry.text].slice(0, 3800).join("")}\n请到需求对齐标签页查看打开命令。`,
                 }
               : {}),
-            about: `${reference}\n核对资料后继续需求对齐。`,
+            about: resuming
+              ? issueRoute(
+                  "realign",
+                  createHash("sha256").update(JSON.stringify(entry)).digest("hex"),
+                  entry.title,
+                  entry.options,
+                )
+              : `${reference}\n核对资料后继续需求对齐。`,
           };
         });
         const finalReceipt = withPendingTimer(
@@ -2791,12 +2935,20 @@ try {
             );
           }
         }
+        if (explicitResume && resuming) durableMarker(join(stateDir, `${digest}.resume-receipt`), { generation });
         process.stdout.write(finalReceipt);
       }
     }
   }
 } catch (error) {
-  if (error instanceof StopFencePausedError) {
+  if (error instanceof Error && error.message === "Resume request expired") {
+    process.stdout.write(withPendingTimer("没事可做：恢复请求已过期。\n"));
+  } else if (error instanceof Error && error.message === "Resume request already handled") {
+    process.stdout.write("没事可做：本次恢复请求已处理。\n");
+  } else if (resumeRetry && !(error instanceof Error && error.message === "Work item already delivered")) {
+    process.stderr.write(`issue receiver: ${error instanceof Error ? error.message : "resume failed"}\n`);
+    process.stdout.write("没跑成：恢复核对或原会话启动失败，工作项保持停止。\n");
+  } else if (error instanceof StopFencePausedError) {
     process.stderr.write("issue receiver: Git reference transaction is still active; paused\n");
     process.exitCode = 1;
   } else if (error instanceof Error && error.message === "Stopped commit index repaired") {
