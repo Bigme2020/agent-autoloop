@@ -2495,9 +2495,10 @@ test("hub dispatch, answer and revalidation resume the same alignment session", 
 
 test("a material conflict pauses in A until the whole ruled agreement is explicitly confirmed", async () => {
   const id = "CONFLICT-1";
-  const next = { ...item, id, rootId: id };
+  const next = { ...item, id, rootId: id, description: "PRD 原要求：显示所有头像。" };
   const priorConfig = readFileSync(configPath);
   const priorPi = readFileSync(pi, "utf8");
+  const conflictPi = priorPi.replace("!=='requirements'", `!==${JSON.stringify(next.description)}`);
   const priorAgreement = existsSync(join(home, "agreement.json"))
     ? readFileSync(join(home, "agreement.json"))
     : undefined;
@@ -2542,7 +2543,7 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
     rmSync(developmentRefAction, { force: true });
     writeFileSync(
       pi,
-      priorPi.replaceAll(
+      conflictPi.replaceAll(
         "process.argv.includes('/ship-logic')",
         "(process.argv.includes('/ship-logic') || process.argv.includes('/ship-frontend'))",
       ),
@@ -2665,7 +2666,7 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
         {
           key: "issue-confirm",
           title: "确认裁定后的需求",
-          text: "范围：头像预览\n验收项：按工单确认头像要求，并按设计稿限制范围\n待验项：无",
+          text: "范围：头像预览\n验收项：在头像预览中显示所有头像\n待验项：无",
           options: ["确认整份约定", "继续讨论"],
         },
       ],
@@ -2708,7 +2709,7 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
     assert.match(repeatedAcceptance?.about, /\nissue-material-conflict:acceptance\n[0-9a-f]{32}$/);
     assert.equal(repeatedAcceptance.once, true);
     assert.notEqual(repeatedAcceptance.about, initialAcceptance.about);
-    await owner.answer(repeatedConflict.id, { choice: 0 });
+    await owner.answer(repeatedConflict.id, { choice: 1 });
     writeFileSync(alignmentOutput, agreementOutput);
     for (let i = 0; i < 150; i++) {
       await worker.tick();
@@ -2732,6 +2733,8 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
     );
     assert.equal(savedRuling?.card, repeatedConflict.id);
     assert.equal(savedRuling?.snapshot, initialAcceptance.snapshot);
+    assert.equal(savedRuling?.comparison, conflict.ask[0].text);
+    assert.equal(savedRuling?.choice, "按 PRD");
     await owner.answer(scopeConflict.id, { choice: 0 });
     const rejectedDraft = async (inputCard?: number) => {
       const previousCards = new Set((await owner.state()).cards.map((card: { id: number }) => card.id));
@@ -2774,10 +2777,10 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
     assert.ok(shortening);
-    writeFileSync(alignmentOutput, agreementOutput);
+    writeFileSync(alignmentOutput, agreementOutput.replace("待验项：无", `待验项：${"真机验证".repeat(980)}`));
     writeFileSync(
       pi,
-      priorPi
+      conflictPi
         .replaceAll(
           "process.argv.includes('/ship-logic')",
           "(process.argv.includes('/ship-logic') || process.argv.includes('/ship-frontend'))",
@@ -2786,6 +2789,7 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
           "if(!process.argv.includes('rpc'))",
           `if(process.argv.includes('--no-session') && process.argv.includes('-p')) {
           const input = JSON.parse(readFileSync(3, 'utf8'));
+          if (input.prd?.text !== 'PRD 原要求：显示所有头像。' || !input.rulings[0].comparison.includes('PRD 要求显示所有头像')) process.exit(20);
           if (!input.draft.includes('头像预览') || input.rulings.length !== 2) process.exit(19);
           console.log(input.digest);
           process.exit(0);
@@ -2803,8 +2807,11 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
     assert.ok(agreement);
-    assert.match(agreement.text, /工单、PRD 和设计稿的验收要求不一致：按工单/);
-    assert.match(agreement.text, /工单和设计稿的范围不一致：只做头像预览/);
+    const fullProposalPath = agreement.text.match(/完整约定文件：([^\n]+)/)?.[1];
+    assert.ok(fullProposalPath);
+    const fullProposal = readFileSync(fullProposalPath, "utf8");
+    assert.match(fullProposal, /工单、PRD 和设计稿的验收要求不一致：按 PRD/);
+    assert.match(fullProposal, /工单和设计稿的范围不一致：只做头像预览/);
     assert.deepEqual(agreement.options, ["有设计稿", "没有设计稿", "继续讨论"]);
     const materials = JSON.parse(
       readFileSync(join(repo, ".git", "issue-tracker-workspaces", `${digest}.materials.json`), "utf8"),
@@ -2812,7 +2819,7 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
     assert.equal(materials.tracker.item.titleDocumentUrl, next.titleDocumentUrl);
     const alignmentLaunches = Array<string>(10).fill("alignment");
     assert.deepEqual(readFileSync(launchLog, "utf8").trim().split("\n"), alignmentLaunches);
-    await owner.answer(agreement.id, { choice: 0 });
+    await owner.answer(agreement.id, { choice: 1 });
     let confirmation;
     for (let i = 0; i < 150; i++) {
       await worker.tick();
@@ -2823,9 +2830,10 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
     assert.ok(confirmation);
-    assert.deepEqual(confirmation.options, ["确认前端设计开发", "继续讨论"]);
-    assert.match(confirmation.text, /design:\/\/CONFLICT-1/);
-    assert.match(confirmation.text, /fixture-revision/);
+    assert.deepEqual(confirmation.options, ["确认逻辑开发", "继续讨论"]);
+    const fullConfirmationPath = confirmation.text.match(/完整约定文件：([^\n]+)/)?.[1];
+    assert.ok(fullConfirmationPath);
+    assert.equal(readFileSync(fullConfirmationPath, "utf8"), fullProposal);
     assert.deepEqual(readFileSync(launchLog, "utf8").trim().split("\n"), alignmentLaunches);
     const staleAgreementPath = join(repo, ".git", "issue-tracker-workspaces", `${digest}.agreement-current.json`);
     const agreementBeforeStaleAnswer = existsSync(staleAgreementPath)
@@ -2850,11 +2858,41 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
     }
     const launches = readFileSync(launchLog, "utf8").trim().split("\n");
     assert.deepEqual(launches, [...alignmentLaunches, "development"]);
-    assert.equal(JSON.parse(readFileSync(join(home, "agreement.json"), "utf8")).text, agreement.text);
+    assert.equal(JSON.parse(readFileSync(join(home, "agreement.json"), "utf8")).text, fullProposal.trimEnd());
     assert.ok(existsSync(join(repo, ".git", "issue-tracker-workspaces", "agreements")));
     const updatedConfig = JSON.parse(readFileSync(configPath, "utf8"));
     updatedConfig.designVerifier[2] = "process.stdout.write('changed-revision')";
     writeFileSync(configPath, JSON.stringify(updatedConfig));
+    const stateDir = join(repo, ".git", "issue-tracker-workspaces");
+    const active = JSON.parse(readFileSync(join(stateDir, `${digest}.development-current.json`), "utf8"));
+    const savedAlignment = JSON.parse(readFileSync(join(stateDir, `${digest}.alignment.json`), "utf8"));
+    const reopen = spawnSync(
+      process.execPath,
+      [
+        fileURLToPath(new URL("../examples/recipes/issue-tracker/open-session.ts", import.meta.url)),
+        configPath,
+        "/fake/adapter",
+        stateDir,
+        id,
+        active.entry.session,
+        updatedConfig.alignmentSessionDir,
+        "development",
+        active.route.hash,
+        active.token,
+        active.entry.window,
+        active.entry.workspace,
+      ],
+      { cwd: savedAlignment.path, encoding: "utf8" },
+    );
+    assert.notEqual(reopen.status, 0);
+    assert.match(reopen.stderr, /需求资料已变化/);
+    assert.equal(
+      readFileSync(launchLog, "utf8")
+        .trim()
+        .split("\n")
+        .filter((line) => line === "development").length,
+      1,
+    );
     const beforeDrift = new Set((await owner.state()).cards.map((card: { id: number }) => card.id));
     // Simulate the resumed Pi repeating its previous draft from session history.
     await source.event({
@@ -3681,6 +3719,10 @@ async function screenshotRecovery(
       if (installState === "installed-writeback" || installState === "installed-staged-writeback") {
         localGit("read-tree", commit);
         writeFileSync(revisionFile, "fixture-revision-2");
+        if (installState === "installed-writeback") {
+          const updatedItem = JSON.parse(readFileSync(itemPath, "utf8"));
+          writeFileSync(itemPath, JSON.stringify({ ...updatedItem, description: "安装后新增的实质需求" }));
+        }
         const installedIndex = localGit("write-tree");
         const installedRef = localGit("rev-parse", "HEAD");
         const installedObjects = localGit(

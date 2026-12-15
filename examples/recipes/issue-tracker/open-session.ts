@@ -18,6 +18,7 @@ import { lockWorkspace } from "./workspace-lock.ts";
 import { preflight, protectedWorkspace } from "./launcher-preflight.ts";
 import { stopWorkspace } from "./cmux.ts";
 import { stopFencePending, withStopFence } from "./stop-fence.ts";
+import { conflictAgreementCurrent, conflictEvidence } from "./conflict-freshness.ts";
 import { materialsChanged } from "./material-comparison.ts";
 import { verifyDesign } from "./design-evidence.ts";
 
@@ -64,6 +65,7 @@ try {
   let developmentSkill = config.developmentSkill;
   let previousMaterials: Parameters<typeof materialsChanged>[0] | undefined;
   let agreementText: string | undefined;
+  let conflictCurrent: ((materials: unknown) => boolean) | undefined;
   let alignmentSessionId: string | undefined;
   if (phase !== undefined) {
     if (
@@ -103,6 +105,14 @@ try {
     )
       throw new Error("Development route changed");
     previousMaterials = route.materials;
+    conflictCurrent = (materials) =>
+      conflictAgreementCurrent(
+        itemId,
+        stateDir,
+        route,
+        agreement,
+        () => conflictEvidence(config, itemId, materials).snapshot,
+      );
     if (agreement.materialSnapshot !== undefined) agreementText = agreement.text;
     alignmentSessionId = alignment.entry?.session;
     const bindingPath = join(stateDir, "agreements", `${digest}.${hash}.binding.json`);
@@ -199,7 +209,10 @@ try {
       throw new Error("新增子项可能已独立派发，请先协调范围后继续。");
     const context = JSON.parse(readFileSync(materialPath, "utf8"));
     const changed =
-      agreementPath && (!previousMaterials || materialsChanged(previousMaterials, result.materials, agreementText));
+      agreementPath &&
+      (!previousMaterials ||
+        materialsChanged(previousMaterials, result.materials, agreementText) ||
+        !conflictCurrent?.(result.materials));
     const temp = `${materialPath}.${process.pid}.tmp`;
     writeFileSync(
       temp,
