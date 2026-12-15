@@ -1,5 +1,5 @@
 // Failure modes: a retained rewind's old object ID is missed; a split found at the final eligibility check or during recovery strands an uninstalled intent; a confirmed out-of-scope child's document blocks the parent.
-// Failure modes: operator reconciliation leaves a partial install permanently blocked or loses evidence; a design revision changes at the final pre-write check and leaves an intent that blocks realignment; a reopened unassigned terminal child allows partially installed commit recovery to alter the index or publish before scope is resolved; accepted parent scope changes are blocked before realignment or start duplicate child work; a snapshot-less frontend intent with stale screenshot evidence launches B, issues a new screenshot route, or completes a partially installed commit without approved material provenance; confirmed eligibility loss is mistaken for an access outage or replayed into new work; frontend selection can be forged or lost, or commit activity can bypass screenshot approval and actual installation; Git objects, refs or the real index are not hardened before the installed checkpoint; staged edits after an installed commit's lost writeback response are overwritten or block recovery; mixed and repeated wake-ups duplicate work or suppress unrelated questions; a completed claim loses wrapped pending timers; a pending bundle becomes unreachable after its claiming run expires while a late result remains valid; an old development answer restarts work after a newer agreement was accepted; distinct dispatches for one item lose recovery cards during an outage; a successful checked development result is rerun after a tracker outage; a failed development result is cached across hub retries; a cached receipt loses inputs merged into the same run; a claimed job loses its session or pending answers across separate outage turns and deferral; a fresh dispatch hides an agreement or development answer; batched dispatches are stranded or exceed the receipt timer limit; full receipts delay cancellation or moves of imminent timers; cached commit completions lack proof or use indirect HEAD refs.
+// Failure modes: rejected receipts and legacy conflicts can leave A permanently blocked or let a stale confirmation start B; operator reconciliation leaves a partial install permanently blocked or loses evidence; material conflicts prematurely start B before every ruling is included in an explicitly confirmed agreement; a design revision changes at the final pre-write check and leaves an intent that blocks realignment; a reopened unassigned terminal child allows partially installed commit recovery to alter the index or publish before scope is resolved; accepted parent scope changes are blocked before realignment or start duplicate child work; a snapshot-less frontend intent with stale screenshot evidence launches B, issues a new screenshot route, or completes a partially installed commit without approved material provenance; confirmed eligibility loss is mistaken for an access outage or replayed into new work; frontend selection can be forged or lost, or commit activity can bypass screenshot approval and actual installation; Git objects, refs or the real index are not hardened before the installed checkpoint; staged edits after an installed commit's lost writeback response are overwritten or block recovery; mixed and repeated wake-ups duplicate work or suppress unrelated questions; a completed claim loses wrapped pending timers; a pending bundle becomes unreachable after its claiming run expires while a late result remains valid; an old development answer restarts work after a newer agreement was accepted; distinct dispatches for one item lose recovery cards during an outage; a successful checked development result is rerun after a tracker outage; a failed development result is cached across hub retries; a cached receipt loses inputs merged into the same run; a claimed job loses its session or pending answers across separate outage turns and deferral; a fresh dispatch hides an agreement or development answer; batched dispatches are stranded or exceed the receipt timer limit; full receipts delay cancellation or moves of imminent timers; cached commit completions lack proof or use indirect HEAD refs.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
@@ -2738,86 +2738,893 @@ test("hub dispatch, answer and revalidation resume the same alignment session", 
   assert.ok(cmuxCalls.some((args: string[]) => args.includes("notify") && args.includes("surface-1")));
 });
 
-test("trusted frontend confirmation selects its skill and cannot create a commit", async () => {
-  const next = { ...item, id: "FRONT-1", rootId: "FRONT-1" };
-  const originalPi = readFileSync(pi, "utf8");
-  const originalLog = existsSync(piLog) ? readFileSync(piLog) : Buffer.from("");
-  writeFileSync(
-    pi,
-    originalPi.replaceAll(
-      "process.argv.includes('/ship-logic')",
-      "process.argv.some(arg => arg.startsWith('/ship-logic'))",
-    ),
-  );
-  writeFileSync(itemPath, JSON.stringify(next));
-  const config = JSON.parse(readFileSync(configPath, "utf8"));
-  writeFileSync(
-    configPath,
-    JSON.stringify({
-      ...config,
-      frontendSkill: "/ship-logic-frontend",
-      designReferences: { [next.id]: `design://${next.id}` },
-      designVerifier: [process.execPath, "-e", "process.stdout.write('fixture-revision')", "--"],
-    }),
-  );
-  writeFileSync(
-    alignmentOutput,
-    `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-confirm", title: "确认前端需求", text: "范围：头像\n验收项：显示头像\n待验项：无", options: ["确认整份约定", "继续讨论"] }] })}\n\`\`\``,
-  );
-  writeFileSync(developmentOutput, "已完成开发");
-  writeFileSync(developmentEdit, "frontend edit");
-  await source.event({
-    id: "frontend-one",
-    type: "issue.ready",
-    subject: next.id,
-    summary: "ready",
-    detail: JSON.stringify({ id: next.id, title: next.title, excluded: [], unassigned: [] }),
-  });
-  for (let i = 0; i < 150; i++) {
-    await worker.tick();
-    if ((await owner.state()).cards.some((c: { title: string }) => c.title === "确认前端需求")) break;
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-  const card = (await owner.state()).cards.find((c: { title: string }) => c.title === "确认前端需求");
-  assert.deepEqual(card.options, ["有设计稿", "没有设计稿", "继续讨论"]);
-  const worktree = join(home, "hasaki-worktree-FRONT-1-avatar");
-  const before = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
-  await owner.answer(card.id, { choice: 0 });
-  let confirmation;
-  for (let i = 0; i < 150; i++) {
-    await worker.tick();
-    confirmation = (await owner.state()).cards.find(
-      (c: { id: number; title: string; state: string }) =>
-        c.title === "确认前端需求" && c.state === "open" && c.id !== card.id,
+test("a material conflict pauses in A until the whole ruled agreement is explicitly confirmed", () =>
+  materialConflictFlow("full"));
+test("a first malformed conflict survives fallback for an invalid ordinary question", () =>
+  materialConflictFlow("mixed"));
+test("a valid material conflict survives fallback for an invalid ordinary question", () =>
+  materialConflictFlow("valid-mixed"));
+test("a valid material conflict survives a repair that silently drops it", () => materialConflictFlow("repair-drop"));
+test("ruling on an unrelated conflict leaves a malformed conflict pending until its own card is repaired", () =>
+  materialConflictFlow("unrelated"));
+test("a legacy material conflict needs an occurrence-specific adjudication in A", () => materialConflictFlow("legacy"));
+test("a material conflict with an invalid card body needs an occurrence-specific adjudication in A", () =>
+  materialConflictFlow("body"));
+test("a parse-rejected receipt with a material conflict still blocks old confirmation", () =>
+  materialConflictFlow("parse"));
+test("a valid conflict key with an invalid body blocks old confirmation and gets a recovery card", () =>
+  materialConflictFlow("valid-key-body"));
+test("a resolved recovery card reopens after verified materials drift and requires fresh confirmation", () =>
+  materialConflictFlow("recovery-drift"));
+
+async function materialConflictFlow(
+  scenario:
+    | "full"
+    | "mixed"
+    | "valid-mixed"
+    | "repair-drop"
+    | "unrelated"
+    | "legacy"
+    | "body"
+    | "parse"
+    | "valid-key-body"
+    | "recovery-drift",
+) {
+  const id = `CONFLICT-${scenario}`;
+  const next = { ...item, id, rootId: id, description: "PRD 原要求：显示所有头像。" };
+  const priorConfig = readFileSync(configPath);
+  const priorPi = readFileSync(pi, "utf8");
+  const conflictPi = priorPi.replace("!=='requirements'", `!==${JSON.stringify(next.description)}`);
+  const priorAgreement = existsSync(join(home, "agreement.json"))
+    ? readFileSync(join(home, "agreement.json"))
+    : undefined;
+  const priorDevelopmentContext = existsSync(developmentContext) ? readFileSync(developmentContext) : undefined;
+  const priorItem = existsSync(itemPath) ? readFileSync(itemPath) : undefined;
+  const priorItemLaunchLog = existsSync(itemLaunchLog) ? readFileSync(itemLaunchLog) : undefined;
+  const priorDevelopmentEdit = existsSync(developmentEdit) ? readFileSync(developmentEdit) : undefined;
+  const priorDevelopmentRefAction = existsSync(developmentRefAction) ? readFileSync(developmentRefAction) : undefined;
+  const priorAlignment = existsSync(alignmentOutput) ? readFileSync(alignmentOutput) : undefined;
+  const priorDevelopment = existsSync(developmentOutput) ? readFileSync(developmentOutput) : undefined;
+  const priorPiLog = existsSync(piLog) ? readFileSync(piLog) : undefined;
+  const priorLaunchLog = existsSync(launchLog) ? readFileSync(launchLog) : undefined;
+  const priorCmuxState = existsSync(cmuxState) ? readFileSync(cmuxState) : undefined;
+  const conflict = {
+    ask: [
+      {
+        key: "issue-material-conflict:acceptance",
+        title: "工单、PRD 和设计稿的验收要求不一致",
+        text: "工单要求显示头像；PRD 要求显示所有头像；设计稿只显示预览头像。请决定本次采用哪项。",
+        options: ["按工单", "按 PRD", "按设计稿", "继续讨论"],
+      },
+      {
+        key: "issue-material-conflict:scope",
+        title: "工单和设计稿的范围不一致",
+        text: "工单要求头像预览；设计稿包含购买入口。请决定本次范围。",
+        options: ["只做头像预览", "包含购买入口", "继续讨论"],
+      },
+      {
+        key: "issue-confirm",
+        title: "过早的完整约定",
+        text: "范围：头像预览\n验收项：按工单要求显示头像\n待验项：无",
+        options: ["确认整份约定", "继续讨论"],
+      },
+    ],
+  };
+  try {
+    rmSync(piLog, { force: true });
+    rmSync(launchLog, { force: true });
+    rmSync(cmuxState, { force: true });
+    rmSync(itemLaunchLog, { force: true });
+    rmSync(developmentEdit, { force: true });
+    rmSync(developmentRefAction, { force: true });
+    writeFileSync(
+      pi,
+      conflictPi.replaceAll(
+        "process.argv.includes('/ship-logic')",
+        "(process.argv.includes('/ship-logic') || process.argv.includes('/ship-frontend'))",
+      ),
     );
-    if (confirmation && worker.entries().length === 0) break;
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-  assert.ok(confirmation);
-  assert.deepEqual(confirmation.options, ["确认前端设计开发", "继续讨论"]);
-  assert.match(confirmation.text, /design:\/\/FRONT-1/);
-  assert.match(confirmation.text, /fixture-revision/);
-  await owner.answer(confirmation.id, { choice: 0 });
-  for (let i = 0; i < 150; i++) {
+    const config = JSON.parse(readFileSync(configPath, "utf8"));
+    const repairLauncher = join(home, "conflict-repair-launcher.mjs");
+    if (scenario === "valid-mixed" || scenario === "repair-drop") {
+      writeFileSync(
+        repairLauncher,
+        readFileSync(launcher, "utf8")
+          .replace(
+            "phase==='alignment'?",
+            "phase==='alignment' && !process.argv.includes('只修正回执，不执行其他工作。')?",
+          )
+          .replace("['inherit','inherit','inherit',3],env:", "['inherit','inherit','inherit'],env:"),
+        { mode: 0o700 },
+      );
+    }
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        ...config,
+        ...(scenario === "valid-mixed" || scenario === "repair-drop" ? { developmentLauncher: repairLauncher } : {}),
+        frontendSkill: "/ship-frontend",
+        designReferences: { ...config.designReferences, [id]: `design://${id}` },
+        designVerifier: [process.execPath, "-e", "process.stdout.write('fixture-revision')", "--"],
+      }),
+    );
+    writeFileSync(itemPath, JSON.stringify(next));
+    writeFileSync(
+      alignmentOutput,
+      `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({
+        ask: [
+          {
+            key: "issue-confirm",
+            title: "冲突前确认",
+            text: "范围：头像预览\n验收项：按工单要求显示头像\n待验项：无",
+            options: ["确认整份约定", "继续讨论"],
+          },
+        ],
+      })}\n\`\`\``,
+    );
+    await source.event({
+      id: `pre-conflict-agreement-${scenario}`,
+      type: "issue.ready",
+      subject: id,
+      summary: "ready",
+      detail: JSON.stringify({ id, title: next.title, excluded: [], unassigned: [] }),
+    });
+    let preConflictConfirmation;
+    for (let i = 0; i < 150; i++) {
+      await worker.tick();
+      const card = (await owner.state()).cards.find(
+        (entry: { title: string; state: string }) => entry.title === "冲突前确认" && entry.state === "open",
+      );
+      if (card && worker.entries().length === 0) {
+        preConflictConfirmation = card;
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok(preConflictConfirmation);
+    preConflictConfirmation = await chooseDesign(preConflictConfirmation, true);
+    rmSync(launchLog, { force: true });
+    rmSync(piLog, { force: true });
+    const digest = createHash("sha256").update(id).digest("hex");
+    const agreementsDir = join(repo, ".git", "issue-tracker-workspaces", "agreements");
+    const preConflictAgreements = readdirSync(agreementsDir).filter((name: string) => name.startsWith(`${digest}.`));
+    const missingKey = { ...conflict.ask[0], key: "issue-material-conflict:" };
+    const emitConflictTurn = async (eventId: string, ask: typeof conflict.ask, extra: Record<string, unknown> = {}) => {
+      writeFileSync(
+        alignmentOutput,
+        `发现资料分歧\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask, ...extra })}\n\`\`\`\n`,
+      );
+      await source.event({
+        id: `${scenario}-${eventId}`,
+        type: "issue.ready",
+        subject: id,
+        summary: "ready",
+        detail: JSON.stringify({ id, title: next.title, excluded: [], unassigned: [] }),
+      });
+      await drain();
+    };
+    if (
+      scenario === "legacy" ||
+      scenario === "body" ||
+      scenario === "parse" ||
+      scenario === "valid-key-body" ||
+      scenario === "valid-mixed" ||
+      scenario === "repair-drop" ||
+      scenario === "recovery-drift"
+    ) {
+      const cardState = async (): Promise<
+        { id: number; title: string; text: string; state: string; options: string[] }[]
+      > => (await owner.state()).cards;
+      const open = async (title: string) =>
+        (await cardState()).find((card) => card.title === title && card.state === "open");
+      const draft = {
+        ...conflict.ask[2],
+        title: `确认新约定 ${scenario}`,
+        text: "范围：头像预览\n验收项：在头像预览中按工单显示头像\n待验项：无",
+      };
+      const writeDraft = () =>
+        writeFileSync(
+          alignmentOutput,
+          `确认约定\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [draft] })}\n\`\`\`\n`,
+        );
+      if (scenario === "legacy") {
+        const conflictsDir = join(repo, ".git", "issue-tracker-workspaces", "material-conflicts");
+        mkdirSync(conflictsDir, { recursive: true });
+        writeFileSync(
+          join(conflictsDir, `${digest}.json`),
+          JSON.stringify([{ kind: "missing-conflict-key" }, { kind: "missing-conflict-key" }]),
+        );
+        await emitConflictTurn("legacy", [draft]);
+      } else if (scenario === "body") {
+        const invalidBody = { ...missingKey, title: "冲".repeat(201) };
+        const identity = createHash("sha256")
+          .update(JSON.stringify([invalidBody.title, invalidBody.text, invalidBody.options]))
+          .digest("hex");
+        const conflictsDir = join(repo, ".git", "issue-tracker-workspaces", "material-conflicts");
+        mkdirSync(conflictsDir, { recursive: true });
+        writeFileSync(
+          join(conflictsDir, `${digest}.json`),
+          JSON.stringify([{ kind: "missing-conflict-key", identity: `missing-material-conflict:${identity}` }]),
+        );
+        await emitConflictTurn("body", [invalidBody]);
+      } else if (scenario === "valid-key-body" || scenario === "recovery-drift") {
+        const entry = scenario === "valid-key-body" ? conflict.ask[0] : missingKey;
+        await emitConflictTurn("invalid-body", [{ ...entry, title: "冲".repeat(201) }]);
+      } else if (scenario === "valid-mixed" || scenario === "repair-drop") {
+        const ordinary = { ...conflict.ask[0], key: "ordinary", title: "普通问题修正后仍可发出" };
+        const invalid = { ...ordinary, key: `ordinary:${"坏".repeat(101)}`, title: "超长普通问题编号" };
+        const repairOutput = `修正回执\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [ordinary, draft] })}\n\`\`\``;
+        writeFileSync(
+          pi,
+          readFileSync(pi, "utf8").replace(
+            "if(!process.argv.includes('rpc'))",
+            `if(process.argv.includes('只修正回执，不执行其他工作。')) {
+              ${scenario === "repair-drop" ? `console.log(${JSON.stringify(repairOutput)}); process.exit(0);` : "process.exit(9);"}
+            } if(!process.argv.includes('rpc'))`,
+          ),
+        );
+        await emitConflictTurn("invalid-ordinary", [conflict.ask[0], invalid, draft]);
+        assert.equal(Boolean(await open(ordinary.title)), scenario === "repair-drop");
+        assert.ok(!(await open(invalid.title)));
+        assert.ok(!(await open(conflict.ask[0].title)), "a discarded receipt cannot issue a ruling card");
+        if (scenario === "valid-mixed") assert.ok(await open("请核对需求对齐会话"));
+      } else {
+        await emitConflictTurn("parse", [missingKey, draft], { unauthorized: true });
+        assert.ok((await cardState()).some((card) => card.title === "请核对需求对齐会话"));
+        assert.ok(!(await open(draft.title)));
+      }
+      writeDraft();
+      await owner.answer(preConflictConfirmation.id, { choice: 0 });
+      await drain();
+      assert.doesNotMatch(readFileSync(launchLog, "utf8"), /development/);
+      await emitConflictTurn("sibling", [conflict.ask[1], draft]);
+      assert.ok(!(await open(draft.title)), "the unresolved occurrence must block a new confirmation");
+      const sibling = await open(conflict.ask[1].title);
+      assert.ok(sibling);
+      writeDraft();
+      await owner.answer(sibling.id, { choice: 0 });
+      await drain();
+      assert.ok(!(await open(draft.title)), "a sibling ruling must leave the occurrence pending");
+      const exactReplacement = scenario === "parse" || scenario === "valid-mixed" || scenario === "repair-drop";
+      if (exactReplacement) {
+        await emitConflictTurn("exact-replacement", [conflict.ask[0], draft]);
+      }
+      writeFileSync(
+        pi,
+        readFileSync(pi, "utf8").replace(
+          "if(!process.argv.includes('rpc'))",
+          `if(process.argv.includes('--no-session') && process.argv.includes('-p')) {
+          console.log(JSON.parse(readFileSync(3, 'utf8')).digest);
+          process.exit(0);
+        } if(!process.argv.includes('rpc'))`,
+        ),
+      );
+      const adjudications = exactReplacement
+        ? [await open(conflict.ask[0].title)].filter((card) => card !== undefined)
+        : (await cardState()).filter(
+            (card) => card.state === "open" && card.title.startsWith("请裁定未能发卡的资料分歧"),
+          );
+      assert.equal(adjudications.length, scenario === "legacy" ? 2 : 1);
+      for (const [index, card] of adjudications.entries()) {
+        writeDraft();
+        await owner.answer(card.id, { choice: 0 });
+        await drain();
+        assert.equal(Boolean(await open(draft.title)), index === adjudications.length - 1);
+        assert.doesNotMatch(readFileSync(launchLog, "utf8"), /development/);
+      }
+      const newDraft = await open(draft.title);
+      assert.ok(newDraft);
+      const confirmation = await chooseDesign(newDraft, false);
+      assert.match((await cardState()).find((card) => card.id === confirmation.id)?.text ?? "", /已确认的裁定/);
+      assert.doesNotMatch(readFileSync(launchLog, "utf8"), /development/);
+      if (scenario === "valid-mixed" || scenario === "repair-drop") {
+        await owner.answer(confirmation.id, { choice: 0 });
+        await drain();
+        assert.equal(
+          readFileSync(launchLog, "utf8")
+            .split("\n")
+            .filter((line) => line === "development").length,
+          1,
+        );
+      }
+      if (scenario === "recovery-drift") {
+        writeFileSync(
+          configPath,
+          JSON.stringify({
+            ...JSON.parse(readFileSync(configPath, "utf8")),
+            designVerifier: [process.execPath, "-e", "process.stdout.write('changed-revision')", "--"],
+          }),
+        );
+        await emitConflictTurn("drift", [conflict.ask[1], draft]);
+        const reopenedSibling = await open(conflict.ask[1].title);
+        assert.ok(reopenedSibling);
+        assert.notEqual(reopenedSibling.id, sibling.id);
+        const reopened = (await cardState()).find(
+          (card) => card.state === "open" && card.title === adjudications[0].title,
+        );
+        assert.ok(reopened, "verified drift must reopen the same recovery occurrence");
+        assert.notEqual(reopened.id, adjudications[0].id);
+        writeDraft();
+        await owner.answer(confirmation.id, { choice: 0 });
+        await drain();
+        assert.doesNotMatch(readFileSync(launchLog, "utf8"), /development/);
+        assert.ok(!(await open(draft.title)));
+        await owner.answer(reopened.id, { choice: 0 });
+        await drain();
+        assert.ok(!(await open(draft.title)), "both drifted rulings need fresh answers");
+        await owner.answer(reopenedSibling.id, { choice: 0 });
+        await drain();
+        const fresh = await open(draft.title);
+        assert.ok(fresh);
+        assert.notEqual(fresh.id, newDraft.id);
+        const freshConfirmation = await chooseDesign(fresh, false);
+        assert.doesNotMatch(readFileSync(launchLog, "utf8"), /development/);
+        await owner.answer(freshConfirmation.id, { choice: 0 });
+        await drain();
+        assert.equal(
+          readFileSync(launchLog, "utf8")
+            .split("\n")
+            .filter((line) => line === "development").length,
+          1,
+        );
+      }
+      return;
+    }
+    if (scenario === "mixed") {
+      await emitConflictTurn("mixed-first-conflict", [
+        missingKey,
+        { ...conflict.ask[0], key: `ordinary:${"坏".repeat(101)}`, title: "超长普通问题编号" },
+      ]);
+      const cards = (await owner.state()).cards;
+      assert.ok(cards.some((card: { title: string }) => card.title === "请核对需求对齐会话"));
+      assert.ok(!cards.some((card: { title: string }) => card.title === "超长普通问题编号"));
+      await owner.answer(preConflictConfirmation.id, { choice: 0 });
+      await drain();
+      assert.doesNotMatch(readFileSync(launchLog, "utf8"), /development/);
+      await emitConflictTurn("premature-after-fallback", [conflict.ask[2]]);
+      assert.ok(!(await owner.state()).cards.some((card: { title: string }) => card.title === conflict.ask[2].title));
+      return;
+    }
+    await emitConflictTurn("malformed-only", [missingKey]);
+    const recovery = (await owner.state()).cards.find(
+      (card: { title: string; state: string }) => card.title === "请补全资料分歧编号" && card.state === "open",
+    );
+    assert.ok(recovery);
+    assert.ok(
+      (await owner.state()).cards.some(
+        (card: { id: number; state: string }) => card.id === preConflictConfirmation.id && card.state === "open",
+      ),
+    );
+    await owner.answer(preConflictConfirmation.id, { choice: 0 });
+    await drain();
+    assert.doesNotMatch(readFileSync(launchLog, "utf8"), /development/);
+    await emitConflictTurn("premature-after-malformed", [conflict.ask[2]]);
+    assert.ok(!(await owner.state()).cards.some((card: { title: string }) => card.title === conflict.ask[2].title));
+    const originalSessionArgs = JSON.parse(readFileSync(piLog, "utf8").trim().split("\n")[0]);
+    await owner.answer(recovery.id, { choice: 0 });
+    await drain();
+    const recoveredSessionArgs = JSON.parse(readFileSync(piLog, "utf8").trim().split("\n").at(-1)!);
+    assert.equal(
+      recoveredSessionArgs[recoveredSessionArgs.indexOf("--session-id") + 1],
+      originalSessionArgs[originalSessionArgs.indexOf("--session-id") + 1],
+    );
+    assert.equal(readFileSync(launchLog, "utf8").trim().split("\n").length, 3);
+    if (scenario === "unrelated") {
+      writeFileSync(
+        pi,
+        readFileSync(pi, "utf8").replace(
+          "if(!process.argv.includes('rpc'))",
+          `if(process.argv.includes('--no-session') && process.argv.includes('-p')) {
+          console.log(JSON.parse(readFileSync(3, 'utf8')).digest);
+          process.exit(0);
+        } if(!process.argv.includes('rpc'))`,
+        ),
+      );
+      const open = async (title: string) =>
+        (await owner.state()).cards.find(
+          (card: { title: string; state: string }) => card.title === title && card.state === "open",
+        );
+      const answerAndDraft = async (card: number) => {
+        const ask = [
+          {
+            ...conflict.ask[2],
+            title: "确认新约定",
+            text: "范围：头像预览\n验收项：在头像预览中按工单显示头像\n待验项：无",
+          },
+        ];
+        writeFileSync(alignmentOutput, `确认约定\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask })}\n\`\`\`\n`);
+        await owner.answer(card, { choice: 0 });
+        await drain();
+      };
+      await emitConflictTurn("unrelated-sibling", [conflict.ask[1]]);
+      const sibling = await open(conflict.ask[1].title);
+      assert.ok(sibling);
+      await answerAndDraft(sibling.id);
+      assert.ok(!(await open("确认新约定")), "the sibling ruling must leave confirmation blocked");
+      await emitConflictTurn("repair-original", [{ ...conflict.ask[0], text: ` ${conflict.ask[0].text} ` }]);
+      const replacement = await open(conflict.ask[0].title);
+      assert.ok(replacement);
+      assert.ok(!(await open("确认新约定")));
+      await answerAndDraft(replacement.id);
+      assert.ok(await open("确认新约定"), "ruling on the repaired question permits a new confirmation");
+      assert.doesNotMatch(readFileSync(launchLog, "utf8"), /development/);
+      return;
+    }
+    const malformed = { ...missingKey, key: `issue-material-conflict:${"坏".repeat(101)}` };
+    await emitConflictTurn("invalid-unrelated-key", [
+      malformed,
+      { ...conflict.ask[0], key: `ordinary:${"坏".repeat(101)}`, title: "超长普通问题编号" },
+    ]);
+    const invalidReceiptCards = (await owner.state()).cards;
+    assert.ok(invalidReceiptCards.some((card: { title: string }) => card.title === "请核对需求对齐会话"));
+    assert.ok(!invalidReceiptCards.some((card: { title: string }) => card.title === "超长普通问题编号"));
+    rmSync(launchLog, { force: true });
+    rmSync(piLog, { force: true });
+    await emitConflictTurn("material-conflict", [malformed, ...conflict.ask]);
+    const cardsAfterConflict = (await owner.state()).cards;
+    const conflictCard = cardsAfterConflict.find(
+      (card: { title: string; state: string }) => card.title === conflict.ask[0].title && card.state === "open",
+    );
+    assert.ok(!cardsAfterConflict.some((card: { title: string }) => card.title === "过早的完整约定"));
+    assert.deepEqual(
+      readdirSync(agreementsDir).filter((name: string) => name.startsWith(`${digest}.`)),
+      preConflictAgreements,
+    );
+    assert.ok(conflictCard);
+    assert.deepEqual(conflictCard.options, conflict.ask[0].options);
+    const scopeConflict = cardsAfterConflict.find(
+      (card: { title: string; state: string }) => card.title === conflict.ask[1].title && card.state === "open",
+    );
+    assert.ok(scopeConflict);
+    const conflictStatePath = join(repo, ".git", "issue-tracker-workspaces", "material-conflicts", `${digest}.json`);
+    assert.equal(cardsAfterConflict.filter((card: { title: string }) => card.title === malformed.title).length, 1);
+    assert.ok(
+      cardsAfterConflict.some(
+        (card: { id: number; title: string; state: string }) =>
+          card.id !== recovery.id && card.title === "请补全资料分歧编号" && card.state === "open",
+      ),
+    );
+    const initialQuestions = JSON.parse(readFileSync(conflictStatePath, "utf8"));
+    assert.deepEqual(
+      initialQuestions.flatMap(({ key }: { key?: string }) => (key ? [key] : [])),
+      conflict.ask.slice(0, 2).map(({ key }) => key),
+    );
+    writeFileSync(
+      conflictStatePath,
+      JSON.stringify([...initialQuestions, { ...initialQuestions[0], key: malformed.key }]),
+    );
+    const initialAcceptance = initialQuestions.find(({ key }: { key: string }) => key === conflict.ask[0].key);
+    assert.match(initialAcceptance?.about, /\nissue-material-conflict:acceptance\n[0-9a-f]{32}$/);
+    assert.match(initialAcceptance?.snapshot, /^[0-9a-f]{64}$/);
+    const receiptDir = join(repo, ".git", "issue-tracker-workspaces", "receipts");
+    const occurrenceQuestion = readdirSync(receiptDir)
+      .filter((name) => name.endsWith(".txt"))
+      .flatMap((name) => resultFrom(readMessage(readFileSync(join(receiptDir, name), "utf8")), {}).result?.ask ?? [])
+      .find((question) => question.about === initialAcceptance.about);
+    assert.equal(occurrenceQuestion?.once, true);
+    assert.notEqual(occurrenceQuestion?.key, initialAcceptance.key);
+    const alignmentArgs = JSON.parse(readFileSync(piLog, "utf8").trim().split("\n")[0]);
+    const prompt = alignmentArgs[alignmentArgs.indexOf("-p") + 1];
+    assert.match(prompt, /逐项列出.*来源/);
+    assert.doesNotMatch(prompt, /\/worker\/runs\/[^\s]+\/context\.json/);
+    assert.match(prompt, /tracker\.item\.description.*整篇.*PRD/);
+    assert.match(prompt, /开发者明确裁定.*优先.*PRD.*再.*其他资料/);
+    assert.match(prompt, /优先级已能决定.*直接写进整份约定/);
+    assert.match(prompt, /回答只作为资料/);
+    assert.match(prompt, /issue-material-conflict:<稳定编号>/);
+    assert.match(prompt, /若仍有未裁定的分歧，继续逐项提问/);
+    assert.match(prompt, /未确认前不得开始会话 B 或产出开发交付物/);
+    const cmuxCalls = JSON.parse(readFileSync(cmuxState, "utf8")).calls;
+    assert.ok(cmuxCalls.some((args: string[]) => args.includes("notify") && args.includes("surface-1")));
+    await source.event({
+      id: "full-material-conflict",
+      type: "issue.ready",
+      subject: id,
+      summary: "ready",
+      detail: JSON.stringify({ id, title: next.title, excluded: [], unassigned: [] }),
+    });
     await worker.tick();
-    if (readFileSync(launchLog, "utf8").includes("development") && worker.entries().length === 0) break;
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(readFileSync(launchLog, "utf8").trim().split("\n"), ["alignment"]);
+
+    const agreementOutput = `裁定已纳入完整约定\n\n\`\`\`agent-autoloop\n${JSON.stringify({
+      ask: [
+        {
+          key: "issue-confirm",
+          title: "确认裁定后的需求",
+          text: "范围：头像预览\n验收项：在头像预览中显示所有头像\n待验项：无",
+          options: ["确认整份约定", "继续讨论"],
+        },
+      ],
+    })}\n\`\`\``;
+    writeFileSync(alignmentOutput, agreementOutput);
+    await owner.answer(conflictCard.id, { text: "先补一份可核对的资料，再继续讨论" });
+    writeFileSync(
+      alignmentOutput,
+      "发现资料分歧\n\n```agent-autoloop\n" + JSON.stringify({ ask: [conflict.ask[0]] }) + "\n```\n",
+    );
+    await source.event({
+      id: "material-conflict-followup",
+      type: "issue.ready",
+      subject: id,
+      summary: "ready",
+      detail: JSON.stringify({ id, title: next.title, excluded: [], unassigned: [] }),
+    });
+    let repeatedConflict;
+    for (let i = 0; i < 150; i++) {
+      await worker.tick();
+      repeatedConflict = (await owner.state()).cards.find(
+        (card: { title: string; state: string; id: number }) =>
+          card.title === conflict.ask[0].title && card.state === "open" && card.id !== conflictCard.id,
+      );
+      if (repeatedConflict && worker.entries().length === 0) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok(
+      repeatedConflict,
+      "continuing discussion must permit a new answerable card for the same unresolved conflict",
+    );
+    assert.equal(
+      (await owner.state()).cards.filter(
+        (card: { title: string; state: string }) => card.title === conflict.ask[0].title && card.state === "open",
+      ).length,
+      1,
+    );
+    const repeatedQuestions = JSON.parse(readFileSync(conflictStatePath, "utf8"));
+    const repeatedAcceptance = repeatedQuestions.find(({ key }: { key: string }) => key === conflict.ask[0].key);
+    assert.match(repeatedAcceptance?.about, /\nissue-material-conflict:acceptance\n[0-9a-f]{32}$/);
+    assert.equal(repeatedAcceptance.once, true);
+    assert.notEqual(repeatedAcceptance.about, initialAcceptance.about);
+    await owner.answer(repeatedConflict.id, { choice: 1 });
+    writeFileSync(alignmentOutput, agreementOutput);
+    for (let i = 0; i < 150; i++) {
+      await worker.tick();
+      if (worker.entries().length === 0) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    let stateAfterOneRuling = await owner.state();
+    assert.ok(!stateAfterOneRuling.cards.some((card: { title: string }) => card.title === "确认裁定后的需求"));
+    assert.ok(
+      stateAfterOneRuling.cards.some(
+        (card: { id: number; state: string }) => card.id === scopeConflict.id && card.state === "open",
+      ),
+    );
+    assert.deepEqual(readFileSync(launchLog, "utf8").trim().split("\n"), ["alignment", "alignment", "alignment"]);
+    assert.deepEqual(
+      readdirSync(agreementsDir).filter((name: string) => name.startsWith(`${digest}.`)),
+      preConflictAgreements,
+    );
+    const savedRuling = JSON.parse(readFileSync(conflictStatePath, "utf8")).find(
+      (entry: { kind?: string }) => entry.kind === "ruling",
+    );
+    assert.equal(savedRuling?.card, repeatedConflict.id);
+    assert.equal(savedRuling?.snapshot, initialAcceptance.snapshot);
+    assert.equal(savedRuling?.comparison, conflict.ask[0].text);
+    assert.equal(savedRuling?.choice, "按 PRD");
+    await owner.answer(scopeConflict.id, { choice: 0 });
+    const rejectedDraft = async (inputCard?: number) => {
+      const previousCards = new Set((await owner.state()).cards.map((card: { id: number }) => card.id));
+      if (inputCard) await owner.answer(inputCard, { choice: 0 });
+      for (let i = 0; i < 150; i++) {
+        await worker.tick();
+        if (!worker.entries().length) break;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      const newCards = (await owner.state()).cards.filter((card: { id: number }) => !previousCards.has(card.id));
+      assert.ok(!newCards.some((card: { title: string }) => card.title === "确认裁定后的需求"));
+      const retry = newCards.find((card: { title: string }) => card.title === "请核对约定和裁定");
+      assert.ok(retry);
+      return retry.id;
+    };
+    writeFileSync(
+      pi,
+      readFileSync(pi, "utf8").replace(
+        "if(!process.argv.includes('rpc'))",
+        `if(process.argv.includes('--no-session') && process.argv.includes('-p')) {
+          const input = JSON.parse(readFileSync(3, 'utf8'));
+          if (input.draft.includes('购买入口')) console.log('不一致');
+          process.exit(0);
+        } if(!process.argv.includes('rpc'))`,
+      ),
+    );
+    writeFileSync(alignmentOutput, agreementOutput.replace("范围：头像预览", "范围：头像预览和购买入口"));
+    const inconsistent = await rejectedDraft();
+    writeFileSync(alignmentOutput, agreementOutput);
+    const missingVerdict = await rejectedDraft(inconsistent);
+    writeFileSync(alignmentOutput, agreementOutput.replace("范围：头像预览", `范围：${"头像".repeat(2050)}`));
+    await owner.answer(missingVerdict, { choice: 0 });
+    let shortening;
+    for (let i = 0; i < 150; i++) {
+      await worker.tick();
+      shortening = (await owner.state()).cards.find(
+        (card: { title: string; state: string }) => card.title === "请精简需求约定" && card.state === "open",
+      );
+      if (shortening && !worker.entries().length) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok(shortening);
+    writeFileSync(alignmentOutput, agreementOutput.replace("待验项：无", `待验项：${"真机验证".repeat(980)}`));
+    writeFileSync(
+      pi,
+      conflictPi
+        .replaceAll(
+          "process.argv.includes('/ship-logic')",
+          "(process.argv.includes('/ship-logic') || process.argv.includes('/ship-frontend'))",
+        )
+        .replace(
+          "if(!process.argv.includes('rpc'))",
+          `if(process.argv.includes('--no-session') && process.argv.includes('-p')) {
+          const input = JSON.parse(readFileSync(3, 'utf8'));
+          if (input.prd?.text !== 'PRD 原要求：显示所有头像。' || !input.rulings[0].comparison.includes('PRD 要求显示所有头像')) process.exit(20);
+          if (!input.draft.includes('头像预览') || input.rulings.length !== 2) process.exit(19);
+          console.log(input.digest);
+          process.exit(0);
+        } if(!process.argv.includes('rpc'))`,
+        ),
+    );
+    let agreement;
+    await owner.answer(shortening.id, { choice: 0 });
+    for (let i = 0; i < 150; i++) {
+      await worker.tick();
+      agreement = (await owner.state()).cards.find(
+        (card: { title: string; state: string }) => card.title === "确认裁定后的需求" && card.state === "open",
+      );
+      if (agreement && worker.entries().length === 0) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok(agreement);
+    const fullProposalPath = agreement.text.match(/完整约定文件：([^\n]+)/)?.[1];
+    assert.ok(fullProposalPath);
+    const fullProposal = readFileSync(fullProposalPath, "utf8");
+    assert.match(fullProposal, /工单、PRD 和设计稿的验收要求不一致：按 PRD/);
+    assert.match(fullProposal, /工单和设计稿的范围不一致：只做头像预览/);
+    assert.deepEqual(agreement.options, ["有设计稿", "没有设计稿", "继续讨论"]);
+    const materials = JSON.parse(
+      readFileSync(join(repo, ".git", "issue-tracker-workspaces", `${digest}.materials.json`), "utf8"),
+    );
+    assert.equal(materials.tracker.item.titleDocumentUrl, next.titleDocumentUrl);
+    assert.deepEqual(materials.unresolvedMaterialConflicts, []);
+    const alignmentLaunches = Array<string>(10).fill("alignment");
+    assert.deepEqual(readFileSync(launchLog, "utf8").trim().split("\n"), alignmentLaunches);
+    const recoverDisplay = async (card: { id: number }) => {
+      const waitForOpen = async (title: string) => {
+        for (let i = 0; i < 150; i++) {
+          await worker.tick();
+          const found = (await owner.state()).cards.find(
+            (candidate: { title: string; state: string }) => candidate.title === title && candidate.state === "open",
+          );
+          if (found && !worker.entries().length) return found;
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        assert.fail(`Missing card: ${title}`);
+      };
+      await owner.answer(card.id, { choice: 0 });
+      const retry = await waitForOpen("请重新确认完整约定");
+      assert.deepEqual(readFileSync(launchLog, "utf8").trim().split("\n"), alignmentLaunches);
+      await owner.answer(retry.id, { choice: 0 });
+      const fresh = await waitForOpen("确认裁定后的需求");
+      assert.notEqual(fresh.id, card.id);
+      assert.deepEqual(fresh.options, ["有设计稿", "没有设计稿", "继续讨论"]);
+      alignmentLaunches.push("alignment", "alignment");
+      return fresh;
+    };
+    rmSync(fullProposalPath);
+    agreement = await recoverDisplay(agreement);
+    let confirmation = await chooseDesign(agreement, false);
+    const alteredPath = confirmation.text.match(/完整约定文件：([^\n]+)/)?.[1];
+    assert.ok(alteredPath);
+    writeFileSync(alteredPath, "与完整约定不一致\n");
+    agreement = await recoverDisplay(confirmation);
+    confirmation = await chooseDesign(agreement, false);
+    assert.ok(confirmation);
+    assert.deepEqual(confirmation.options, ["确认逻辑开发", "继续讨论"]);
+    const fullConfirmationPath = confirmation.text.match(/完整约定文件：([^\n]+)/)?.[1];
+    assert.ok(fullConfirmationPath);
+    assert.equal(readFileSync(fullConfirmationPath, "utf8"), fullProposal);
+    assert.deepEqual(readFileSync(launchLog, "utf8").trim().split("\n"), alignmentLaunches);
+    await owner.answer(confirmation.id, { choice: 0 });
+    for (let i = 0; i < 150; i++) {
+      await worker.tick();
+      if (readFileSync(launchLog, "utf8").includes("development") && worker.entries().length === 0) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    const launches = readFileSync(launchLog, "utf8").trim().split("\n");
+    assert.deepEqual(launches, [...alignmentLaunches, "development"]);
+    assert.equal(JSON.parse(readFileSync(join(home, "agreement.json"), "utf8")).text, fullProposal.trimEnd());
+    assert.ok(existsSync(join(repo, ".git", "issue-tracker-workspaces", "agreements")));
+    const updatedConfig = JSON.parse(readFileSync(configPath, "utf8"));
+    updatedConfig.designVerifier[2] = "process.stdout.write('changed-revision')";
+    writeFileSync(configPath, JSON.stringify(updatedConfig));
+    const stateDir = join(repo, ".git", "issue-tracker-workspaces");
+    const active = JSON.parse(readFileSync(join(stateDir, `${digest}.development-current.json`), "utf8"));
+    const savedAlignment = JSON.parse(readFileSync(join(stateDir, `${digest}.alignment.json`), "utf8"));
+    const reopen = spawnSync(
+      process.execPath,
+      [
+        fileURLToPath(new URL("../examples/recipes/issue-tracker/open-session.ts", import.meta.url)),
+        configPath,
+        "/fake/adapter",
+        stateDir,
+        id,
+        active.entry.session,
+        updatedConfig.alignmentSessionDir,
+        "development",
+        active.route.hash,
+        active.token,
+        active.entry.window,
+        active.entry.workspace,
+      ],
+      { cwd: savedAlignment.path, encoding: "utf8" },
+    );
+    assert.notEqual(reopen.status, 0);
+    assert.match(reopen.stderr, /需求资料已变化/);
+    assert.equal(
+      readFileSync(launchLog, "utf8")
+        .trim()
+        .split("\n")
+        .filter((line) => line === "development").length,
+      1,
+    );
+    const beforeDrift = new Set((await owner.state()).cards.map((card: { id: number }) => card.id));
+    // Simulate the resumed Pi repeating its previous draft from session history.
+    await source.event({
+      id: "design-only-conflict-drift",
+      type: "issue.ready",
+      subject: id,
+      summary: "ready",
+      detail: JSON.stringify({ id, title: next.title, excluded: [], unassigned: [] }),
+    });
+    for (let i = 0; i < 150; i++) {
+      await worker.tick();
+      if (!worker.entries().length) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok(
+      !(await owner.state()).cards.some(
+        (card: { id: number; title: string }) => !beforeDrift.has(card.id) && card.title === "确认裁定后的需求",
+      ),
+    );
+    const changedMaterials = JSON.parse(
+      readFileSync(join(repo, ".git", "issue-tracker-workspaces", `${digest}.materials.json`), "utf8"),
+    );
+    assert.deepEqual(changedMaterials.tracker, materials.tracker);
+    assert.deepEqual(changedMaterials.materialRulings, []);
+    assert.deepEqual(
+      changedMaterials.unresolvedMaterialConflicts.sort(),
+      conflict.ask
+        .slice(0, 2)
+        .map(({ key }) => key)
+        .sort(),
+    );
+    assert.equal(changedMaterials.designEvidence.revision, "changed-revision");
+    const aSessions = readFileSync(piLog, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line))
+      .filter((args: string[]) => args.includes("--session-id") && args.some((arg) => arg.includes("整篇正文")))
+      .map((args) => args[args.indexOf("--session-id") + 1]);
+    assert.equal(new Set(aSessions).size, 1);
+  } finally {
+    if (priorAlignment === undefined) rmSync(alignmentOutput, { force: true });
+    else writeFileSync(alignmentOutput, priorAlignment);
+    if (priorDevelopment === undefined) rmSync(developmentOutput, { force: true });
+    else writeFileSync(developmentOutput, priorDevelopment);
+    if (priorPiLog === undefined) rmSync(piLog, { force: true });
+    else writeFileSync(piLog, priorPiLog);
+    if (priorLaunchLog === undefined) rmSync(launchLog, { force: true });
+    else writeFileSync(launchLog, priorLaunchLog);
+    if (priorCmuxState === undefined) rmSync(cmuxState, { force: true });
+    else writeFileSync(cmuxState, priorCmuxState);
+    if (priorItem === undefined) rmSync(itemPath, { force: true });
+    else writeFileSync(itemPath, priorItem);
+    if (priorItemLaunchLog === undefined) rmSync(itemLaunchLog, { force: true });
+    else writeFileSync(itemLaunchLog, priorItemLaunchLog);
+    if (priorDevelopmentEdit === undefined) rmSync(developmentEdit, { force: true });
+    else writeFileSync(developmentEdit, priorDevelopmentEdit);
+    if (priorDevelopmentRefAction === undefined) rmSync(developmentRefAction, { force: true });
+    else writeFileSync(developmentRefAction, priorDevelopmentRefAction);
+    if (priorAgreement === undefined) rmSync(join(home, "agreement.json"), { force: true });
+    else writeFileSync(join(home, "agreement.json"), priorAgreement);
+    if (priorDevelopmentContext === undefined) rmSync(developmentContext, { force: true });
+    else writeFileSync(developmentContext, priorDevelopmentContext);
+    writeFileSync(pi, priorPi);
+    writeFileSync(configPath, priorConfig);
   }
-  const calls = readFileSync(piLog, "utf8")
-    .trim()
-    .split("\n")
-    .map((line: string) => JSON.parse(line));
-  assert.ok(calls.some((call: string[]) => call.includes("/ship-logic-frontend")));
-  assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), before);
-  assert.equal(readFileSync(join(worktree, "file"), "utf8"), "frontend edit");
-  assert.ok((await owner.state()).cards.some((c: { title: string }) => c.title === "开发结果待验证"));
-  rmSync(alignmentOutput);
-  rmSync(developmentOutput);
-  rmSync(developmentEdit);
-  writeFileSync(configPath, JSON.stringify(config));
-  writeFileSync(pi, originalPi);
-  writeFileSync(piLog, originalLog);
-});
+}
+
+for (const long of [false, true])
+  test(
+    long
+      ? "frontend design details that exceed the card limit ask for a shorter agreement"
+      : "trusted frontend confirmation selects its skill and cannot create a commit",
+    async () => {
+      const id = long ? "FRONT-LONG" : "FRONT-1";
+      const next = { ...item, id, rootId: id };
+      const title = long ? "确认较长的前端需求" : "确认前端需求";
+      const originalPi = readFileSync(pi, "utf8");
+      const originalLog = existsSync(piLog) ? readFileSync(piLog) : Buffer.from("");
+      writeFileSync(
+        pi,
+        originalPi.replaceAll(
+          "process.argv.includes('/ship-logic')",
+          "process.argv.some(arg => arg.startsWith('/ship-logic'))",
+        ),
+      );
+      writeFileSync(itemPath, JSON.stringify(next));
+      const config = JSON.parse(readFileSync(configPath, "utf8"));
+      writeFileSync(
+        configPath,
+        JSON.stringify({
+          ...config,
+          frontendSkill: "/ship-logic-frontend",
+          designReferences: { [next.id]: `design://${next.id}` },
+          designVerifier: [process.execPath, "-e", "process.stdout.write('fixture-revision')", "--"],
+        }),
+      );
+      writeFileSync(
+        alignmentOutput,
+        `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-confirm", title, text: `范围：头像\n验收项：${long ? "像".repeat(3970) : "显示头像"}\n待验项：无`, options: ["确认整份约定", "继续讨论"] }] })}\n\`\`\``,
+      );
+      writeFileSync(developmentOutput, "已完成开发");
+      writeFileSync(developmentEdit, "frontend edit");
+      await source.event({
+        id: `frontend-one-${id}`,
+        type: "issue.ready",
+        subject: next.id,
+        summary: "ready",
+        detail: JSON.stringify({ id: next.id, title: next.title, excluded: [], unassigned: [] }),
+      });
+      for (let i = 0; i < 150; i++) {
+        await worker.tick();
+        if ((await owner.state()).cards.some((c: { title: string }) => c.title === title)) break;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      const card = (await owner.state()).cards.find((c: { title: string }) => c.title === title);
+      assert.deepEqual(card.options, ["有设计稿", "没有设计稿", "继续讨论"]);
+      const worktree = join(home, `hasaki-worktree-${id}-avatar`);
+      const before = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
+      await owner.answer(card.id, { choice: 0 });
+      let confirmation;
+      for (let i = 0; i < 150; i++) {
+        await worker.tick();
+        confirmation = (await owner.state()).cards.find(
+          (c: { id: number; title: string; state: string }) =>
+            c.title === (long ? "请精简需求约定" : title) && c.state === "open" && c.id !== card.id,
+        );
+        if (confirmation && worker.entries().length === 0) break;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      assert.ok(confirmation);
+      if (long) {
+        assert.deepEqual(confirmation.options, ["继续对齐", "稍后处理"]);
+        assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), before);
+        assert.equal(readFileSync(join(worktree, "file"), "utf8").trim(), "base");
+      } else {
+        assert.deepEqual(confirmation.options, ["确认前端设计开发", "继续讨论"]);
+        assert.match(confirmation.text, /design:\/\/FRONT-1/);
+        assert.match(confirmation.text, /fixture-revision/);
+        await owner.answer(confirmation.id, { choice: 0 });
+        for (let i = 0; i < 150; i++) {
+          await worker.tick();
+          if (readFileSync(launchLog, "utf8").includes("development") && worker.entries().length === 0) break;
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        const calls = readFileSync(piLog, "utf8")
+          .trim()
+          .split("\n")
+          .map((line: string) => JSON.parse(line));
+        assert.ok(calls.some((call: string[]) => call.includes("/ship-logic-frontend")));
+        assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), before);
+        assert.equal(readFileSync(join(worktree, "file"), "utf8"), "frontend edit");
+        assert.ok((await owner.state()).cards.some((c: { title: string }) => c.title === "开发结果待验证"));
+      }
+      rmSync(alignmentOutput);
+      rmSync(developmentOutput);
+      rmSync(developmentEdit);
+      writeFileSync(configPath, JSON.stringify(config));
+      writeFileSync(pi, originalPi);
+      writeFileSync(piLog, originalLog);
+    },
+  );
 
 test("design choice pauses when frontend skill is missing", async () => {
   const next = { ...item, id: "MISSING-FRONT-1", rootId: "MISSING-FRONT-1" };
@@ -3483,6 +4290,10 @@ async function screenshotRecovery(
       if (installState === "installed-writeback" || installState === "installed-staged-writeback") {
         localGit("read-tree", commit);
         writeFileSync(revisionFile, "fixture-revision-2");
+        if (installState === "installed-writeback") {
+          const updatedItem = JSON.parse(readFileSync(itemPath, "utf8"));
+          writeFileSync(itemPath, JSON.stringify({ ...updatedItem, description: "安装后新增的实质需求" }));
+        }
         const installedIndex = localGit("write-tree");
         const installedRef = localGit("rev-parse", "HEAD");
         const installedObjects = localGit(
@@ -6120,7 +6931,7 @@ test("tracker recovery resumes development with the original answer and session"
   rmSync(alignmentOutput);
 });
 
-test("an old development answer cannot reopen work after a newer agreement is accepted", async () => {
+test("an old development continuation cannot resume after material-conflict generation advances", async () => {
   const next = { ...item, id: "STALE-ANSWER-199", rootId: "STALE-ANSWER-199" };
   const developments = () =>
     readFileSync(itemLaunchLog, "utf8")
@@ -6162,21 +6973,16 @@ test("an old development answer cannot reopen work after a newer agreement is ac
     await send("stale-first");
     await approveAgreement(await waitCard("旧约定"));
     const oldQuestion = await waitCard("旧开发问题");
-    writeFileSync(alignmentOutput, proposal("新约定", "范围：新\n验收项：新\n待验项：无"));
-    await send("stale-second");
-    await approveAgreement(await waitCard("新约定"));
-    await waitCard("旧开发问题");
-    for (let i = 0; i < 150; i++) {
-      await worker.tick();
-      if (developments().length === 2 && worker.entries().length === 0) break;
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    }
-    const before = developments().length;
     const stateDir = join(repo, ".git", "issue-tracker-workspaces");
     const digest = createHash("sha256").update(next.id).digest("hex");
+    const generation = join(stateDir, `${digest}.conflict-generation`);
+    const agreement = join(stateDir, `${digest}.agreement-current.json`);
     const binding = join(stateDir, `${digest}.development-current.json`);
-    assert.equal(before, 2);
-    const currentBinding = readFileSync(binding, "utf8");
+    const oldAgreement = readFileSync(agreement, "utf8");
+    const oldBinding = readFileSync(binding, "utf8");
+    const before = developments().length;
+    assert.equal(before, 1);
+    writeFileSync(generation, "1");
     await owner.answer(oldQuestion.id, { choice: 0 });
     for (let i = 0; i < 150; i++) {
       await worker.tick();
@@ -6190,7 +6996,8 @@ test("an old development answer cannot reopen work after a newer agreement is ac
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
     assert.equal(developments().length, before);
-    assert.equal(readFileSync(binding, "utf8"), currentBinding);
+    assert.equal(readFileSync(binding, "utf8"), oldBinding);
+    assert.equal(readFileSync(agreement, "utf8"), oldAgreement);
   } finally {
     writeFileSync(itemPath, JSON.stringify(item));
     for (const path of [alignmentOutput, developmentOutput, cmuxState, piLog, launchLog]) rmSync(path, { force: true });
