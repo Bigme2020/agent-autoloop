@@ -295,6 +295,46 @@ test("a coalesced resume claim needs exact cancellation proof after the controll
       dependencies.why = async () => facts;
       assert.deepEqual(await stopActiveRuns(dependencies), { stopped: [], paused: [item.id] });
     }
+    const unknown = {
+      changes: [
+        {
+          table: "runs",
+          key: "41",
+          row: { id: 41, rule: run.rule, state: "unknown", issued: 101, agent: "receive", rules_version: 5 },
+        },
+      ],
+    };
+    const rules = {
+      seq: 5,
+      changes: [
+        { table: "config", key: "rules", row: { version: 5, value: { agents: { receive: { worker: "receiver" } } } } },
+      ],
+    };
+    dependencies.why = async () => [rules, { changes }, unknown];
+    assert.deepEqual(await stopActiveRuns(dependencies, recover), pending, "unknown alone cannot settle the journal");
+    const dependenciesWithVerifier = { ...dependencies, verifyQuiescence: async () => undefined as unknown };
+    assert.deepEqual(await stopActiveRuns(dependenciesWithVerifier, recover), pending);
+    dependenciesWithVerifier.verifyQuiescence = async () => ({
+      worker: "receiver",
+      run: 42,
+      issued: 101,
+      evidence: "reboot confirmed",
+    });
+    assert.deepEqual(await stopActiveRuns(dependenciesWithVerifier, recover), pending);
+    dependenciesWithVerifier.verifyQuiescence = async () => ({
+      worker: "receiver",
+      run: 41,
+      issued: 101,
+      evidence: "reboot confirmed",
+    });
+    assert.deepEqual(await stopActiveRuns(dependenciesWithVerifier, recover), { stopped: [item.id], paused: [] });
+    assert.equal(
+      JSON.parse(readFileSync(`${fence}.resume-unproven-${attempt}`, "utf8")).quiescence.evidence,
+      "reboot confirmed",
+    );
+    assert.equal(readFileSync(fence, "utf8"), marker);
+    assert.notEqual(issueResumeChallenge(dir, item.id, reference), challenge);
+    writeFileSync(journalPath, journal);
     dependencies.why = async () => [terminal];
     assert.deepEqual(await stopActiveRuns(dependencies), pending, "terminal proof alone does not resolve the journal");
     assert.deepEqual(await stopActiveRuns(dependencies, { ...recover, attempt: "wrong" }), pending);

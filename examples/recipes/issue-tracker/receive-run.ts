@@ -249,7 +249,8 @@ try {
     const turnsDir = join(stateDir, "turns");
     mkdirSync(turnsDir, { recursive: true, mode: 0o700 });
     const path = join(turnsDir, `${run}.json`);
-    if (existsSync(path)) {
+    const exists = existsSync(path);
+    if (exists) {
       const saved = JSON.parse(readFileSync(path, "utf8"));
       if (
         typeof saved.key !== "string" ||
@@ -264,9 +265,16 @@ try {
         throw new Error("Invalid run checkpoint");
       checkpoint = saved;
     } else {
-      const temporary = `${path}.${process.pid}.tmp`;
-      writeFileSync(temporary, JSON.stringify(selected), { mode: 0o600 });
-      renameSync(temporary, path);
+      durableMarker(path, selected);
+    }
+    // A previous process may have stopped just after renaming the checkpoint.
+    for (const entry of exists ? [path, turnsDir, stateDir] : [stateDir]) {
+      const fd = openSync(entry, "r");
+      try {
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
     }
   }
   if (checkpoint.pending) unlockPending = lockWorkspace(stateDir, `pending:${checkpoint.pending}`);

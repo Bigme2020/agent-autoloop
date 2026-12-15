@@ -4418,7 +4418,19 @@ test("failed checks, changed content and lost eligibility never install a commit
       const design = hub.claimNext("receiver", "resume-design", designTime);
       assert.ok(design);
       const designInput = join(home, "resume-design.json");
-      writeFileSync(designInput, JSON.stringify(design.context));
+      const answer = design.context.answers[0];
+      assert.ok(answer);
+      const token = "a".repeat(64);
+      const wake = `issue-pending:${token}`;
+      const pending = join(stateDir, "pending-dispatches");
+      mkdirSync(pending, { recursive: true });
+      writeFileSync(join(pending, `${token}.json`), JSON.stringify({ reference: answer.about.split("\n")[0], answer }));
+      const designContext = {
+        ...design.context,
+        answers: [],
+        timers: [{ key: wake, about: wake, at: new Date(designTime).toISOString() }],
+      };
+      writeFileSync(designInput, JSON.stringify(designContext));
       const selectedEnv = {
         ...process.env,
         AGENT_AUTOLOOP_CONTEXT: designInput,
@@ -4434,6 +4446,33 @@ test("failed checks, changed content and lost eligibility never install a commit
       assert.ok(selectedReceipt, selected.stderr);
       const selectedReplay = spawnSync(process.execPath, [receiver], { cwd: repo, env: selectedEnv, encoding: "utf8" });
       assert.equal(selectedReplay.stdout, selected.stdout, selectedReplay.stderr);
+      const checkpoint = join(realpathSync(stateDir), "turns", `${design.run}.json`);
+      const key = createHash("sha256").update(`issue-receiver-pending:${wake}`).digest("hex");
+      assert.deepEqual(JSON.parse(readFileSync(checkpoint, "utf8")), { key, pending: wake });
+      const cached = join(realpathSync(stateDir), "receipts", `${key}.txt`);
+      const cachedInventory = readFileSync(`${cached}.inputs`, "utf8");
+      const cachedReceipt = readFileSync(cached, "utf8");
+      const added = {
+        ...design.context.events[0],
+        id: "merged-after-design",
+        source: "issue-tracker",
+        type: "issue.ready",
+        detail: JSON.stringify({ id, excluded: [], unassigned: [] }),
+      };
+      writeFileSync(designInput, JSON.stringify({ ...designContext, events: [...designContext.events, added] }));
+      const mergedReplay = spawnSync(process.execPath, [receiver], { cwd: repo, env: selectedEnv, encoding: "utf8" });
+      const merged = resultFrom(readMessage(mergedReplay.stdout), {}).result;
+      assert.deepEqual(merged?.ask, selectedReceipt.ask, mergedReplay.stderr);
+      assert.equal(merged?.later?.length, 1);
+      const deferred = merged?.later?.[0]?.about?.split(":")[1];
+      assert.ok(deferred);
+      const { reference } = JSON.parse(readFileSync(join(pending, `${deferred}.json`), "utf8"));
+      assert.equal(
+        JSON.parse(readFileSync(join(stateDir, "dispatches", `${reference.split(":")[1]}.json`), "utf8")).id,
+        added.id,
+      );
+      assert.equal(readFileSync(cached, "utf8"), cachedReceipt);
+      assert.equal(readFileSync(`${cached}.inputs`, "utf8"), cachedInventory);
       hub.finish(design.run, design.token, selectedReceipt, designTime);
       const confirm = (await owner.state()).cards.find(
         (entry: { id: number; title: string; state: string }) =>
@@ -4473,6 +4512,24 @@ test("failed checks, changed content and lost eligibility never install a commit
         .trim()
         .split("\n")
         .map((line) => JSON.parse(line));
+      const checkpointIndex = trace.findIndex(([action, , to]) => action === "rename" && to === checkpoint);
+      const designInventory = trace.findIndex(([action, , to]) => action === "rename" && to === `${cached}.inputs`);
+      assert.ok(checkpointIndex >= 0 && designInventory > checkpointIndex, "checkpoint must precede input inventory");
+      assert.ok(
+        trace
+          .slice(0, checkpointIndex)
+          .some(([action, path]) => action === "sync" && path === trace[checkpointIndex][1]),
+      );
+      assert.ok(
+        trace
+          .slice(checkpointIndex + 1, designInventory)
+          .some(([action, path]) => action === "sync" && path === join(canonicalState, "turns")),
+      );
+      assert.ok(
+        trace
+          .slice(checkpointIndex + 1, designInventory)
+          .some(([action, path]) => action === "sync" && path === canonicalState),
+      );
       const archiveIndex = trace.findIndex(
         ([action, , to]) => action === "rename" && to?.startsWith(`${canonicalMarker}.recovered-`),
       );

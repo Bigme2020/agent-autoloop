@@ -36,10 +36,12 @@ type ActiveRun = {
   stopping?: boolean;
   cancelCondition?: unknown;
 };
-type Fact = { type?: string; meta?: unknown; changes: { table: string; key: string; row: unknown }[] };
+type Fact = { seq?: number; type?: string; meta?: unknown; changes: { table: string; key: string; row: unknown }[] };
+export type QuiescenceTarget = { worker: string; run: number; issued: number };
 export type StopActiveDependencies = {
   state(): Promise<{ runs: ActiveRun[] }>;
   why(run: number): Promise<Fact[]>;
+  verifyQuiescence?(target: QuiescenceTarget): Promise<unknown>;
   detail(id: string): Promise<unknown>;
   cancel(run: number, condition: CancelCondition, attempt: string): Promise<unknown>;
   // This callback sends the notification itself; it must not call stopWorkspace.
@@ -56,7 +58,7 @@ function trackerEvent(event: RunEvent): boolean {
   return event.source === "issue-tracker" && ["issue.ready", "issue.resume"].includes(event.type);
 }
 function runEventBinding(
-  run: ActiveRun,
+  run: { id: number; events?: RunEvent[] },
   facts: Fact[],
   condition: CancelCondition,
   currentChallenge: (id: string) => string | undefined,
@@ -80,8 +82,12 @@ function runEventBinding(
   }
   if (!hasRun || linked.size !== condition.events.length || condition.events.some((id) => !linked.has(id))) return null;
   const members = condition.events.map((id) => events.get(id)).reverse();
-  if (members.some((event) => !event) || run.events.length !== Math.min(members.length, 20)) return null;
-  if (run.events.some((event, index) => event.source !== members[index]?.source || event.type !== members[index]?.type))
+  if (members.some((event) => !event)) return null;
+  if (
+    run.events &&
+    (run.events.length !== Math.min(members.length, 20) ||
+      run.events.some((event, index) => event.source !== members[index]?.source || event.type !== members[index]?.type))
+  )
     return null;
   const resumes = members.flatMap((event) => {
     if (event?.source !== "issue-tracker" || event.type !== "issue.resume") return [];
@@ -155,12 +161,30 @@ function cancellationMatches(facts: Fact[], run: number, attempt: string, condit
     );
   }).length;
 }
-function terminalRun(facts: Fact[], run: number, rule: string): boolean {
-  const row = object(
+function latestRun(facts: Fact[], run: number) {
+  return object(
     facts.flatMap((fact) => fact.changes).findLast((change) => change.table === "runs" && change.key === String(run))
       ?.row,
   );
-  return row?.id === run && row.rule === rule && ["done", "nothing", "cancelled"].some((state) => row.state === state);
+}
+function unknownTarget(facts: Fact[], run: number, rule: string, issued: number): QuiescenceTarget | undefined {
+  const row = latestRun(facts, run);
+  if (
+    row?.id !== run ||
+    row.rule !== rule ||
+    row.state !== "unknown" ||
+    row.issued !== issued ||
+    typeof row.agent !== "string"
+  )
+    return;
+  const config = object(
+    facts
+      .find((fact) => fact.seq === row.rules_version)
+      ?.changes.find((change) => change.table === "config" && change.key === "rules")?.row,
+  );
+  if (config?.version !== row.rules_version) return;
+  const agent = object(object(object(config?.value)?.agents)?.[row.agent]);
+  if (typeof agent?.worker === "string" && agent.worker) return { worker: agent.worker, run, issued };
 }
 function isWorkItem(value: unknown): value is WorkItem {
   const row = object(value);
@@ -307,8 +331,34 @@ export async function stopActiveRuns(
             return true;
           }
           if (recovery) {
-            if (!terminalRun(facts, run, deps.rule)) return false;
-            durableMarker(`${path}.resume-unproven-${attempt}`, { ...binding, cancel });
+            if (matches !== 0) return false;
+            const row = latestRun(facts, run);
+            if (row?.id !== run || row.rule !== deps.rule) return false;
+            let quiescence: (QuiescenceTarget & { evidence: string }) | undefined;
+            if (!["done", "nothing", "cancelled"].some((state) => row.state === state)) {
+              const check = (facts: Fact[]) => {
+                const target = unknownTarget(facts, run, deps.rule, condition.issued);
+                const origin = runEventBinding({ id: run }, facts, condition, (candidate) =>
+                  candidate === id ? binding.challenge : undefined,
+                );
+                if (target && origin?.challenge === binding.challenge) return target;
+              };
+              const target = check(facts);
+              if (!target || !deps.verifyQuiescence) return false;
+              const proof = object(await deps.verifyQuiescence(target));
+              if (
+                proof?.worker !== target.worker ||
+                proof.run !== run ||
+                proof.issued !== target.issued ||
+                typeof proof.evidence !== "string" ||
+                !proof.evidence.trim()
+              )
+                return false;
+              const current = check(await deps.why(run));
+              if (current?.worker !== target.worker) return false;
+              quiescence = { ...target, evidence: proof.evidence };
+            }
+            durableMarker(`${path}.resume-unproven-${attempt}`, { ...binding, cancel, quiescence });
             rotateResume(path, binding);
             return true;
           }

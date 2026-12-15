@@ -1,6 +1,8 @@
 // Failure modes: a stop controller accepts unavailable or malformed tracker details; it cancels a run not bound by owner why; it cancels before the durable fence; a real reissued claim is stopped by an old condition; or owner cancellation does not stop the live worker process and its child.
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,6 +11,7 @@ import { setup } from "./helpers.ts";
 import { stopActiveRuns } from "../examples/recipes/issue-tracker/stop-active.ts";
 import type { WorkItem } from "../examples/recipes/issue-tracker/eligibility.ts";
 import { stopFencePath } from "../examples/recipes/issue-tracker/stop-fence.ts";
+import { resumeEventId, resumeSubject } from "../examples/recipes/issue-tracker/stopped-resume.ts";
 import { HubError, hubClient } from "../protocol/client.ts";
 
 const home = setup("issue-stop-loopback");
@@ -50,7 +53,7 @@ writeFileSync(
     rules: [
       {
         name: "issue-tracker-receive",
-        when: { source: "issue-tracker", types: ["issue.ready"] },
+        when: { source: "issue-tracker", types: ["issue.ready", "issue.resume"] },
         to: "receiver",
         cwd: folder,
       },
@@ -68,6 +71,102 @@ async function until<T>(read: () => Promise<T>, condition: (value: T) => boolean
   }
   assert.fail("timed out waiting for loopback state");
 }
+
+test("owner recovery of an unknown claim requires exact independent worker proof", async (t) => {
+  const runtime = await import("../host/runtime.ts");
+  const { serve } = await import("../host/http.ts");
+  const ownerKey = runtime.addKey("owner", "recovery-owner");
+  const server = serve(0);
+  const controller = mkdtempSync(join(tmpdir(), "issue-stop-unknown-cli-"));
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+    rmSync(controller, { recursive: true, force: true });
+  });
+  await new Promise<void>((resolve) => server.once("listening", resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const hubUrl = `http://127.0.0.1:${address.port}`;
+  const owner = hubClient(hubUrl, ownerKey);
+  const at = Date.now();
+  const challenge = "b".repeat(64);
+  runtime.ingest(
+    "issue-tracker",
+    {
+      id: resumeEventId(item.id, challenge),
+      type: "issue.resume",
+      subject: resumeSubject(item.id),
+      detail: JSON.stringify({ id: item.id, challenge }),
+    },
+    at,
+  );
+  const job = runtime.claimNext("receiver", "unknown-cli", at);
+  assert.ok(job);
+  const { cancelCondition: condition } = (await owner.state()).runs.find((row: { id: number }) => row.id === job.run);
+  const afterLease = at + 301_000;
+  runtime.heartbeat("receiver", [], afterLease);
+  runtime.sweep(afterLease);
+  assert.equal((await owner.state()).runs.find((row: { id: number }) => row.id === job.run).state, "unknown");
+
+  const stateDirectory = join(controller, "state");
+  const verifierHome = join(controller, "verifier-home");
+  mkdirSync(stateDirectory);
+  mkdirSync(verifierHome);
+  const fence = stopFencePath(stateDirectory, item.id);
+  const contents = JSON.stringify({ id: item.id, title: item.title });
+  const attempt = randomUUID();
+  const journal = {
+    contents,
+    reference: `issue-tracker-dispatch:${"a".repeat(64)}`,
+    challenge,
+    cancel: { run: job.run, attempt, condition },
+  };
+  writeFileSync(fence, contents);
+  writeFileSync(`${fence}.resume`, JSON.stringify(journal));
+  const verifier = join(controller, "isolate");
+  writeFileSync(verifier, '#!/bin/sh\nexec "$@"\n', { mode: 0o700 });
+  const quiescenceVerifier = join(controller, "quiescence");
+  const target = { worker: "receiver", run: job.run, issued: condition.issued };
+  const proof = { ...target, evidence: "fake verified retirement #27" };
+  writeFileSync(
+    quiescenceVerifier,
+    `#!${process.execPath}\nconst requested = JSON.parse(process.argv[2]);\nif (JSON.stringify(requested) !== ${JSON.stringify(JSON.stringify(target))}) process.exit(2);\nconsole.log(${JSON.stringify(JSON.stringify(proof))});\n`,
+    { mode: 0o700 },
+  );
+  const ownerKeyFile = join(controller, "owner.key");
+  writeFileSync(ownerKeyFile, ownerKey);
+  const config = join(controller, "stop.json");
+  const settings = {
+    hubUrl,
+    stateDirectory,
+    ownerKeyFile,
+    verifier,
+    verifierHome,
+    collectorKeyFile: join(controller, "source.key"),
+    categoryId: item.categoryId,
+    memberId: item.ownerId,
+  };
+  const runRecovery = () =>
+    promisify(execFile)(process.execPath, [
+      "examples/recipes/issue-tracker/stop-run.ts",
+      config,
+      "--recover-resume",
+      item.id,
+      attempt,
+    ]);
+  writeFileSync(config, JSON.stringify(settings));
+  await assert.rejects(runRecovery());
+  assert.deepEqual(JSON.parse(readFileSync(`${fence}.resume`, "utf8")), journal);
+  writeFileSync(config, JSON.stringify({ ...settings, quiescenceVerifier }));
+  const { stdout } = await runRecovery();
+  assert.deepEqual(JSON.parse(stdout), { stopped: [item.id], paused: [] });
+  assert.deepEqual(JSON.parse(readFileSync(`${fence}.resume-unproven-${attempt}`, "utf8")), {
+    ...journal,
+    quiescence: proof,
+  });
+  assert.equal(readFileSync(fence, "utf8"), contents);
+  assert.notEqual(JSON.parse(readFileSync(`${fence}.resume`, "utf8")).challenge, journal.challenge);
+});
 
 test("owner stop controller preserves a reissued claim when its original condition becomes stale", async (t) => {
   const runtime = await import("../host/runtime.ts");

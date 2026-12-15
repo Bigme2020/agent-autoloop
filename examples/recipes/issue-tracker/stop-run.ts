@@ -30,6 +30,8 @@ async function main(configPath: string, recovery?: { item: string; attempt: stri
     throw new Error("Stop controller requires a loopback hub URL");
   const verifier = path("verifier");
   const verifierHome = path("verifierHome");
+  const quiescenceVerifier =
+    recovery && fields.quiescenceVerifier !== undefined ? path("quiescenceVerifier") : undefined;
   const ownerKeyFile = path("ownerKeyFile");
   const collectorKeyFile = required("collectorKeyFile");
   if (!isAbsolute(collectorKeyFile) || collectorKeyFile === ownerKeyFile)
@@ -50,6 +52,17 @@ async function main(configPath: string, recovery?: { item: string; attempt: stri
     state: owner.state,
     why: owner.why,
     cancel: owner.cancel,
+    ...(quiescenceVerifier && {
+      async verifyQuiescence(target) {
+        const { stdout } = await execute(verifier, [quiescenceVerifier, JSON.stringify(target)], {
+          cwd: verifierHome,
+          env: { HOME: verifierHome, PATH: servicePath },
+          timeout: 15_000,
+          maxBuffer: 4096,
+        });
+        return JSON.parse(stdout);
+      },
+    }),
     async detail(id) {
       const { stdout } = await execute(verifier, [process.execPath, detailRunner, id, ownerKeyFile, collectorKeyFile], {
         cwd: verifierHome,
