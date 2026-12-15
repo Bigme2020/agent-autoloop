@@ -821,8 +821,20 @@ try {
       : [];
     if (!Array.isArray(savedConflicts)) throw new Error("Invalid unresolved material conflicts");
     const previousMaterialConflicts = new Map<string, string | null>();
+    type ConflictRuling = { key: string; card: number; title: string; choice: string };
+    const materialRulings = new Map<string, ConflictRuling>();
     for (const question of savedConflicts) {
-      if (typeof question === "string") previousMaterialConflicts.set(question, null);
+      if (question?.kind === "ruling") {
+        const { key, card, title, choice } = question;
+        if (
+          typeof key !== "string" ||
+          !Number.isSafeInteger(card) ||
+          typeof title !== "string" ||
+          typeof choice !== "string"
+        )
+          throw new Error("Invalid saved material ruling");
+        materialRulings.set(key, { key, card, title, choice });
+      } else if (typeof question === "string") previousMaterialConflicts.set(question, null);
       else if (question && typeof question.key === "string" && typeof question.about === "string")
         previousMaterialConflicts.set(question.key, question.once === true ? question.about : null);
       else throw new Error("Invalid unresolved material conflict");
@@ -1046,6 +1058,7 @@ try {
     const materialContext = {
       ...recovered.context,
       decided: [],
+      materialRulings: [...materialRulings.values()],
       answers: recovered.context.answers
         .filter(
           (answer: { about?: unknown }) =>
@@ -2236,9 +2249,18 @@ try {
             Array.isArray(answer.options) &&
             Number.isInteger(answer.choice) &&
             answer.choice >= 0 &&
-            answer.choice < answer.options.length
+            answer.choice < answer.options.length &&
+            typeof answer.options[answer.choice] === "string" &&
+            typeof answer.title === "string" &&
+            Number.isSafeInteger(answer.card)
           ) {
             unresolvedMaterialConflicts.delete(key);
+            materialRulings.set(key, {
+              key,
+              card: answer.card,
+              title: answer.title,
+              choice: answer.options[answer.choice],
+            });
           }
         }
         const newQuestions = new Map<string, string>();
@@ -2253,6 +2275,7 @@ try {
               : `${reference}\n${key}\n${randomBytes(16).toString("hex")}`);
           newQuestions.set(key, about);
           unresolvedMaterialConflicts.set(key, about);
+          materialRulings.delete(key);
         }
         const hasUnresolvedMaterialConflict = unresolvedMaterialConflicts.size > 0;
         const normalized = asks
@@ -2277,9 +2300,14 @@ try {
               )
                 throw new Error("Invalid complete agreement");
               const options = ["有设计稿", "没有设计稿", "继续讨论"];
+              const rulings = [...materialRulings.values()];
+              const rulingText = rulings.map(({ title, choice }) => `${title}：${choice}`.replace(/\s+/g, " "));
+              const lines = text.trimEnd().split("\n");
+              if (rulingText.length) lines[1] += `。已确认的裁定：${rulingText.join("；")}`;
               const agreement = {
                 title: entry.title,
-                text: entry.text,
+                text: lines.join("\n"),
+                ...(rulings.length ? { rulings } : {}),
                 options,
                 materialSnapshot: createHash("sha256").update(JSON.stringify(result.materials)).digest("hex"),
                 version: randomBytes(32).toString("hex"),
@@ -2288,7 +2316,12 @@ try {
               const agreementPath = join(agreementDir, `${digest}.${hash}.json`);
               if (!existsSync(agreementPath))
                 writeFileSync(agreementPath, JSON.stringify(agreement), { mode: 0o600, flag: "wx" });
-              return { ...entry, options, about: issueRoute("design", hash, entry.title, options) };
+              return {
+                ...entry,
+                text: agreement.text,
+                options,
+                about: issueRoute("design", hash, entry.title, options),
+              };
             }
             const conflictAbout = typeof entry.key === "string" ? newQuestions.get(entry.key) : undefined;
             return {
@@ -2314,7 +2347,7 @@ try {
             };
           });
         mkdirSync(materialConflictsDir, { recursive: true, mode: 0o700 });
-        if (hasUnresolvedMaterialConflict) {
+        if (hasUnresolvedMaterialConflict || materialRulings.size) {
           if ([...unresolvedMaterialConflicts.keys()].some((key) => !previousMaterialConflicts.has(key))) {
             const generationTemp = `${conflictGenerationPath}.${process.pid}.tmp`;
             writeFileSync(generationTemp, String(conflictGeneration + 1), { mode: 0o600 });
@@ -2323,11 +2356,12 @@ try {
           const temporary = `${materialConflictsPath}.${process.pid}.tmp`;
           writeFileSync(
             temporary,
-            JSON.stringify(
-              [...unresolvedMaterialConflicts].map(([key, about]) =>
+            JSON.stringify([
+              ...[...unresolvedMaterialConflicts].map(([key, about]) =>
                 about === null ? key : { key, about, once: true },
               ),
-            ),
+              ...[...materialRulings.values()].map((ruling) => ({ kind: "ruling", ...ruling })),
+            ]),
             { mode: 0o600 },
           );
           renameSync(temporary, materialConflictsPath);

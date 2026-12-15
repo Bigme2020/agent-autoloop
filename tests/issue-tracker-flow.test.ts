@@ -2638,6 +2638,8 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
     assert.ok(agreement);
+    assert.match(agreement.text, /工单、PRD 和设计稿的验收要求不一致：按工单/);
+    assert.match(agreement.text, /工单和设计稿的范围不一致：只做头像预览/);
     assert.deepEqual(agreement.options, ["有设计稿", "没有设计稿", "继续讨论"]);
     const materials = JSON.parse(
       readFileSync(join(repo, ".git", "issue-tracker-workspaces", `${digest}.materials.json`), "utf8"),
@@ -2697,10 +2699,7 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
     }
     const launches = readFileSync(launchLog, "utf8").trim().split("\n");
     assert.deepEqual(launches, ["alignment", "alignment", "alignment", "alignment", "development"]);
-    assert.equal(
-      JSON.parse(readFileSync(join(home, "agreement.json"), "utf8")).text,
-      "范围：头像预览\n验收项：按工单确认头像要求，并按设计稿限制范围\n待验项：无",
-    );
+    assert.equal(JSON.parse(readFileSync(join(home, "agreement.json"), "utf8")).text, agreement.text);
     assert.ok(existsSync(join(repo, ".git", "issue-tracker-workspaces", "agreements")));
   } finally {
     if (priorAlignment === undefined) rmSync(alignmentOutput, { force: true });
