@@ -191,6 +191,92 @@ test("mid-launch reassignment cancels only the run linked to the current stopped
   }
 });
 
+test("a coalesced resume claim needs exact cancellation proof after the controller restarts", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-stop-resume-lost-"));
+  try {
+    const fence = stopFencePath(dir, item.id);
+    const marker = JSON.stringify({ id: item.id, title: item.title, run: 19 });
+    writeFileSync(fence, marker);
+    writeFileSync(`${fence}.cancelled`, "19\n");
+    writeFileSync(`${fence}.reported`, "reported\n");
+    const reference = `issue-tracker-dispatch:${"b".repeat(64)}`;
+    const challenge = issueResumeChallenge(dir, item.id, reference);
+    assert.ok(challenge);
+    const event = { source: "issue-tracker", type: "issue.resume" };
+    const answer = { source: "issue-tracker", type: "card.answered" };
+    const staleChallenge = "c".repeat(64);
+    const condition = { issued: 101, events: [77, 78, 79] };
+    const { dependencies, calls } = deps(dir, async () => ({ ...item, ownerId: "other" }));
+    dependencies.state = async () => ({
+      runs: [{ ...run, events: [event, event, answer], cancelCondition: condition }],
+    });
+    const changes = [
+      { table: "runs", key: "41", row: { id: 41 } },
+      { table: "run_events", key: "41:77", row: { run_id: 41, event_id: 77 } },
+      { table: "run_events", key: "41:78", row: { run_id: 41, event_id: 78 } },
+      { table: "run_events", key: "41:79", row: { run_id: 41, event_id: 79 } },
+      {
+        table: "events",
+        key: "79",
+        row: {
+          ...event,
+          id: 79,
+          subject: resumeSubject(item.id),
+          key: resumeEventId(item.id, staleChallenge),
+          detail: JSON.stringify({ id: item.id, challenge: staleChallenge }),
+        },
+      },
+      { table: "events", key: "77", row: { ...answer, id: 77, subject: resumeSubject(item.id), key: "card:3" } },
+      {
+        table: "events",
+        key: "78",
+        row: {
+          ...event,
+          id: 78,
+          subject: resumeSubject(item.id),
+          key: resumeEventId(item.id, challenge),
+          detail: JSON.stringify({ id: item.id, challenge }),
+        },
+      },
+    ];
+    dependencies.why = async () => [{ changes: changes.filter((change) => change.key !== "41:77") }];
+    assert.deepEqual(await stopActiveRuns(dependencies), { stopped: [], paused: [String(run.id)] });
+    dependencies.why = async () => [{ changes }];
+    let attempt: string | undefined;
+    dependencies.cancel = async (id, sent, nonce) => {
+      assert.equal(id, run.id);
+      assert.deepEqual(sent, condition);
+      attempt = nonce;
+      dependencies.why = async () => {
+        throw new Error("controller offline");
+      };
+      throw new Error("response lost");
+    };
+    await assert.rejects(stopActiveRuns(dependencies), /controller offline|response lost/);
+    assert.ok(attempt);
+    dependencies.state = async () => ({ runs: [] });
+    const fact = { type: "cancel", changes: [], meta: { run: run.id, attempt, condition } };
+    for (const facts of [
+      [{ ...fact, meta: { ...fact.meta, condition: { ...condition, events: [78] } } }],
+      [fact, fact],
+    ]) {
+      dependencies.why = async () => facts;
+      assert.deepEqual(await stopActiveRuns(dependencies), { stopped: [], paused: [item.id] });
+    }
+    dependencies.why = async () => [fact];
+    assert.deepEqual(await stopActiveRuns(dependencies), { stopped: [item.id], paused: [] });
+    const rotated = issueResumeChallenge(dir, item.id, reference);
+    assert.ok(rotated);
+    assert.notEqual(rotated, challenge);
+    assert.deepEqual(await stopActiveRuns(dependencies), { stopped: [], paused: [] });
+    assert.equal(issueResumeChallenge(dir, item.id, reference), rotated);
+    assert.equal(readFileSync(fence, "utf8"), marker);
+    assert.deepEqual(calls, []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("an unresolved ref transaction pauses the controller before cancellation or notification", async () => {
   const dir = mkdtempSync(join(tmpdir(), "issue-stop-active-"));
   try {

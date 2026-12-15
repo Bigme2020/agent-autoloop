@@ -16,7 +16,12 @@ export function resumeGeneration(state: string, id: string) {
   return existsSync(path) ? readFileSync(path, "utf8") : undefined;
 }
 
-export function stoppedResume(state: string, id: string, reference?: string) {
+export function stoppedResume(
+  state: string,
+  id: string,
+  reference?: string,
+  includePending = false,
+): { contents: string; challenge: string; reference: string; cancel?: unknown } | undefined {
   const path = stopFencePath(state, id);
   if (!existsSync(path)) return undefined;
   const contents = readFileSync(path, "utf8");
@@ -24,14 +29,23 @@ export function stoppedResume(state: string, id: string, reference?: string) {
   if (marker.id !== id || stopFencePending(marker) || marker.attempt !== undefined) return undefined;
   const bindingPath = `${path}.resume`;
   if (existsSync(bindingPath)) {
-    const binding = JSON.parse(readFileSync(bindingPath, "utf8"));
+    const binding: unknown = JSON.parse(readFileSync(bindingPath, "utf8"));
     if (
+      binding &&
+      typeof binding === "object" &&
+      "contents" in binding &&
+      "challenge" in binding &&
+      "reference" in binding &&
       binding.contents === contents &&
       validChallenge(binding.challenge) &&
       typeof binding.reference === "string" &&
       /^issue-tracker-dispatch:[a-f0-9]{64}$/.test(binding.reference)
-    )
-      return { contents, challenge: binding.challenge, reference: binding.reference };
+    ) {
+      const cancel = "cancel" in binding ? binding.cancel : undefined;
+      return cancel !== undefined && !includePending
+        ? undefined
+        : { contents, challenge: binding.challenge, reference: binding.reference, cancel };
+    }
   }
   if (!reference) return undefined;
   const binding = { contents, challenge: randomBytes(32).toString("hex"), reference };

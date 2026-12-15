@@ -1407,6 +1407,26 @@ try {
     mkdirSync(agreementDir, { recursive: true, mode: 0o700 });
     const routesDir = join(stateDir, "agreement-routes");
     mkdirSync(routesDir, { recursive: true, mode: 0o700 });
+    const syncRecoveryFiles = (...paths: string[]) => {
+      for (const path of paths) {
+        const fd = openSync(path, "r");
+        try {
+          fsyncSync(fd);
+        } finally {
+          closeSync(fd);
+        }
+      }
+    };
+    const saveAlignmentReceipt = (text: string) => {
+      if (resuming) {
+        durableMarker(receiptPath, text);
+        syncRecoveryFiles(stateDir);
+      } else {
+        const temporary = `${receiptPath}.${process.pid}.tmp`;
+        writeFileSync(temporary, text, { mode: 0o600 });
+        renameSync(temporary, receiptPath);
+      }
+    };
     const issueRoute = (
       kind: string,
       hash: string,
@@ -1416,28 +1436,27 @@ try {
       screenshot?: { source: string; image: string; tree: string; head: string; nonce: string },
     ) => {
       const token = randomBytes(32).toString("hex");
-      writeFileSync(
-        join(routesDir, `${token}.json`),
-        JSON.stringify({
-          kind,
-          ...(generation ? { generation } : {}),
-          hash,
-          reference,
-          itemId,
-          session: developmentSessionFor(itemId, hash),
-          title,
-          options,
-          materials: kind === "design" ? result.materials : (route?.materials ?? result.materials),
-          ...(kind === "design" ? { baseAgreement: currentAgreement ?? null } : {}),
-          ...(kind === "agreement" ? { baseAgreement: route?.baseAgreement ?? null } : {}),
-          ...(kind === "agreement" && typeof config.frontendSkill === "string" && config.frontendSkill
-            ? { frontendSkill: config.frontendSkill }
-            : {}),
-          ...(binding ? { binding } : {}),
-          ...(screenshot ? { screenshot } : {}),
-        }),
-        { mode: 0o600, flag: "wx" },
-      );
+      const path = join(routesDir, `${token}.json`);
+      const payload = {
+        kind,
+        ...(generation ? { generation } : {}),
+        hash,
+        reference,
+        itemId,
+        session: developmentSessionFor(itemId, hash),
+        title,
+        options,
+        materials: kind === "design" ? result.materials : (route?.materials ?? result.materials),
+        ...(kind === "design" ? { baseAgreement: currentAgreement ?? null } : {}),
+        ...(kind === "agreement" ? { baseAgreement: route?.baseAgreement ?? null } : {}),
+        ...(kind === "agreement" && typeof config.frontendSkill === "string" && config.frontendSkill
+          ? { frontendSkill: config.frontendSkill }
+          : {}),
+        ...(binding ? { binding } : {}),
+        ...(screenshot ? { screenshot } : {}),
+      };
+      if (resuming) durableMarker(path, payload);
+      else writeFileSync(path, JSON.stringify(payload), { mode: 0o600, flag: "wx" });
       return `${reference}\nissue-route:${token}`;
     };
     const routeAgreement =
@@ -1550,8 +1569,15 @@ try {
       } else {
         writeFileSync(bindingPath, JSON.stringify(selected), { mode: 0o600, flag: "wx" });
       }
+      if (resuming) syncRecoveryFiles(acceptedPath, bindingPath, choicePath, agreementDir);
       const options = [mode === "frontend" ? "确认前端设计开发" : "确认逻辑开发", "继续讨论"];
       const ask = {
+        ...(resuming
+          ? {
+              key: `issue-recovery-agreement:${createHash("sha256").update(`${generation}:${turnKey}`).digest("hex")}`,
+              once: true,
+            }
+          : {}),
         title: agreement.title,
         text: `${agreement.text}${selected.design ? `\n设计资料：${selected.design.reference}\n设计版本：${selected.design.revision}` : ""}`,
         options,
@@ -1562,9 +1588,7 @@ try {
       );
       if (resultFrom(readMessage(outputText), {}).problem) throw new Error("Invalid confirmation receipt");
       saveInventory();
-      const temporary = `${receiptPath}.${process.pid}.tmp`;
-      writeFileSync(temporary, outputText, { mode: 0o600 });
-      renameSync(temporary, receiptPath);
+      saveAlignmentReceipt(outputText);
       notifyAlignment(cmux, entry);
       process.stdout.write(outputText);
     } else if (route) {
@@ -1638,14 +1662,7 @@ try {
           (path) => {
             if (stoppedResume(stateDir, itemId)?.challenge !== binding.challenge)
               throw new Error("Stop fence changed during confirmation");
-            for (const target of [agreementPath, bindingPath, agreementDir]) {
-              const fd = openSync(target, "r");
-              try {
-                fsyncSync(fd);
-              } finally {
-                closeSync(fd);
-              }
-            }
+            syncRecoveryFiles(agreementPath, bindingPath, agreementDir);
             durableMarker(currentAgreementPath, route.hash);
             archiveRecoveredStop(stateDir, itemId, path, binding.contents);
             resumeRetry = false;
@@ -2889,6 +2906,7 @@ try {
             const agreementPath = join(agreementDir, `${digest}.${hash}.json`);
             if (!existsSync(agreementPath))
               writeFileSync(agreementPath, JSON.stringify(agreement), { mode: 0o600, flag: "wx" });
+            if (resuming) syncRecoveryFiles(agreementPath, agreementDir);
             return {
               ...entry,
               ...(resuming
@@ -2935,9 +2953,7 @@ try {
             { mode: 0o600 },
           );
         saveInventory();
-        const temporary = `${receiptPath}.${process.pid}.tmp`;
-        writeFileSync(temporary, finalReceipt, { mode: 0o600 });
-        renameSync(temporary, receiptPath);
+        saveAlignmentReceipt(finalReceipt);
         if (
           asks.some((ask: unknown) => !!ask && typeof ask === "object" && "key" in ask && ask.key === "issue-material")
         )

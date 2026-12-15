@@ -45,67 +45,62 @@ export type StopActiveDependencies = {
 
 const object = (value: unknown): Record<string, unknown> | null =>
   value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
-function claimedItem(run: ActiveRun): { event: RunEvent } | null {
-  if (
-    !Number.isSafeInteger(run.id) ||
-    run.id < 1 ||
-    run.state !== "claimed" ||
-    !Array.isArray(run.events) ||
-    run.events.length !== 1
-  )
-    return null;
-  const [event] = run.events;
-  if (event.source !== "issue-tracker" || !["issue.ready", "issue.resume"].includes(event.type)) return null;
-  return { event };
+function trackerEvent(event: RunEvent): boolean {
+  return event.source === "issue-tracker" && ["issue.ready", "issue.resume"].includes(event.type);
 }
 function runEventBinding(
-  runId: number,
-  event: RunEvent,
+  run: ActiveRun,
   facts: Fact[],
   condition: CancelCondition,
+  currentChallenge: (id: string) => string | undefined,
 ): { id: string; challenge?: string } | null {
-  const linked = facts.flatMap((fact) =>
-    fact.changes
-      .filter((change) => change.table === "run_events")
-      .flatMap((change) => {
-        const row = object(change.row);
-        return row?.run_id === runId && typeof row.event_id === "number" && change.key === `${runId}:${row.event_id}`
-          ? [String(row.event_id)]
-          : [];
-      }),
-  );
-  const events = facts.flatMap((fact) =>
-    fact.changes
-      .filter((change) => change.table === "events")
-      .flatMap((change) => {
-        const row = object(change.row);
-        return row &&
-          linked.includes(change.key) &&
-          change.key === String(row.id) &&
-          row.source === event.source &&
-          row.type === event.type
-          ? [row]
-          : [];
-      }),
-  );
-  const hasRun = facts.some((fact) =>
-    fact.changes.some((change) => {
+  const linked = new Set<number>();
+  let hasRun = false;
+  const events = new Map<number, Record<string, unknown>>();
+  for (const fact of facts) {
+    for (const change of fact.changes) {
       const row = object(change.row);
-      return change.table === "runs" && change.key === String(runId) && row?.id === runId;
-    }),
-  );
-  if (!hasRun || linked.length !== 1 || events.length !== 1 || linked[0] !== String(condition.events[0])) return null;
-  try {
-    const detail = object(JSON.parse(String(events[0].detail)));
-    if (!detail || typeof detail.id !== "string" || !detail.id) return null;
-    if (event.type === "issue.resume") {
-      const { id, challenge } = detail;
-      return validChallenge(challenge) &&
-        events[0].key === resumeEventId(id, challenge) &&
-        events[0].subject === resumeSubject(id)
-        ? { id, challenge }
-        : null;
+      if (change.table === "runs" && change.key === String(run.id) && row?.id === run.id) hasRun = true;
+      if (change.table === "run_events" && change.key.startsWith(`${run.id}:`)) {
+        const id = Number(change.key.split(":")[1]);
+        if (!row) linked.delete(id);
+        else if (row.run_id === run.id && row.event_id === id && change.key === `${run.id}:${id}`) linked.add(id);
+        else return null;
+      }
+      if (change.table === "events" && row && typeof row.id === "number" && change.key === String(row.id))
+        events.set(row.id, row);
     }
+  }
+  if (!hasRun || linked.size !== condition.events.length || condition.events.some((id) => !linked.has(id))) return null;
+  const members = condition.events.map((id) => events.get(id)).reverse();
+  if (members.some((event) => !event) || run.events.length !== Math.min(members.length, 20)) return null;
+  if (run.events.some((event, index) => event.source !== members[index]?.source || event.type !== members[index]?.type))
+    return null;
+  const resumes = members.flatMap((event) => {
+    if (event?.source !== "issue-tracker" || event.type !== "issue.resume") return [];
+    let detail: Record<string, unknown> | null;
+    try {
+      detail = object(JSON.parse(String(event.detail)));
+    } catch {
+      return [];
+    }
+    const id = detail?.id;
+    const challenge = detail?.challenge;
+    return typeof id === "string" &&
+      id &&
+      validChallenge(challenge) &&
+      event.key === resumeEventId(id, challenge) &&
+      event.subject === resumeSubject(id) &&
+      currentChallenge(id) === challenge
+      ? [{ id, challenge }]
+      : [];
+  });
+  if (resumes.length) return resumes.length === 1 ? resumes[0] : null;
+  const event = members.length === 1 ? members[0] : undefined;
+  if (event?.source !== "issue-tracker" || event.type !== "issue.ready") return null;
+  try {
+    const detail = object(JSON.parse(String(event.detail)));
+    if (!detail || typeof detail.id !== "string" || !detail.id) return null;
     if (
       !Array.isArray(detail.excluded) ||
       !detail.excluded.every((id) => typeof id === "string") ||
@@ -121,16 +116,35 @@ function runEventBinding(
 function cancelCondition(value: unknown): CancelCondition | null {
   const condition = object(value);
   if (
-    !condition ||
+    typeof condition?.issued !== "number" ||
     !Number.isSafeInteger(condition.issued) ||
-    Number(condition.issued) < 1 ||
+    condition.issued < 1 ||
     !Array.isArray(condition.events) ||
-    condition.events.length !== 1 ||
-    !Number.isSafeInteger(condition.events[0]) ||
-    condition.events[0] < 1
+    !condition.events.length
   )
     return null;
-  return { issued: Number(condition.issued), events: [condition.events[0]] };
+  const events: number[] = [];
+  for (const event of condition.events) {
+    if (typeof event !== "number" || !Number.isSafeInteger(event) || event <= (events.at(-1) ?? 0)) return null;
+    events.push(event);
+  }
+  return { issued: condition.issued, events };
+}
+function hasCancellation(facts: Fact[], run: number, attempt: string, condition: CancelCondition): boolean {
+  return (
+    facts.filter((fact) => {
+      const meta = object(fact.meta);
+      const recorded = cancelCondition(meta?.condition);
+      return (
+        fact.type === "cancel" &&
+        meta?.run === run &&
+        meta.attempt === attempt &&
+        recorded?.issued === condition.issued &&
+        recorded.events.length === condition.events.length &&
+        recorded.events.every((id, index) => id === condition.events[index])
+      );
+    }).length === 1
+  );
 }
 function isWorkItem(value: unknown): value is WorkItem {
   const row = object(value);
@@ -213,22 +227,91 @@ function recordCancellation(directory: string, path: string, contents: string) {
   }
 }
 
+function rotateResume(path: string, { contents, reference }: { contents: string; reference: string }) {
+  durableMarker(`${path}.resume`, { contents, reference, challenge: randomBytes(32).toString("hex") });
+}
+
 export async function stopActiveRuns(deps: StopActiveDependencies): Promise<{ stopped: string[]; paused: string[] }> {
   const state = await deps.state();
   if (!state || !Array.isArray(state.runs)) throw new Error("Invalid owner state");
   const candidates: { run: ActiveRun; id: string; condition: CancelCondition; challenge?: string }[] = [];
   const paused: string[] = [];
+  const stopped: string[] = [];
+  const pendingItems = new Set<string>();
+  const fences = existsSync(deps.stateDirectory)
+    ? readdirSync(deps.stateDirectory).filter((name) => /^[a-f0-9]{64}\.stopped\.json$/.test(name))
+    : [];
+  for (const name of fences) {
+    const fence = join(deps.stateDirectory, name);
+    if (!existsSync(`${fence}.resume`)) continue;
+    let id: string;
+    try {
+      const marker = object(JSON.parse(readFileSync(fence, "utf8")));
+      if (typeof marker?.id !== "string" || stopFencePath(deps.stateDirectory, marker.id) !== fence) continue;
+      id = marker.id;
+      if (stoppedResume(deps.stateDirectory, id, undefined, true)?.cancel === undefined) continue;
+    } catch (error) {
+      if (object(error)?.code === "ENOENT") continue;
+      throw error;
+    }
+    pendingItems.add(id);
+    try {
+      const settled = await withStopFenceAsync(
+        deps.stateDirectory,
+        id,
+        async (path) => {
+          const binding = stoppedResume(deps.stateDirectory, id, undefined, true);
+          const cancel = object(binding?.cancel);
+          const condition = cancelCondition(cancel?.condition);
+          if (
+            !binding ||
+            !cancel ||
+            !condition ||
+            typeof cancel.run !== "number" ||
+            !Number.isSafeInteger(cancel.run) ||
+            cancel.run < 1 ||
+            typeof cancel.attempt !== "string"
+          )
+            return false;
+          if (!hasCancellation(await deps.why(cancel.run), cancel.run, cancel.attempt, condition)) return false;
+          rotateResume(path, binding);
+          return true;
+        },
+        true,
+      );
+      (settled ? stopped : paused).push(id);
+    } catch {
+      paused.push(id);
+    }
+  }
   for (const run of state.runs) {
-    if (run.rule !== deps.rule || run.state !== "claimed") continue;
-    const binding = claimedItem(run);
-    if (!binding) continue;
+    if (
+      run.rule !== deps.rule ||
+      run.state !== "claimed" ||
+      !Number.isSafeInteger(run.id) ||
+      run.id < 1 ||
+      !Array.isArray(run.events)
+    )
+      continue;
+    // The state summary can omit a recovery event after the twentieth member.
+    const relevant =
+      run.events.length === 1
+        ? trackerEvent(run.events[0])
+        : run.events.some((event) => event.source === "issue-tracker" && event.type === "issue.resume");
+    if (!relevant && run.events.length < 20) continue;
     const condition = cancelCondition(run.cancelCondition);
     if (!condition) {
       paused.push(String(run.id));
       continue;
     }
     const facts = await deps.why(run.id);
-    const item = runEventBinding(run.id, binding.event, facts, condition);
+    const item = runEventBinding(
+      run,
+      facts,
+      condition,
+      (id) => stoppedResume(deps.stateDirectory, id, undefined, true)?.challenge,
+    );
+    if (item && pendingItems.has(item.id)) continue;
     if (!item || (item.challenge && stoppedResume(deps.stateDirectory, item.id)?.challenge !== item.challenge)) {
       paused.push(String(run.id));
       continue;
@@ -237,7 +320,6 @@ export async function stopActiveRuns(deps: StopActiveDependencies): Promise<{ st
   }
   const counts = new Map<string, number>();
   for (const candidate of candidates) counts.set(candidate.id, (counts.get(candidate.id) ?? 0) + 1);
-  const stopped: string[] = [];
   for (const candidate of candidates) {
     if (counts.get(candidate.id) !== 1) {
       paused.push(candidate.id);
@@ -265,27 +347,21 @@ export async function stopActiveRuns(deps: StopActiveDependencies): Promise<{ st
             const binding = stoppedResume(deps.stateDirectory, candidate.id);
             if (!binding || binding.challenge !== candidate.challenge) return false;
             const attempt = randomUUID();
+            durableMarker(`${path}.resume`, {
+              ...binding,
+              cancel: { run: candidate.run.id, condition: candidate.condition, attempt },
+            });
             try {
               await deps.cancel(candidate.run.id, candidate.condition, attempt);
             } catch (error) {
-              if (error instanceof HubError && error.status === 409) return false;
-              const facts = await deps.why(candidate.run.id);
-              if (
-                facts.filter((fact) => {
-                  const meta = object(fact.meta);
-                  const condition = cancelCondition(meta?.condition);
-                  return (
-                    fact.type === "cancel" &&
-                    meta?.run === candidate.run.id &&
-                    meta?.attempt === attempt &&
-                    condition?.issued === candidate.condition.issued &&
-                    condition.events[0] === candidate.condition.events[0]
-                  );
-                }).length !== 1
-              )
+              if (error instanceof HubError && error.status === 409) {
+                durableMarker(`${path}.resume`, binding);
+                return false;
+              }
+              if (!hasCancellation(await deps.why(candidate.run.id), candidate.run.id, attempt, candidate.condition))
                 throw error;
             }
-            durableMarker(`${path}.resume`, { ...binding, challenge: randomBytes(32).toString("hex") });
+            rotateResume(path, binding);
             return true;
           },
           true,
@@ -397,18 +473,7 @@ export async function stopActiveRuns(deps: StopActiveDependencies): Promise<{ st
         if (typeof attempt !== "string" || !condition) continue;
         try {
           const facts = await deps.why(run);
-          const matching = facts.filter((fact) => {
-            const meta = object(fact.meta);
-            const recorded = cancelCondition(meta?.condition);
-            return (
-              fact.type === "cancel" &&
-              meta?.run === run &&
-              meta.attempt === attempt &&
-              recorded?.issued === condition.issued &&
-              recorded.events[0] === condition.events[0]
-            );
-          });
-          if (matching.length !== 1) {
+          if (!hasCancellation(facts, run, attempt, condition)) {
             paused.push(id);
             continue;
           }
