@@ -240,8 +240,16 @@ async function route(call: Call): Promise<Response> {
     const keys = Object.keys(body);
     if (keys.length === 0) return ownerAct(call, "cancel", runId);
     const condition = body.condition;
+    const attempt = body.attempt;
     if (
-      keys.length !== 1 ||
+      (keys.length !== 1 || keys[0] !== "condition") &&
+      (keys.sort().join() !== "attempt,condition" ||
+        typeof attempt !== "string" ||
+        !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(attempt))
+    ) {
+      throw new InputError("停止请求格式不正确");
+    }
+    if (
       !condition ||
       typeof condition !== "object" ||
       Array.isArray(condition) ||
@@ -258,7 +266,7 @@ async function route(call: Call): Promise<Response> {
     ) {
       throw new InputError("停止条件格式不正确");
     }
-    return ownerAct(call, "cancel", runId, condition);
+    return ownerAct(call, "cancel", runId, condition, attempt);
   }
   if (method === "POST" && action === "started") {
     act(call, "started", runId, token, await readJson(request));

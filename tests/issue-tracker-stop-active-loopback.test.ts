@@ -211,17 +211,20 @@ test("owner stop controller pauses on bad detail, then fences and cancels the ex
   const fence = stopFencePath(stateDirectory, item.id);
   let detail: unknown = null;
   let stale = false;
+  let cancelRequests = 0;
   let notices = 0;
   const controller = () =>
     stopActiveRuns({
       state: () => owner.state(),
       why: (id) => owner.why(id),
       detail: async () => detail as WorkItem | null,
-      cancel: async (id, condition) => {
+      cancel: async (id, condition, attempt) => {
         assert.equal(id, run.id);
         assert.deepEqual(condition, run.cancelCondition);
         assert.ok(existsSync(fence), "the durable fence must exist before owner cancellation");
-        return owner.cancel(id, stale ? { ...condition, issued: condition.issued + 1 } : condition);
+        cancelRequests++;
+        await owner.cancel(id, stale ? { ...condition, issued: condition.issued + 1 } : condition, attempt);
+        throw new Error("simulated lost cancel response");
       },
       notify: async () => {
         notices++;
@@ -257,13 +260,19 @@ test("owner stop controller pauses on bad detail, then fences and cancels the ex
     assert.equal(notices, 0);
     assert.equal(existsSync(exited), false);
     stale = false;
-    assert.deepEqual(await controller(), { stopped: [item.id], paused: [] });
+    await assert.rejects(controller(), /simulated lost cancel response/);
+    assert.equal(notices, 0);
+    assert.equal(existsSync(`${fence}.cancelled`), false);
     await until(async () => existsSync(exited), Boolean);
     await until(
       async () => (await owner.state()).runs.find((entry: any) => entry.id === run.id),
       (entry: any) => entry?.state === "cancelled",
     );
     assert.equal(readFileSync(exited, "utf8"), "exited");
+    assert.deepEqual(await controller(), { stopped: [item.id], paused: [] });
+    assert.deepEqual(await controller(), { stopped: [], paused: [] });
+    assert.equal(cancelRequests, 2);
+    assert.equal(notices, 1);
     assert.deepEqual(JSON.parse(readFileSync(fence, "utf8")), {
       id: item.id,
       title: item.title,

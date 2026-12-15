@@ -40,6 +40,36 @@ test("receiver treats only a missing stop marker as pending", () => {
   );
 });
 
+test("a lost cancel response only recovers from the matching hub fact", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "stop-lost-response-"));
+  try {
+    const fixture = deps(
+      directory,
+      async () => ({ ...item, status: "CANCELLED" }),
+      async () => {
+        throw new Error("response lost");
+      },
+    );
+    await assert.rejects(stopActiveRuns(fixture.dependencies), /response lost/);
+    const fence = stopFencePath(directory, item.id);
+    const marker = JSON.parse(readFileSync(fence, "utf8"));
+    const condition = run.cancelCondition;
+    fixture.dependencies.state = async () => ({ runs: [] });
+    const fact = { type: "cancel", changes: [], meta: { run: run.id, attempt: marker.attempt, condition } };
+    fixture.dependencies.why = async () => [
+      { ...fact, meta: { ...fact.meta, condition: { ...condition, issued: 102 } } },
+    ];
+    assert.deepEqual((await stopActiveRuns(fixture.dependencies)).stopped, []);
+    assert.deepEqual(fixture.calls, ["cancel:41"]);
+    fixture.dependencies.why = async () => [fact];
+    assert.deepEqual((await stopActiveRuns(fixture.dependencies)).stopped, [item.id]);
+    assert.deepEqual((await stopActiveRuns(fixture.dependencies)).stopped, []);
+    assert.deepEqual(fixture.calls, ["cancel:41", "notice:A-13:Avatar"]);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 const item: WorkItem = {
   id: "A-13",
   rootId: "A-13",

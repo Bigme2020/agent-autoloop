@@ -109,10 +109,15 @@ function durableMarker(target: string, marker: object | string): void {
   syncDirectory(target);
 }
 
-function pendingConfirmation(target: string, verified: boolean): { attempt?: string; confirmed?: true } {
+function pendingConfirmation(
+  target: string,
+  verified: boolean,
+): { attempt?: string; confirmed?: true; condition?: unknown } {
   if (!verified || !existsSync(target)) return {};
   const marker = JSON.parse(readFileSync(target, "utf8"));
-  return typeof marker.attempt === "string" ? { attempt: marker.attempt, confirmed: true } : {};
+  return typeof marker.attempt === "string"
+    ? { attempt: marker.attempt, confirmed: true, condition: marker.condition }
+    : {};
 }
 
 function existingRun(target: string): { run?: number } {
@@ -123,7 +128,7 @@ function existingRun(target: string): { run?: number } {
 
 export function beginStopAttempt(
   stateDirectory: string,
-  binding: { id: string; title: string; run: number },
+  binding: { id: string; title: string; run: number; condition?: { issued: number; events: number[] } },
 ): { path: string; attempt: { contents: string; previous: string | null } } | null {
   return withStopFence(
     stateDirectory,
@@ -141,7 +146,9 @@ export function beginStopAttempt(
           throw new Error("Conflicting stop fence");
       }
       const contents = JSON.stringify({
-        ...(previous === null ? binding : { ...JSON.parse(previous), id: binding.id, run: binding.run }),
+        ...(previous === null
+          ? binding
+          : { ...JSON.parse(previous), id: binding.id, run: binding.run, condition: binding.condition }),
         attempt: randomUUID(),
         ...(previous === null ? {} : { confirmed: true }),
       });
@@ -173,6 +180,7 @@ export function finishReceiptedStopAttempt(
       if (marker.id !== id || typeof marker.attempt !== "string" || receipt !== `${marker.run}\n${marker.attempt}\n`)
         return false;
       delete marker.attempt;
+      delete marker.condition;
       durableMarker(path, marker);
       return true;
     },
@@ -200,6 +208,7 @@ export function finishStopAttempt(
         durableMarker(path, attempt.previous);
       } else if (accepted || marker.confirmed === true) {
         delete marker.attempt;
+        delete marker.condition;
         if (
           !attempt.independentlyConfirmed &&
           !(marker.confirmed === true && contents !== attempt.contents) &&

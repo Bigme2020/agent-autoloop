@@ -1,4 +1,15 @@
-import { closeSync, existsSync, fsyncSync, openSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  fsyncSync,
+  linkSync,
+  openSync,
+  readFileSync,
+  readdirSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import type { WorkItem } from "./eligibility.ts";
 import { HubError } from "../../../protocol/client.ts";
@@ -8,18 +19,19 @@ import {
   finishStopAttempt,
   stopFencePath,
   StopFencePausedError,
+  withStopFence,
 } from "./stop-fence.ts";
 import { lockStopNotification } from "./stop-notification.ts";
 
 type RunEvent = { source: string; type: string };
 type CancelCondition = { issued: number; events: number[] };
 type ActiveRun = { id: number; state: string; rule: string; events: RunEvent[]; cancelCondition?: unknown };
-type Fact = { changes: { table: string; key: string; row: unknown }[] };
+type Fact = { type?: string; meta?: unknown; changes: { table: string; key: string; row: unknown }[] };
 export type StopActiveDependencies = {
   state(): Promise<{ runs: ActiveRun[] }>;
   why(run: number): Promise<Fact[]>;
   detail(id: string): Promise<WorkItem | null>;
-  cancel(run: number, condition: CancelCondition): Promise<unknown>;
+  cancel(run: number, condition: CancelCondition, attempt: string): Promise<unknown>;
   // This callback sends the notification itself; it must not call stopWorkspace.
   notify(id: string, title: string): void | Promise<void>;
   stateDirectory: string;
@@ -159,6 +171,32 @@ async function eligibility(
     return { status: "unknown" };
   }
 }
+function recordCancellation(directory: string, path: string, contents: string) {
+  const temporary = `${path}.${randomUUID()}.tmp`;
+  const fd = openSync(temporary, "wx", 0o600);
+  try {
+    try {
+      writeFileSync(fd, contents);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    try {
+      linkSync(temporary, path);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST" || readFileSync(path, "utf8") !== contents) throw error;
+    }
+  } finally {
+    unlinkSync(temporary);
+  }
+  const fdDirectory = openSync(directory, "r");
+  try {
+    fsyncSync(fdDirectory);
+  } finally {
+    closeSync(fdDirectory);
+  }
+}
+
 export async function stopActiveRuns(deps: StopActiveDependencies): Promise<{ stopped: string[]; paused: string[] }> {
   const state = await deps.state();
   if (!state || !Array.isArray(state.runs)) throw new Error("Invalid owner state");
@@ -208,6 +246,7 @@ export async function stopActiveRuns(deps: StopActiveDependencies): Promise<{ st
         id: candidate.id,
         title: item.title,
         run: candidate.run.id,
+        condition: candidate.condition,
       });
     } catch (error) {
       if (!(error instanceof StopFencePausedError)) throw error;
@@ -221,8 +260,9 @@ export async function stopActiveRuns(deps: StopActiveDependencies): Promise<{ st
     const fence = reservation.path;
     const cancelReceipt = `${fence}.cancelled`;
     if (!existsSync(cancelReceipt)) {
+      const { attempt } = JSON.parse(reservation.attempt.contents);
       try {
-        await deps.cancel(candidate.run.id, candidate.condition);
+        await deps.cancel(candidate.run.id, candidate.condition, attempt);
       } catch (error) {
         if (error instanceof HubError && error.status === 409) {
           finishStopAttempt(deps.stateDirectory, candidate.id, reservation.attempt, false);
@@ -231,19 +271,7 @@ export async function stopActiveRuns(deps: StopActiveDependencies): Promise<{ st
         }
         throw error;
       }
-      const receipt = openSync(cancelReceipt, "wx", 0o600);
-      try {
-        writeFileSync(receipt, `${candidate.run.id}\n${JSON.parse(reservation.attempt.contents).attempt}\n`);
-        fsyncSync(receipt);
-      } finally {
-        closeSync(receipt);
-      }
-      const directory = openSync(deps.stateDirectory, "r");
-      try {
-        fsyncSync(directory);
-      } finally {
-        closeSync(directory);
-      }
+      recordCancellation(deps.stateDirectory, cancelReceipt, `${candidate.run.id}\n${attempt}\n`);
     }
     let unlock: (() => void) | null;
     try {
@@ -279,8 +307,8 @@ export async function stopActiveRuns(deps: StopActiveDependencies): Promise<{ st
   // A crash after an external send but before .notified is written can still duplicate it.
   if (existsSync(deps.stateDirectory)) {
     for (const name of readdirSync(deps.stateDirectory)) {
-      if (!/^[a-f0-9]{64}\.stopped\.json\.cancelled$/.test(name)) continue;
-      const fence = join(deps.stateDirectory, name.slice(0, -".cancelled".length));
+      if (!/^[a-f0-9]{64}\.stopped\.json$/.test(name)) continue;
+      const fence = join(deps.stateDirectory, name);
       let marker: Record<string, unknown> | null;
       let contents: string;
       try {
@@ -289,24 +317,62 @@ export async function stopActiveRuns(deps: StopActiveDependencies): Promise<{ st
       } catch {
         continue;
       }
-      const receipt = readFileSync(`${fence}.cancelled`, "utf8");
-      const matchingReceipt =
-        receipt === `${marker?.run}\n` ||
-        (typeof marker?.attempt === "string" && receipt === `${marker.run}\n${marker.attempt}\n`) ||
-        (!marker?.attempt && new RegExp(`^${marker?.run}\\n[0-9a-f-]{36}\\n$`).test(receipt));
       if (
         !marker ||
         typeof marker.id !== "string" ||
         !marker.id ||
         typeof marker.title !== "string" ||
+        typeof marker.run !== "number" ||
         !Number.isSafeInteger(marker.run) ||
-        Number(marker.run) < 1 ||
-        (marker.attempt && receipt !== `${marker.run}\n${marker.attempt}\n`) ||
+        marker.run < 1 ||
         stopFencePath(deps.stateDirectory, marker.id) !== fence ||
-        !matchingReceipt ||
         state.runs.some((run) => run.id === marker.run && run.state === "claimed")
       )
         continue;
+      const { id, run, attempt } = marker;
+      const receiptPath = `${fence}.cancelled`;
+      if (!existsSync(receiptPath)) {
+        const condition = cancelCondition(marker.condition);
+        if (typeof attempt !== "string" || !condition) continue;
+        try {
+          const facts = await deps.why(run);
+          const matching = facts.filter((fact) => {
+            const meta = object(fact.meta);
+            const recorded = cancelCondition(meta?.condition);
+            return (
+              fact.type === "cancel" &&
+              meta?.run === run &&
+              meta.attempt === attempt &&
+              recorded?.issued === condition.issued &&
+              recorded.events[0] === condition.events[0]
+            );
+          });
+          if (matching.length !== 1) {
+            paused.push(id);
+            continue;
+          }
+          const persisted = withStopFence(
+            deps.stateDirectory,
+            id,
+            (path) => {
+              if (!existsSync(path) || readFileSync(path, "utf8") !== contents) return false;
+              recordCancellation(deps.stateDirectory, receiptPath, `${run}\n${attempt}\n`);
+              return true;
+            },
+            true,
+          );
+          if (!persisted) continue;
+        } catch {
+          paused.push(id);
+          continue;
+        }
+      }
+      const receipt = readFileSync(receiptPath, "utf8");
+      const matchingReceipt =
+        receipt === `${marker?.run}\n` ||
+        (typeof marker?.attempt === "string" && receipt === `${marker.run}\n${marker.attempt}\n`) ||
+        (!marker?.attempt && new RegExp(`^${marker?.run}\\n[0-9a-f-]{36}\\n$`).test(receipt));
+      if (!matchingReceipt || (attempt && receipt !== `${run}\n${attempt}\n`)) continue;
       if (
         typeof marker.attempt === "string" &&
         !finishReceiptedStopAttempt(deps.stateDirectory, marker.id, contents, receipt)

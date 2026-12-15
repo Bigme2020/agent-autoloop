@@ -52,7 +52,7 @@ const DEFAULTS: Partial<Record<Table, Row>> = {
 
 type Given = { type: string; seq: number; now: number; at: string; env: Environment; rules: Rules };
 /** One input being decided: what holds throughout, and the view with its changes so far. */
-type Draft = Given & { view: View; changes: Change[] };
+type Draft = Given & { view: View; changes: Change[]; meta?: Row };
 
 export function decide(view: View, input: Input, now: number, env: Environment): { facts: Fact[]; value: any } {
   const { type, args } = input;
@@ -71,8 +71,8 @@ export function decide(view: View, input: Input, now: number, env: Environment):
   return { facts: draft.changes.length ? [factOf(draft, draft.changes)] : [], value };
 }
 
-function factOf({ seq, now, type }: Draft, changes: Change[]): Fact {
-  return { version: 1, seq, at: now, type, changes };
+function factOf({ seq, now, type, meta }: Draft, changes: Change[]): Fact {
+  return { version: 1, seq, at: now, type, changes, ...(meta === undefined ? {} : { meta }) };
 }
 
 function set(draft: Draft, table: Table, key: string | number, row: Row | null) {
@@ -520,7 +520,7 @@ const HANDLERS: Record<string, (draft: Draft, ...args: any[]) => unknown> = {
     put(draft, "runs", id, { session: session ?? run.session, link: link ?? run.link, seen_at: draft.at });
   },
   finish,
-  cancel(draft, id, condition) {
+  cancel(draft, id, condition, attempt) {
     const run = draft.view.get("runs", id);
     if (condition !== undefined) {
       const ids = rows(draft.view, "run_events", { run_id: id })
@@ -535,6 +535,7 @@ const HANDLERS: Record<string, (draft: Draft, ...args: any[]) => unknown> = {
       ) {
         throw new Conflict("这一轮的领取或事件已经变化");
       }
+      if (attempt !== undefined) draft.meta = { run: id, attempt, condition };
     }
     if (!run) throw new NotFound("没有这一轮");
     if (run.state === "queued") put(draft, "runs", id, { state: "cancelled", finished_at: draft.at });

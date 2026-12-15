@@ -67,9 +67,16 @@ test("conditional owner cancellation compares claim and complete event membershi
   assert.equal((await request(url, source, { condition: current.cancelCondition })).status, 401);
   assert.equal(facts(), beforeCount);
   assert.equal((await state()).stopping, false);
-  assert.equal((await request(url, owner, { condition: current.cancelCondition })).status, 200);
+  const attempt = "cf44d970-382e-4ea6-8f63-bdbfd9c91c91";
+  assert.equal((await request(url, owner, { condition: current.cancelCondition, attempt: "invalid" })).status, 400);
+  assert.equal((await request(url, owner, { condition: current.cancelCondition, attempt })).status, 200);
   assert.equal((await state()).stopping, true);
   hub.finish(second.run, second.token, { outcome: "cancelled" }, at(8));
+  const evidence = (await request(`/v1/runs/${first.run}/why`, owner)).body.filter(
+    (fact: { type: string }) => fact.type === "cancel",
+  );
+  assert.equal(evidence.length, 1);
+  assert.deepEqual(evidence[0].meta, { run: first.run, attempt, condition: current.cancelCondition });
   await request("/v1/events", source, { id: "third", type: "feedback.new", subject: "#2" });
   const manual = hub.claimNext("w1", "manual-claim", at(9))!;
   assert.equal((await request(`/v1/runs/${manual.run}/cancel`, owner, {})).status, 200);
