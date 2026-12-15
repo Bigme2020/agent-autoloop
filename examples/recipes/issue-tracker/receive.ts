@@ -220,7 +220,24 @@ export async function receive(
       path,
       item,
       scopeExpansion,
-      materials: { item, parents: parents(item), excluded, unassigned, eligibleChildren, children, documents },
+      materials: {
+        item,
+        parents: parents(item),
+        excluded,
+        unassigned,
+        eligibleChildren,
+        children,
+        documents,
+        reservedChildren: originalUnassigned,
+        childAllocations: descendants
+          .map(({ id, ownerId, parentId, deletedAt, status }) => ({
+            id,
+            ownerId,
+            parentId,
+            active: deletedAt === null && (status === "TODO" || status === "IN_PROGRESS"),
+          }))
+          .sort((a, b) => a.id.localeCompare(b.id)),
+      },
     };
   } finally {
     unlock();

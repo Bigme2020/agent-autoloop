@@ -18,7 +18,7 @@ import { lockWorkspace } from "./workspace-lock.ts";
 import { preflight, protectedWorkspace } from "./launcher-preflight.ts";
 import { stopWorkspace } from "./cmux.ts";
 import { stopFencePending, withStopFence } from "./stop-fence.ts";
-import { materialsChanged } from "./material-comparison.ts";
+import { includedChildUnavailable, materialsChanged, unresolvedScopeExpansion } from "./material-comparison.ts";
 import { verifyDesign } from "./design-evidence.ts";
 
 const [configPath, adapter, stateDir, itemId, session, sessions, phase, hash, token, window, workspace] =
@@ -195,11 +195,15 @@ try {
       realpathSync(result.path) !== realpathSync(process.cwd())
     )
       throw new Error("工作区或工作项不匹配，请检查后重试。");
-    if (Array.isArray(result.scopeExpansion) && result.scopeExpansion.length)
+    if (unresolvedScopeExpansion(result.scopeExpansion, agreementText) && !result.materials.childAllocations)
       throw new Error("新增子项可能已独立派发，请先协调范围后继续。");
     const context = JSON.parse(readFileSync(materialPath, "utf8"));
     const changed =
-      agreementPath && (!previousMaterials || materialsChanged(previousMaterials, result.materials, agreementText));
+      agreementPath &&
+      (includedChildUnavailable(result.materials, agreementText) ||
+        unresolvedScopeExpansion(result.scopeExpansion, agreementText) ||
+        !previousMaterials ||
+        materialsChanged(previousMaterials, result.materials, agreementText));
     const temp = `${materialPath}.${process.pid}.tmp`;
     writeFileSync(
       temp,

@@ -20,6 +20,7 @@ import { setup } from "./helpers.ts";
 import { hubClient } from "../protocol/client.ts";
 import { readMessage, resultFrom } from "../worker/contract.ts";
 import { alignmentSession } from "../examples/recipes/issue-tracker/cmux.ts";
+import { poll } from "../examples/recipes/issue-tracker/poll.ts";
 import { proveLocalCommitInstall } from "../examples/recipes/issue-tracker/local-install-proof.ts";
 import { publishRealignmentProgress } from "../examples/recipes/issue-tracker/progress.ts";
 import { resumeDispatch } from "../examples/recipes/issue-tracker/resume.ts";
@@ -402,7 +403,16 @@ test("closed workspace rebuilds B with its original session and invalidates the 
   }
 });
 
-for (const variant of ["normal", "snapshotless", "unbound", "child-owner", "child-eligible", "child-expansion"])
+for (const variant of [
+  "normal",
+  "snapshotless",
+  "unbound",
+  "child-owner",
+  "child-eligible",
+  "child-expansion",
+  "child-outside",
+  "child-uncertain",
+])
   test(`changed ${variant} material returns to the original alignment session before resuming development`, async () => {
     const legacy = variant === "snapshotless";
     const childVariant = variant.startsWith("child-");
@@ -411,7 +421,11 @@ for (const variant of ["normal", "snapshotless", "unbound", "child-owner", "chil
         ? "ABC-397"
         : variant === "child-expansion"
           ? "ABC-597"
-          : "ABC-497"
+          : variant === "child-outside"
+            ? "ABC-697"
+            : variant === "child-uncertain"
+              ? "ABC-797"
+              : "ABC-497"
       : variant === "unbound"
         ? "ABC-297"
         : legacy
@@ -423,12 +437,32 @@ for (const variant of ["normal", "snapshotless", "unbound", "child-owner", "chil
       rootId: id,
       parentId: id,
       type: "TASK",
-      ownerId: variant === "child-expansion" ? "colleague" : null,
+      ownerId: variant === "child-expansion" || variant === "child-outside" ? "colleague" : null,
       title: "Child",
       description: "child requirements",
     };
     const next = { ...item, id, rootId: id, ...(childVariant ? { children: [child] } : {}) };
     const title = "确认变更前的需求";
+    const pollState = join(home, `${id}-collector.json`);
+    const collect = (present: boolean) => {
+      const fresh = JSON.parse(readFileSync(itemPath, "utf8"));
+      const rows = present ? [fresh, ...(fresh.children ?? [])] : [];
+      return poll(
+        {
+          async search(offset) {
+            return {
+              metadata: { page: { offset, total: present ? 1 : 0, nextOffset: null } },
+              data: { items: rows.slice(0, 1), treeItems: rows },
+            };
+          },
+          async detail(key) {
+            return { data: rows.find((row) => row.id === key) };
+          },
+        },
+        { categoryId: item.categoryId, memberId: item.ownerId },
+        pollState,
+      );
+    };
     const originalPi = readFileSync(pi, "utf8");
     const originalConfig = readFileSync(configPath);
     const originalItem = readFileSync(itemPath);
@@ -447,24 +481,35 @@ for (const variant of ["normal", "snapshotless", "unbound", "child-owner", "chil
           {
             key: "issue-confirm",
             title,
-            text: "范围：头像\n验收项：显示头像\n待验项：无",
+            text: `范围：头像${variant === "child-outside" ? `〔范围外子项：${child.id}〕` : variant === "child-owner" || variant === "child-eligible" ? `〔范围内子项：${child.id}〕` : ""}\n验收项：显示头像\n待验项：无`,
             options: ["确认整份约定", "继续讨论"],
           },
         ],
       })}\n\`\`\``,
     );
     try {
-      await source.event({
-        id: `realign-${id}`,
-        type: "issue.ready",
-        subject: next.id,
-        summary: "ready",
-        detail: JSON.stringify({
-          id: next.id,
-          excluded: variant === "child-expansion" ? [child.id] : [],
-          unassigned: childVariant && variant !== "child-expansion" ? [child.id] : [],
-        }),
-      });
+      if (childVariant) {
+        await collect(false);
+        const dispatch = await collect(true);
+        assert.deepEqual(
+          dispatch.events.map((event) => event.subject),
+          [id],
+        );
+        await source.event(dispatch.events[0]);
+        const saved = JSON.parse(readFileSync(pollState, "utf8"));
+        writeFileSync(pollState, JSON.stringify({ ...saved, accepted: [id], events: [] }));
+      } else
+        await source.event({
+          id: `realign-${id}`,
+          type: "issue.ready",
+          subject: next.id,
+          summary: "ready",
+          detail: JSON.stringify({
+            id: next.id,
+            excluded: variant === "child-expansion" || variant === "child-outside" ? [child.id] : [],
+            unassigned: childVariant && variant !== "child-expansion" && variant !== "child-outside" ? [child.id] : [],
+          }),
+        });
       for (let i = 0; i < 150; i++) {
         await worker.tick();
         if (
@@ -516,19 +561,33 @@ for (const variant of ["normal", "snapshotless", "unbound", "child-owner", "chil
         `重新对齐\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ title: "确认受影响范围", text: "购买按钮需要确认", options: ["继续", "稍后"] }] })}\n\`\`\``,
       );
       await owner.answer(development.id, { choice: 0 });
-      if (variant === "child-expansion") {
+      const branch = execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd: worktree, encoding: "utf8" });
+      if (childVariant && !["child-expansion", "child-outside"].includes(variant)) {
+        assert.deepEqual((await collect(true)).events, [], "reserved child cannot dispatch during realignment");
+      }
+      if (variant === "child-outside") {
+        const separate = await collect(true);
+        assert.deepEqual(
+          separate.events.map((event) => event.subject),
+          [child.id],
+        );
+        await source.event(separate.events[0]);
         for (let i = 0; i < 150; i++) {
           await worker.tick();
           if (
-            (await owner.state()).cards.some((c: { text: string }) => c.text.includes("独立派发")) &&
+            readFileSync(launchLog, "utf8")
+              .trim()
+              .split("\n")
+              .filter((phase) => phase === "development").length === 2 &&
             worker.entries().length === 0
           )
             break;
           await new Promise((resolve) => setTimeout(resolve, 20));
         }
-        assert.ok((await owner.state()).cards.some((c: { text: string }) => c.text.includes("独立派发")));
+        const phases = readFileSync(launchLog, "utf8").trim().split("\n");
+        assert.equal(phases.filter((phase) => phase === "development").length, 2);
+        assert.ok(readdirSync(home).some((name) => name.startsWith(`hasaki-worktree-${child.id}-`)));
         assert.equal(readFileSync(join(worktree, "file"), "utf8"), "unfinished edit");
-        assert.deepEqual(readFileSync(launchLog, "utf8").trim().split("\n"), ["alignment", "development"]);
         return;
       }
       for (let i = 0; i < 150; i++) {
@@ -548,15 +607,23 @@ for (const variant of ["normal", "snapshotless", "unbound", "child-owner", "chil
       assert.deepEqual(readFileSync(launchLog, "utf8").trim().split("\n"), ["alignment", "development", "alignment"]);
       assert.equal(calls[0][calls[0].indexOf("--session-id") + 1], calls[2][calls[2].indexOf("--session-id") + 1]);
       assert.equal(readFileSync(join(worktree, "file"), "utf8"), "unfinished edit");
+      assert.equal(
+        execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd: worktree, encoding: "utf8" }),
+        branch,
+      );
+      assert.ok(!readdirSync(home).some((name) => name.startsWith(`hasaki-worktree-${child.id}-`)));
       const digest = createHash("sha256").update(next.id).digest("hex");
       const materials = JSON.parse(
         readFileSync(join(repo, ".git", "issue-tracker-workspaces", `${digest}.materials.json`), "utf8"),
       );
       if (childVariant) {
-        assert.deepEqual(materials.previousTracker.unassigned, [child.id]);
-        assert.deepEqual(materials.tracker.unassigned, []);
+        assert.deepEqual(materials.previousTracker.unassigned, variant === "child-expansion" ? [] : [child.id]);
+        assert.deepEqual(materials.tracker.unassigned, variant === "child-expansion" ? [child.id] : []);
         assert.deepEqual(materials.tracker.excluded, variant === "child-owner" ? [child.id] : []);
-        assert.deepEqual(materials.tracker.eligibleChildren, variant === "child-eligible" ? [child.id] : []);
+        assert.deepEqual(
+          materials.tracker.eligibleChildren,
+          variant === "child-owner" || variant === "child-expansion" ? [] : [child.id],
+        );
         assert.equal(
           execFileSync("git", ["status", "--porcelain"], { cwd: worktree, encoding: "utf8" }).trim(),
           "M file",
@@ -568,7 +635,7 @@ for (const variant of ["normal", "snapshotless", "unbound", "child-owner", "chil
       const affected = (await owner.state()).cards.find((c: { title: string }) => c.title === "确认受影响范围");
       writeFileSync(
         alignmentOutput,
-        `重新对齐\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-confirm", title: "确认变更后的需求", text: "范围：头像和购买按钮\n验收项：显示购买按钮\n待验项：无", options: ["确认整份约定", "继续讨论"] }] })}\n\`\`\``,
+        `重新对齐\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-confirm", title: "确认变更后的需求", text: `范围：头像和购买按钮${childVariant ? `〔范围外子项：${child.id}〕` : ""}\n验收项：显示购买按钮\n待验项：无`, options: ["确认整份约定", "继续讨论"] }] })}\n\`\`\``,
       );
       await owner.answer(affected.id, { choice: 0 });
       for (let i = 0; i < 150; i++) {

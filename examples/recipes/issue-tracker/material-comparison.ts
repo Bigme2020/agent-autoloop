@@ -6,8 +6,37 @@ type Materials = {
   unassigned: unknown;
   eligibleChildren?: unknown;
   children?: (MaterialItem & { id: string })[];
+  reservedChildren?: string[];
+  childAllocations?: { id: string; ownerId: string | null; parentId: string | null; active: boolean }[];
   documents: unknown;
 };
+
+function childScope(agreement?: string) {
+  const lines = agreement?.split(/\r?\n/).filter((line) => /^范围[：:]/.test(line)) ?? [];
+  const scope = { inside: new Set<string>(), outside: new Set<string>() };
+  if (lines.length !== 1) return scope;
+  for (const [, kind, id] of lines[0].matchAll(/〔范围([内外])子项：([^〔〕\n]+)〕/g)) {
+    if (id === id.trim()) (kind === "内" ? scope.inside : scope.outside).add(id);
+  }
+  for (const id of scope.inside) scope.outside.delete(id);
+  return scope;
+}
+
+export function unresolvedScopeExpansion(ids: unknown, agreement?: string) {
+  const { outside } = childScope(agreement);
+  return Array.isArray(ids) && ids.some((id) => !outside.has(id));
+}
+
+export function includedChildUnavailable(materials: Materials, agreement?: string) {
+  const { inside } = childScope(agreement);
+  return [...inside].some(
+    (id) =>
+      !materials.reservedChildren?.includes(id) ||
+      !Array.isArray(materials.unassigned) ||
+      !materials.unassigned.includes(id) ||
+      !materials.childAllocations?.some((child) => child.id === id && child.active),
+  );
+}
 
 export function materialContent(materials: Materials) {
   const text = (value: string) => {
@@ -29,6 +58,7 @@ export function materialContent(materials: Materials) {
     unassigned: ids(materials.unassigned),
     eligibleChildren: ids(materials.eligibleChildren ?? []),
     children: (materials.children ?? []).map((child) => ({ id: child.id, ...content(child) })),
+    childAllocations: materials.childAllocations ?? [],
     documents: Array.isArray(materials.documents)
       ? materials.documents.map((document: unknown) =>
           document && typeof document === "object" && "text" in document && typeof document.text === "string"
@@ -42,6 +72,21 @@ export function materialContent(materials: Materials) {
 export function materialsChanged(previous: Materials, current: Materials, agreement?: string) {
   const before = materialContent(previous);
   const after = materialContent(current);
+  const { outside } = childScope(agreement);
+  const relevant = (id: string) => !outside.has(id);
+  const filter = (value: unknown) =>
+    Array.isArray(value) && value.every((id) => typeof id === "string") ? value.filter(relevant) : value;
+  for (const snapshot of [before, after]) {
+    snapshot.excluded = filter(snapshot.excluded);
+    snapshot.unassigned = filter(snapshot.unassigned);
+    snapshot.eligibleChildren = filter(snapshot.eligibleChildren);
+    snapshot.children = snapshot.children.filter(({ id }) => relevant(id));
+    snapshot.childAllocations = snapshot.childAllocations.filter(({ id }) => relevant(id));
+  }
+  if (previous.childAllocations === undefined || current.childAllocations === undefined) {
+    before.childAllocations = [];
+    after.childAllocations = [];
+  }
   if (JSON.stringify(before) === JSON.stringify(after)) return false;
   const marker = agreement?.match(/〔文档范围：(https?:\/\/[^\s|〕]+) \| (# [^\n〕]+)〕/g);
   const scopeLines = agreement?.split(/\r?\n/).filter((line) => /^范围[：:]/.test(line)) ?? [];
