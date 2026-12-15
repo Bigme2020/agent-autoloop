@@ -2598,23 +2598,53 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
     const digest = createHash("sha256").update(id).digest("hex");
     const agreementsDir = join(repo, ".git", "issue-tracker-workspaces", "agreements");
     const preConflictAgreements = readdirSync(agreementsDir).filter((name: string) => name.startsWith(`${digest}.`));
-    const malformed = { ...conflict.ask[0], key: "issue-material-conflict:", title: "无编号分歧" };
-    writeFileSync(
-      alignmentOutput,
-      `发现资料分歧\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [malformed, ...conflict.ask] })}\n\`\`\``,
+    const missingKey = { ...conflict.ask[0], key: "issue-material-conflict:", title: "无编号分歧" };
+    const emitConflictTurn = async (eventId: string, ask: typeof conflict.ask) => {
+      writeFileSync(alignmentOutput, `发现资料分歧\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask })}\n\`\`\`\n`);
+      await source.event({
+        id: eventId,
+        type: "issue.ready",
+        subject: id,
+        summary: "ready",
+        detail: JSON.stringify({ id, title: next.title, excluded: [], unassigned: [] }),
+      });
+      await drain();
+    };
+    await emitConflictTurn("malformed-only", [missingKey]);
+    const recovery = (await owner.state()).cards.find(
+      (card: { title: string; state: string }) => card.title === "请补全资料分歧编号" && card.state === "open",
     );
-    await source.event({
-      id: "material-conflict",
-      type: "issue.ready",
-      subject: id,
-      summary: "ready",
-      detail: JSON.stringify({ id, title: next.title, excluded: [], unassigned: [] }),
-    });
-    for (let i = 0; i < 150; i++) {
-      await worker.tick();
-      if ((await owner.state()).cards.some((card: { title: string }) => card.title === conflict.ask[0].title)) break;
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    }
+    assert.ok(recovery);
+    assert.ok(
+      (await owner.state()).cards.some(
+        (card: { id: number; state: string }) => card.id === preConflictConfirmation.id && card.state === "open",
+      ),
+    );
+    await owner.answer(preConflictConfirmation.id, { choice: 0 });
+    await drain();
+    assert.doesNotMatch(readFileSync(launchLog, "utf8"), /development/);
+    await emitConflictTurn("premature-after-malformed", [conflict.ask[2]]);
+    assert.ok(!(await owner.state()).cards.some((card: { title: string }) => card.title === conflict.ask[2].title));
+    const originalSessionArgs = JSON.parse(readFileSync(piLog, "utf8").trim().split("\n")[0]);
+    await owner.answer(recovery.id, { choice: 0 });
+    await drain();
+    const recoveredSessionArgs = JSON.parse(readFileSync(piLog, "utf8").trim().split("\n").at(-1)!);
+    assert.equal(
+      recoveredSessionArgs[recoveredSessionArgs.indexOf("--session-id") + 1],
+      originalSessionArgs[originalSessionArgs.indexOf("--session-id") + 1],
+    );
+    assert.equal(readFileSync(launchLog, "utf8").trim().split("\n").length, 3);
+    const malformed = { ...conflict.ask[0], key: `issue-material-conflict:${"坏".repeat(101)}`, title: "超长编号分歧" };
+    await emitConflictTurn("invalid-unrelated-key", [
+      malformed,
+      { ...conflict.ask[0], key: `ordinary:${"坏".repeat(101)}`, title: "超长普通问题编号" },
+    ]);
+    const invalidReceiptCards = (await owner.state()).cards;
+    assert.ok(invalidReceiptCards.some((card: { title: string }) => card.title === "请核对需求对齐会话"));
+    assert.ok(!invalidReceiptCards.some((card: { title: string }) => card.title === "超长普通问题编号"));
+    rmSync(launchLog, { force: true });
+    rmSync(piLog, { force: true });
+    await emitConflictTurn("material-conflict", [malformed, ...conflict.ask]);
     const cardsAfterConflict = (await owner.state()).cards;
     const conflictCard = cardsAfterConflict.find(
       (card: { title: string; state: string }) => card.title === conflict.ask[0].title && card.state === "open",
@@ -2632,10 +2662,15 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
     assert.ok(scopeConflict);
     const conflictStatePath = join(repo, ".git", "issue-tracker-workspaces", "material-conflicts", `${digest}.json`);
     assert.ok(!cardsAfterConflict.some((card: { title: string }) => card.title === malformed.title));
-    assert.ok(cardsAfterConflict.some((card: { title: string }) => card.title === "请补全资料分歧编号"));
+    assert.ok(
+      cardsAfterConflict.some(
+        (card: { id: number; title: string; state: string }) =>
+          card.id !== recovery.id && card.title === "请补全资料分歧编号" && card.state === "open",
+      ),
+    );
     const initialQuestions = JSON.parse(readFileSync(conflictStatePath, "utf8"));
     assert.deepEqual(
-      initialQuestions.map(({ key }: { key: string }) => key),
+      initialQuestions.flatMap(({ key }: { key?: string }) => (key ? [key] : [])),
       conflict.ask.slice(0, 2).map(({ key }) => key),
     );
     writeFileSync(
@@ -2870,21 +2905,6 @@ test("a material conflict pauses in A until the whole ruled agreement is explici
     assert.ok(fullConfirmationPath);
     assert.equal(readFileSync(fullConfirmationPath, "utf8"), fullProposal);
     assert.deepEqual(readFileSync(launchLog, "utf8").trim().split("\n"), alignmentLaunches);
-    const staleAgreementPath = join(repo, ".git", "issue-tracker-workspaces", `${digest}.agreement-current.json`);
-    const agreementBeforeStaleAnswer = existsSync(staleAgreementPath)
-      ? readFileSync(staleAgreementPath, "utf8")
-      : undefined;
-    await owner.answer(preConflictConfirmation.id, { choice: 0 });
-    for (let i = 0; i < 150; i++) {
-      await worker.tick();
-      if (worker.entries().length === 0) break;
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    }
-    assert.deepEqual(readFileSync(launchLog, "utf8").trim().split("\n"), alignmentLaunches);
-    assert.equal(
-      existsSync(staleAgreementPath) ? readFileSync(staleAgreementPath, "utf8") : undefined,
-      agreementBeforeStaleAnswer,
-    );
     await owner.answer(confirmation.id, { choice: 0 });
     for (let i = 0; i < 150; i++) {
       await worker.tick();
