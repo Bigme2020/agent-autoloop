@@ -119,7 +119,42 @@ writeFileSync(
 );
 writeFileSync(
   cmux,
-  `#!${process.execPath}\nimport fs from 'node:fs'; const p=process.env.FAKE_CMUX_STATE; const s=fs.existsSync(p)?JSON.parse(fs.readFileSync(p)):{workspaces:[],calls:[]}; const a=process.argv.slice(2); s.calls.push(a); let out={}; if(a.includes('workspace-group')) out={group:{id:'group-1'}}; else if(a.includes('list-windows')) out=[{id:'window-1',key:true}]; else if(a.includes('list-workspaces')) out={workspaces:s.workspaces}; else if(a.includes('new-workspace')) {s.workspaces=[{id:'workspace-1',description:a[a.indexOf('--description')+1]}]; out={workspace_id:'workspace-1'};} else if(a.includes('list-panes')) out={panes:[{id:'pane-1'}]}; else if(a.includes('list-pane-surfaces')) out={surfaces:s.closed?[]:[{id:'surface-1'}]}; else if(a.includes('new-surface')) out={surface_id:'surface-2'}; fs.writeFileSync(p,JSON.stringify(s)); console.log(a.includes('ping')?'PONG':JSON.stringify(out));`,
+  `#!${process.execPath}
+import fs from 'node:fs';
+const path = process.env.FAKE_CMUX_STATE;
+const lock = path + '.lock';
+const wait = new Int32Array(new SharedArrayBuffer(4));
+const deadline = Date.now() + 2000;
+// Independent receiver runs can invoke the fake at the same time.
+for (;;) {
+  try {
+    fs.mkdirSync(lock);
+    break;
+  } catch (error) {
+    if (error.code !== 'EEXIST' || Date.now() >= deadline) throw error;
+    Atomics.wait(wait, 0, 0, 1);
+  }
+}
+try {
+  const state = fs.existsSync(path) ? JSON.parse(fs.readFileSync(path)) : {workspaces: [], calls: []};
+  const args = process.argv.slice(2);
+  state.calls.push(args);
+  let result = {};
+  if (args.includes('workspace-group')) result = {group: {id: 'group-1'}};
+  else if (args.includes('list-windows')) result = [{id: 'window-1', key: true}];
+  else if (args.includes('list-workspaces')) result = {workspaces: state.workspaces};
+  else if (args.includes('new-workspace')) {
+    state.workspaces = [{id: 'workspace-1', description: args[args.indexOf('--description') + 1]}];
+    result = {workspace_id: 'workspace-1'};
+  } else if (args.includes('list-panes')) result = {panes: [{id: 'pane-1'}]};
+  else if (args.includes('list-pane-surfaces')) result = {surfaces: state.closed ? [] : [{id: 'surface-1'}]};
+  else if (args.includes('new-surface')) result = {surface_id: 'surface-2'};
+  fs.writeFileSync(path, JSON.stringify(state));
+  console.log(args.includes('ping') ? 'PONG' : JSON.stringify(result));
+} finally {
+  fs.rmdirSync(lock);
+}
+`,
   { mode: 0o700 },
 );
 Object.assign(process.env, {
