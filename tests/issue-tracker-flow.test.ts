@@ -2,6 +2,7 @@
 // Failure modes: a retained rewind's old object ID is missed; a split found at the final eligibility check or during recovery strands an uninstalled intent; a confirmed out-of-scope child's document blocks the parent.
 // Failure modes: rejected receipts and legacy conflicts can leave A permanently blocked or let a stale confirmation start B; operator reconciliation leaves a partial install permanently blocked or loses evidence; material conflicts prematurely start B before every ruling is included in an explicitly confirmed agreement; a design revision changes at the final pre-write check and leaves an intent that blocks realignment; a reopened unassigned terminal child allows partially installed commit recovery to alter the index or publish before scope is resolved; accepted parent scope changes are blocked before realignment or start duplicate child work; a snapshot-less frontend intent with stale screenshot evidence launches B, issues a new screenshot route, or completes a partially installed commit without approved material provenance; confirmed eligibility loss is mistaken for an access outage or replayed into new work; frontend selection can be forged or lost, or commit activity can bypass screenshot approval and actual installation; Git objects, refs or the real index are not hardened before the installed checkpoint; staged edits after an installed commit's lost writeback response are overwritten or block recovery; mixed and repeated wake-ups duplicate work or suppress unrelated questions; a completed claim loses wrapped pending timers; a pending bundle becomes unreachable after its claiming run expires while a late result remains valid; an old development answer restarts work after a newer agreement was accepted; distinct dispatches for one item lose recovery cards during an outage; a successful checked development result is rerun after a tracker outage; a failed development result is cached across hub retries; a cached receipt loses inputs merged into the same run; a claimed job loses its session or pending answers across separate outage turns and deferral; a fresh dispatch hides an agreement or development answer; batched dispatches are stranded or exceed the receipt timer limit; full receipts delay cancellation or moves of imminent timers; cached commit completions lack proof or use indirect HEAD refs.
 // Failure modes: a stale wrapped conflict answer reaches A after verified evidence changes, or a lone obsolete answer retries during a stop.
+// Failure modes: the parent answer is sampled while still queued, or stopped recovery answers another item's same-title card.
 // Failure mode for explicit recovery: a fired dispatch wake coalesced with final confirmation strands the dispatch, including when confirmation is replayed before submission.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -254,6 +255,12 @@ async function approveAgreement(
   const confirmation = await chooseDesign(card, frontend, revision);
   await owner.answer(confirmation.id, text ? { choice: 0, text } : { choice: 0 });
   return confirmation;
+}
+function answerRuns(card: number) {
+  return hub.all<{ id: number; state: string }>(
+    "SELECT runs.id, runs.state FROM cards JOIN run_events ON run_events.event_id=cards.answer_event JOIN runs ON runs.id=run_events.run_id WHERE cards.id=?",
+    [card],
+  );
 }
 function makeLegacyApproval(id: string, retainRouteMaterials: boolean | "no-child-allocations" = false) {
   const state = join(repo, ".git", "issue-tracker-workspaces");
@@ -529,21 +536,23 @@ for (const variant of [
       }
       const card = (await owner.state()).cards.find((c: { title: string }) => c.title === title);
       assert.ok(card);
-      await approveAgreement(card);
+      const confirmation = await approveAgreement(card);
+      let development;
       for (let i = 0; i < 150; i++) {
         await worker.tick();
-        if (
-          (await owner.state()).cards.some(
-            (c: { title: string; state: string }) => c.title === "开发问题" && c.state === "open",
-          ) &&
-          worker.entries().length === 0
-        )
+        const [approvalRun] = answerRuns(confirmation.id);
+        if (approvalRun?.state === "done" && worker.entries().length === 0) {
+          const cards = hub.all<{ id: number }>("SELECT id FROM cards WHERE run_id=? AND title=? AND state=?", [
+            approvalRun.id,
+            "开发问题",
+            "open",
+          ]);
+          assert.equal(cards.length, 1);
+          development = cards[0];
           break;
+        }
         await new Promise((resolve) => setTimeout(resolve, 20));
       }
-      const development = (await owner.state()).cards.find(
-        (c: { title: string; state: string }) => c.title === "开发问题" && c.state === "open",
-      );
       assert.ok(development);
       const worktree = join(home, `hasaki-worktree-${id}-avatar`);
       if (legacy) makeLegacyApproval(id);
@@ -582,15 +591,30 @@ for (const variant of [
         await source.event(separate.events[0]);
         const deadline = Date.now() + 15_000;
         let childRun;
+        let parentRuns = answerRuns(development.id);
         while (Date.now() < deadline) {
           await worker.tick();
+          parentRuns = answerRuns(development.id);
           childRun = (await owner.state()).runs.find((run: { events: { subject: string; type: string }[] }) =>
             run.events.some((event) => event.subject === child.id && event.type === "issue.ready"),
           );
-          if (childRun?.state === "done" && worker.entries().length === 0) break;
+          if (parentRuns[0]?.state === "done" && childRun?.state === "done" && worker.entries().length === 0) break;
           await new Promise((resolve) => setTimeout(resolve, 20));
         }
+        assert.deepEqual(
+          parentRuns.map((run) => run.state),
+          ["done"],
+          `parent answer card ${development.id}`,
+        );
         assert.equal(childRun?.state, "done", JSON.stringify(childRun));
+        const launches = readFileSync(itemLaunchLog, "utf8")
+          .trim()
+          .split("\n")
+          .map((line): { phase: string; cwd: string } => JSON.parse(line));
+        assert.equal(
+          launches.filter(({ phase, cwd }) => phase === "development" && cwd === realpathSync(worktree)).length,
+          2,
+        );
         const phases = readFileSync(launchLog, "utf8").trim().split("\n");
         assert.equal(phases.filter((phase) => phase === "development").length, 2);
         assert.ok(readdirSync(home).some((name) => name.startsWith(`hasaki-worktree-${child.id}-`)));
@@ -5967,8 +5991,30 @@ for (const scenario of ["length", "display", "conflict", "conflict-coalesced", "
       assert.equal(cards.length, 1, title);
       await owner.answer(cards[0].id, { choice });
       receive();
+      return cards[0].id as number;
     };
+    const shorteningTitle = "请精简需求约定";
+    let unrelatedCard: number | undefined;
     try {
+      if (scenario === "length") {
+        const other = `${id}-unrelated`;
+        await source.event({ id: other, type: "issue.ready", subject: other, summary: "ready" });
+        const now = Date.now() + 5_000;
+        const job = hub.claimNext("receiver", other, now);
+        assert.equal(job?.context.events[0]?.subject, other);
+        assert.ok(job);
+        hub.finish(
+          job.run,
+          job.token,
+          {
+            outcome: "done",
+            ask: [{ title: shorteningTitle, text: "Unrelated agreement", options: ["继续对齐", "稍后处理"] }],
+          },
+          now,
+        );
+        unrelatedCard = hub.all<{ id: number }>("SELECT id FROM cards WHERE run_id=?", [job.run])[0]?.id;
+        assert.ok(unrelatedCard);
+      }
       writeFileSync(itemPath, JSON.stringify(next));
       writeFileSync(revision, "fixture-revision");
       writeFileSync(
@@ -6062,9 +6108,19 @@ for (const scenario of ["length", "display", "conflict", "conflict-coalesced", "
           assert.equal(readFileSync(piLog, "utf8"), launches);
         }
       } else if (scenario === "length") {
-        await answer(long.title);
+        const draftCard = await answer(long.title);
+        const [draftAnswerRun] = answerRuns(draftCard);
+        assert.ok(draftAnswerRun);
+        const shortening = hub.all<{ id: number }>("SELECT id FROM cards WHERE run_id=? AND title=? AND state=?", [
+          draftAnswerRun.id,
+          shorteningTitle,
+          "open",
+        ]);
+        assert.equal(shortening.length, 1, shorteningTitle);
         output(completed);
-        await answer("请精简需求约定");
+        await owner.answer(shortening[0].id, { choice: 0 });
+        receive();
+        assert.ok((await open(shorteningTitle)).some((card: { id: number }) => card.id === unrelatedCard));
       } else {
         if (scenario === "conflict" || scenario === "conflict-coalesced") {
           const second = { ...conflict, key: "issue-material-conflict:layout", title: `${id} layout` };
@@ -6111,6 +6167,7 @@ for (const scenario of ["length", "display", "conflict", "conflict-coalesced", "
       assert.equal(readFileSync(marker, "utf8"), stopped);
       assert.equal(calls(), before);
     } finally {
+      if (unrelatedCard !== undefined) hub.resolve(unrelatedCard, "fixture cleanup", "owner");
       for (const [path, contents] of prior) {
         if (contents) writeFileSync(path, contents);
         else rmSync(path, { force: true });
