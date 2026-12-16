@@ -5886,6 +5886,167 @@ test("failed checks, changed content and lost eligibility never install a commit
   rmSync(developmentEdit);
 });
 
+for (const scenario of ["length", "display", "conflict"] as const) {
+  test(`stopped recovery routes ${scenario} answers to the original alignment session`, async () => {
+    const id = `RECOVERY-${scenario}`;
+    const next = { ...item, id, rootId: id };
+    const prior = [itemPath, configPath, pi, alignmentOutput].map(
+      (path) => [path, existsSync(path) ? readFileSync(path) : undefined] as const,
+    );
+    const receiver = join(dirname(fileURLToPath(import.meta.url)), "../examples/recipes/issue-tracker/receive-run.ts");
+    const state = join(repo, ".git", "issue-tracker-workspaces");
+    const digest = createHash("sha256").update(id).digest("hex");
+    const marker = join(state, `${digest}.stopped.json`);
+    const stopped = JSON.stringify({ id, title: next.title, verified: true });
+    const config = JSON.parse(readFileSync(configPath, "utf8"));
+    const question = { title: `${id} checkpoint`, text: "核对资料", options: ["继续", "稍后"] };
+    const conflict = {
+      key: "issue-material-conflict:avatar",
+      title: `${id} conflict`,
+      text: "工单要求显示所有头像，设计稿只显示预览头像。请选择。",
+      options: ["显示所有头像", "继续讨论"],
+    };
+    const draft = (title: string, size = 2) => ({
+      key: "issue-confirm",
+      title,
+      text: `范围：头像\n验收项：显示所有头像${"细".repeat(size)}\n待验项：无`,
+      options: ["确认整份约定", "继续讨论"],
+    });
+    const output = (...ask: { title: string; text: string; options: string[]; key?: string }[]) =>
+      writeFileSync(
+        alignmentOutput,
+        `待你处理：核对资料\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask })}\n\`\`\`\n`,
+      );
+    const open = async (title: string) =>
+      (await owner.state()).cards.filter(
+        (card: { title: string; state: string }) => card.title === title && card.state === "open",
+      );
+    let claim = 0;
+    const receive = () => {
+      const now = Date.now() + 5_000;
+      const job = hub.claimNext("receiver", `${id}-${++claim}`, now);
+      assert.ok(job);
+      const input = join(home, `${id}-input.json`);
+      writeFileSync(input, JSON.stringify(job.context));
+      const result = spawnSync(process.execPath, [receiver], {
+        cwd: repo,
+        env: { ...process.env, AGENT_AUTOLOOP_CONTEXT: input, AGENT_AUTOLOOP_RUN: String(job.run) },
+        encoding: "utf8",
+      });
+      assert.equal(result.status, 0, result.stderr);
+      const receipt = resultFrom(readMessage(result.stdout), {}).result;
+      assert.ok(receipt, result.stderr);
+      assert.equal(receipt.outcome, "done", `${result.stdout}\n${result.stderr}`);
+      hub.finish(job.run, job.token, receipt, now);
+    };
+    const answer = async (title: string, choice = 0) => {
+      const cards = await open(title);
+      assert.equal(cards.length, 1, title);
+      await owner.answer(cards[0].id, { choice });
+      receive();
+    };
+    try {
+      writeFileSync(itemPath, JSON.stringify(next));
+      writeFileSync(
+        configPath,
+        JSON.stringify({
+          ...config,
+          frontendSkill: "/ship-frontend",
+          designReferences: { ...config.designReferences, [id]: `design://${id}` },
+          designVerifier: [process.execPath, "-e", "process.stdout.write('fixture-revision')", "--"],
+        }),
+      );
+      writeFileSync(
+        pi,
+        readFileSync(pi, "utf8").replace(
+          "if(!process.argv.includes('rpc'))",
+          "if(process.argv.includes('读取随本轮输入提供的资料，核对约定和裁定。')) {console.log(JSON.parse(readFileSync(3,'utf8')).digest); process.exit(0);} if(!process.argv.includes('rpc'))",
+        ),
+      );
+      output({ ...question, title: `${id} initial` });
+      await source.event({
+        id,
+        type: "issue.ready",
+        subject: id,
+        summary: "ready",
+        detail: JSON.stringify({ id, title: next.title, excluded: [], unassigned: [] }),
+      });
+      receive();
+      assert.ok((await open(`${id} initial`)).length, "initial dispatch must launch A");
+      const alignmentPath = join(state, `${digest}.alignment.json`);
+      const original = readFileSync(alignmentPath, "utf8");
+      const { entry } = JSON.parse(original);
+      writeFileSync(marker, stopped);
+      const calls = () =>
+        (JSON.parse(readFileSync(cmuxState, "utf8")).calls as string[][]).filter((args) =>
+          args.includes("new-workspace"),
+        ).length;
+      const before = calls();
+      const challenge = execFileSync(
+        process.execPath,
+        [
+          join(dirname(receiver), "open-session.ts"),
+          configPath,
+          "/adapter",
+          state,
+          id,
+          entry.session,
+          join(state, "sessions"),
+          "--resume-challenge",
+        ],
+        { cwd: join(home, `hasaki-worktree-${id}-avatar`), encoding: "utf8" },
+      ).trim();
+      const long = draft(`${id} draft`, scenario === "length" ? 3950 : 3970);
+      if (scenario === "length") output(long);
+      else output(conflict, question);
+      const sourceKeyFile = join(home, `${id}.key`);
+      writeFileSync(sourceKeyFile, sourceKey, { mode: 0o600 });
+      const posted = spawn(process.execPath, [join(dirname(receiver), "run.ts"), "--resume", id, challenge], {
+        cwd: home,
+        env: { PATH: process.env.PATH, ISSUE_TRACKER_HUB_URL: url, ISSUE_TRACKER_SOURCE_KEY_FILE: sourceKeyFile },
+        stdio: "ignore",
+      });
+      assert.equal(await new Promise((resolve) => posted.once("close", resolve)), 0);
+      receive();
+      const completed = draft(`${id} final`);
+      if (scenario === "length") {
+        await answer(long.title);
+        output(completed);
+        await answer("请精简需求约定");
+      } else {
+        if (scenario === "conflict") {
+          output(conflict);
+          await answer(question.title);
+          assert.equal((await open(conflict.title)).length, 1, "one card can answer this occurrence");
+          output(completed);
+          await answer(conflict.title);
+        } else {
+          output(long);
+          await answer(conflict.title);
+          const displays = join(state, "agreements");
+          const display = readdirSync(displays).find((name) => name.startsWith(`${digest}.`) && name.endsWith(".txt"));
+          assert.ok(display);
+          rmSync(join(displays, display));
+          await answer(long.title);
+          output(completed);
+          await answer("请重新确认完整约定");
+        }
+      }
+      assert.equal((await open(completed.title)).length, 1, "the answer must resume alignment and produce a new draft");
+      const argv = JSON.parse(readFileSync(piLog, "utf8").trim().split("\n").at(-1)!);
+      assert.equal(argv[argv.indexOf("--session-id") + 1], entry.session);
+      assert.equal(readFileSync(alignmentPath, "utf8"), original);
+      assert.equal(readFileSync(marker, "utf8"), stopped);
+      assert.equal(calls(), before);
+    } finally {
+      for (const [path, contents] of prior) {
+        if (contents) writeFileSync(path, contents);
+        else rmSync(path, { force: true });
+      }
+    }
+  });
+}
+
 test("manual stop wins the shared lock before approved development and installation", async () => {
   const next = { ...item, id: "RACE-STOP-05", rootId: "RACE-STOP-05" };
   const title = "并发停止前确认需求";

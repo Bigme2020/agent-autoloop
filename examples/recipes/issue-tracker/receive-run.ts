@@ -1857,6 +1857,31 @@ try {
         "确认卡放不下完整约定。请回到需求对齐会话精简表述，保留范围、验收项、待验项和裁定。",
         "issue-agreement-length",
       );
+    const publishRecoveryQuestion = <T extends { title?: unknown; options?: unknown; about: string; key?: unknown }>(
+      question: T,
+      key = question.key,
+    ) => {
+      if (!resuming || question.about.startsWith(`${reference}\nissue-route:`)) return question;
+      const occurrence = conflictKey(question.about) ? question.about : undefined;
+      return {
+        ...question,
+        key: occurrence
+          ? `issue-conflict-card:${createHash("sha256")
+              .update(JSON.stringify([generation, occurrence]))
+              .digest("hex")}`
+          : key,
+        once: true,
+        about: issueRoute(
+          "realign",
+          createHash("sha256").update(JSON.stringify(question)).digest("hex"),
+          question.title,
+          question.options,
+          undefined,
+          undefined,
+          occurrence,
+        ),
+      };
+    };
     const agreementCardText = (hash: string, text: string) => {
       if ([...text].length <= 4000) return text;
       const path = agreementDisplayPath(hash);
@@ -1866,18 +1891,18 @@ try {
       return `请在接单机上读完整份约定，再回答本卡。\n完整约定文件：${path}\n查看命令：less -- ${quote(path)}`;
     };
     if (invalidDisplays.size > 0) {
-      const ask = alignmentRetry(
-        "请重新确认完整约定",
-        "完整约定文件已变化或无法读取。请回到需求对齐会话重新生成约定，再用新卡确认。",
-        "issue-agreement-display",
+      const ask = publishRecoveryQuestion(
+        alignmentRetry(
+          "请重新确认完整约定",
+          "完整约定文件已变化或无法读取。请回到需求对齐会话重新生成约定，再用新卡确认。",
+          "issue-agreement-display",
+        ),
       );
       const outputText = withPendingTimer(
         `待你处理：请重新确认完整约定\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [ask] })}\n\`\`\`\n`,
       );
-      saveInventory();
-      const temporary = `${receiptPath}.${process.pid}.tmp`;
-      writeFileSync(temporary, outputText, { mode: 0o600 });
-      renameSync(temporary, receiptPath);
+      saveInventory(!!resuming);
+      saveAlignmentReceipt(outputText);
       notifyAlignment(cmux, entry);
       process.stdout.write(outputText);
     } else if (route?.kind === "design") {
@@ -1920,7 +1945,7 @@ try {
       const confirmationText = finalAgreementText(acceptedAgreement);
       const ask =
         [...confirmationText].length > 4000 && !agreement.rulings?.length
-          ? shorterAgreementQuestion()
+          ? publishRecoveryQuestion(shorterAgreementQuestion())
           : {
               ...(resuming
                 ? {
@@ -3596,26 +3621,9 @@ try {
           const conflictFiles = [materialConflictsPath, conflictGenerationPath].filter((path) => existsSync(path));
           syncRecoveryFiles(...conflictFiles, materialConflictsDir, stateDir);
         }
-        const publishedQuestions = resuming
-          ? normalized.map((question, index) =>
-              question.about.startsWith(`${reference}\nissue-route:`)
-                ? question
-                : {
-                    ...question,
-                    key: `issue-question:${turnKey}:${index}`,
-                    once: true,
-                    about: issueRoute(
-                      "realign",
-                      createHash("sha256").update(JSON.stringify(question)).digest("hex"),
-                      question.title,
-                      question.options,
-                      undefined,
-                      undefined,
-                      conflictKey(question.about) ? question.about : undefined,
-                    ),
-                  },
-            )
-          : normalized;
+        const publishedQuestions = normalized.map((question, index) =>
+          publishRecoveryQuestion(question, `issue-question:${turnKey}:${index}`),
+        );
         const finalReceipt = withPendingTimer(
           `${parsed.outcome === "nothing" ? `没事可做：${parsed.summary}` : parsed.summary || "待你处理：请确认需求范围"}\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ...receipt, ...(asks.length || publishedQuestions.length ? { ask: publishedQuestions } : {}) }).replace(/`/g, "\\u0060")}\n\`\`\`\n`,
         );
