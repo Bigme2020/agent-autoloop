@@ -1350,9 +1350,13 @@ try {
           if (!match || !recovered.references.includes(match[1])) return true;
           const route = routeFor(answer, itemId, true);
           if (!route) return true;
+          const key = route.kind === "realign" ? conflictKey(route.conflictAbout) : undefined;
+          const staleConflict = route.kind === "realign" && route.conflictAbout !== undefined;
           return !(
             route.generation !== generation ||
-            (route.conflictGeneration ?? 0) !== conflictGeneration ||
+            (staleConflict
+              ? !key || previousMaterialConflicts.get(key) !== route.conflictAbout
+              : (route.conflictGeneration ?? 0) !== conflictGeneration) ||
             (route.kind !== "realign" && previousMaterialConflicts.size > 0) ||
             ((route.kind === "development" || route.kind === "screenshot") &&
               currentAgreement &&

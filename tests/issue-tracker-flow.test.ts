@@ -5886,7 +5886,7 @@ test("failed checks, changed content and lost eligibility never install a commit
   rmSync(developmentEdit);
 });
 
-for (const scenario of ["length", "display", "conflict"] as const) {
+for (const scenario of ["length", "display", "conflict", "conflict-coalesced"] as const) {
   test(`stopped recovery routes ${scenario} answers to the original alignment session`, async () => {
     const id = `RECOVERY-${scenario}`;
     const next = { ...item, id, rootId: id };
@@ -6014,12 +6014,24 @@ for (const scenario of ["length", "display", "conflict"] as const) {
         output(completed);
         await answer("请精简需求约定");
       } else {
-        if (scenario === "conflict") {
-          output(conflict);
+        if (scenario === "conflict" || scenario === "conflict-coalesced") {
+          const second = { ...conflict, key: "issue-material-conflict:layout", title: `${id} layout` };
+          const originalCard = (await open(conflict.title))[0];
+          assert.ok(originalCard);
+          output(conflict, second, draft(`${id} blocked draft`));
           await answer(question.title);
-          assert.equal((await open(conflict.title)).length, 1, "one card can answer this occurrence");
+          assert.deepEqual((await open(conflict.title)).map((card: { id: number }) => card.id), [originalCard.id]);
+          const secondCard = (await open(second.title))[0];
+          assert.ok(secondCard);
+          assert.equal((await open(`${id} blocked draft`)).length, 0);
           output(completed);
-          await answer(conflict.title);
+          await owner.answer(originalCard.id, { choice: 0 });
+          if (scenario === "conflict") {
+            receive();
+            assert.equal((await open(completed.title)).length, 0, "one ruling cannot authorize the whole agreement");
+          }
+          await owner.answer(secondCard.id, { choice: 0 });
+          receive();
         } else {
           output(long);
           await answer(conflict.title);
