@@ -1388,7 +1388,7 @@ try {
           !original.events.some((event: { id?: unknown; type?: unknown }) => !isObsoleteNotification(event)) &&
           !(original.timers?.length || pendingTimers.size)
         )
-          throw new Error("Development agreement is no longer current");
+          throw new Error("Answer cards are obsolete");
         recovered.context.events = recovered.context.events.filter(
           (event: { id?: unknown; type?: unknown }) => !isObsoleteNotification(event),
         );
@@ -1692,12 +1692,14 @@ try {
       unresolvedMaterialConflicts: [...previousMaterialConflicts.keys()],
       ...(checkedConflictEvidence ? { designEvidence: checkedConflictEvidence } : {}),
       answers: recovered.context.answers
-        .filter(
-          (answer: { about?: unknown }) =>
-            (!(typeof answer.about === "string" && answer.about.split("\n", 2)[1]?.startsWith(conflictPrefix)) ||
+        .filter((answer: Parameters<typeof routeFor>[0]) => {
+          const about = conflictAnswerAbout(answer);
+          return (
+            (!(typeof about === "string" && about.split("\n", 2)[1]?.startsWith(conflictPrefix)) ||
               currentConflictAnswer(answer)) &&
-            (!unboundAnswer || !routeFor(answer, itemId)),
-        )
+            (!unboundAnswer || !routeFor(answer, itemId))
+          );
+        })
         .map((answer: { about?: unknown }) => ({
           ...answer,
           ...(typeof answer.about === "string"
@@ -3690,6 +3692,8 @@ try {
     process.stdout.write(withPendingTimer("没事可做：恢复请求已过期。\n"));
   } else if (error instanceof Error && error.message === "Resume request already handled") {
     process.stdout.write("没事可做：本次恢复请求已处理。\n");
+  } else if (error instanceof Error && error.message === "Answer cards are obsolete") {
+    process.stdout.write(withPendingTimer("旧卡片已失效，当前工作保持不变。\n"));
   } else if (resumeRetry && !(error instanceof LocalInstallBlockedError)) {
     process.stderr.write(`issue receiver: ${error instanceof Error ? error.message : "resume failed"}\n`);
     process.stdout.write("没跑成：恢复核对或原会话启动失败，工作项保持停止。\n");

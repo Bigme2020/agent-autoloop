@@ -1,6 +1,7 @@
 // Failure modes: a ruled parent pauses over an unrelated child allocation, or a stale ruling strands an uninstalled intent after a scope split.
 // Failure modes: a retained rewind's old object ID is missed; a split found at the final eligibility check or during recovery strands an uninstalled intent; a confirmed out-of-scope child's document blocks the parent.
 // Failure modes: rejected receipts and legacy conflicts can leave A permanently blocked or let a stale confirmation start B; operator reconciliation leaves a partial install permanently blocked or loses evidence; material conflicts prematurely start B before every ruling is included in an explicitly confirmed agreement; a design revision changes at the final pre-write check and leaves an intent that blocks realignment; a reopened unassigned terminal child allows partially installed commit recovery to alter the index or publish before scope is resolved; accepted parent scope changes are blocked before realignment or start duplicate child work; a snapshot-less frontend intent with stale screenshot evidence launches B, issues a new screenshot route, or completes a partially installed commit without approved material provenance; confirmed eligibility loss is mistaken for an access outage or replayed into new work; frontend selection can be forged or lost, or commit activity can bypass screenshot approval and actual installation; Git objects, refs or the real index are not hardened before the installed checkpoint; staged edits after an installed commit's lost writeback response are overwritten or block recovery; mixed and repeated wake-ups duplicate work or suppress unrelated questions; a completed claim loses wrapped pending timers; a pending bundle becomes unreachable after its claiming run expires while a late result remains valid; an old development answer restarts work after a newer agreement was accepted; distinct dispatches for one item lose recovery cards during an outage; a successful checked development result is rerun after a tracker outage; a failed development result is cached across hub retries; a cached receipt loses inputs merged into the same run; a claimed job loses its session or pending answers across separate outage turns and deferral; a fresh dispatch hides an agreement or development answer; batched dispatches are stranded or exceed the receipt timer limit; full receipts delay cancellation or moves of imminent timers; cached commit completions lack proof or use indirect HEAD refs.
+// Failure modes: a stale wrapped conflict answer reaches A after verified evidence changes, or a lone obsolete answer retries during a stop.
 // Failure mode for explicit recovery: a fired dispatch wake coalesced with final confirmation strands the dispatch, including when confirmation is replayed before submission.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -5905,7 +5906,8 @@ test("failed checks, changed content and lost eligibility never install a commit
   rmSync(developmentEdit);
 });
 
-for (const scenario of ["length", "display", "conflict", "conflict-coalesced"] as const) {
+for (const scenario of ["length", "display", "conflict", "conflict-coalesced", "stale-mixed", "stale-alone"] as const) {
+  const stale = scenario.startsWith("stale-");
   test(`stopped recovery routes ${scenario} answers to the original alignment session`, async () => {
     const id = `RECOVERY-${scenario}`;
     const next = { ...item, id, rootId: id };
@@ -5918,6 +5920,7 @@ for (const scenario of ["length", "display", "conflict", "conflict-coalesced"] a
     const marker = join(state, `${digest}.stopped.json`);
     const stopped = JSON.stringify({ id, title: next.title, verified: true });
     const config = JSON.parse(readFileSync(configPath, "utf8"));
+    const revision = join(home, `${id}-revision`);
     const question = { title: `${id} checkpoint`, text: "核对资料", options: ["继续", "稍后"] };
     const conflict = {
       key: "issue-material-conflict:avatar",
@@ -5957,6 +5960,7 @@ for (const scenario of ["length", "display", "conflict", "conflict-coalesced"] a
       assert.ok(receipt, result.stderr);
       assert.equal(receipt.outcome, "done", `${result.stdout}\n${result.stderr}`);
       hub.finish(job.run, job.token, receipt, now);
+      return result.stdout;
     };
     const answer = async (title: string, choice = 0) => {
       const cards = await open(title);
@@ -5966,13 +5970,19 @@ for (const scenario of ["length", "display", "conflict", "conflict-coalesced"] a
     };
     try {
       writeFileSync(itemPath, JSON.stringify(next));
+      writeFileSync(revision, "fixture-revision");
       writeFileSync(
         configPath,
         JSON.stringify({
           ...config,
           frontendSkill: "/ship-frontend",
           designReferences: { ...config.designReferences, [id]: `design://${id}` },
-          designVerifier: [process.execPath, "-e", "process.stdout.write('fixture-revision')", "--"],
+          designVerifier: [
+            process.execPath,
+            "-e",
+            `process.stdout.write(require('node:fs').readFileSync(${JSON.stringify(revision)}))`,
+            "--",
+          ],
         }),
       );
       writeFileSync(
@@ -6028,7 +6038,30 @@ for (const scenario of ["length", "display", "conflict", "conflict-coalesced"] a
       assert.equal(await new Promise((resolve) => posted.once("close", resolve)), 0);
       receive();
       const completed = draft(`${id} final`);
-      if (scenario === "length") {
+      if (stale) {
+        const obsolete = (await open(conflict.title))[0];
+        const sibling = (await open(question.title))[0];
+        assert.ok(obsolete);
+        assert.ok(sibling);
+        writeFileSync(revision, "updated-fixture-revision");
+        output({ ...conflict, title: `${id} refreshed conflict` });
+        if (scenario === "stale-mixed") await owner.answer(obsolete.id, { choice: 0 });
+        await owner.answer(sibling.id, { choice: 0 });
+        receive();
+        assert.equal((await open(`${id} refreshed conflict`)).length, 1);
+        if (scenario === "stale-mixed") {
+          const material = JSON.parse(readFileSync(join(state, `${digest}.materials.json`), "utf8"));
+          assert.deepEqual(
+            material.answers.map((answer: { card: number }) => answer.card),
+            [sibling.id],
+          );
+        } else {
+          const launches = readFileSync(piLog, "utf8");
+          await owner.answer(obsolete.id, { choice: 0 });
+          assert.match(receive(), /旧卡片已失效/);
+          assert.equal(readFileSync(piLog, "utf8"), launches);
+        }
+      } else if (scenario === "length") {
         await answer(long.title);
         output(completed);
         await answer("请精简需求约定");
@@ -6066,7 +6099,12 @@ for (const scenario of ["length", "display", "conflict", "conflict-coalesced"] a
           await answer("请重新确认完整约定");
         }
       }
-      assert.equal((await open(completed.title)).length, 1, "the answer must resume alignment and produce a new draft");
+      if (!stale)
+        assert.equal(
+          (await open(completed.title)).length,
+          1,
+          "the answer must resume alignment and produce a new draft",
+        );
       const argv = JSON.parse(readFileSync(piLog, "utf8").trim().split("\n").at(-1)!);
       assert.equal(argv[argv.indexOf("--session-id") + 1], entry.session);
       assert.equal(readFileSync(alignmentPath, "utf8"), original);
