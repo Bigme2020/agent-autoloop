@@ -22,7 +22,7 @@ import { stopFencePath, stopFencePending, withStopFence } from "./stop-fence.ts"
 import { issueResumeChallenge, resumeGeneration } from "./stopped-resume.ts";
 import { resumeDispatch } from "./resume.ts";
 import { prepareWorkspace, workspaceStateDir } from "./workspace.ts";
-import { installedIntentKeys } from "./local-install-proof.ts";
+import { localInstallBlock } from "./local-install-proof.ts";
 import { conflictAgreementCurrent, conflictSnapshotForAgreement } from "./conflict-freshness.ts";
 import { includedChildUnavailable, materialsChanged, unresolvedScopeExpansion } from "./material-comparison.ts";
 import { verifyDesign } from "./design-evidence.ts";
@@ -68,7 +68,8 @@ try {
     throw new Error("工作项已停止，已有改动和会话已保留。");
   };
   const initialStop = readStop();
-  if (installedIntentKeys(stateDir, itemId).length) throw new Error("工作项已本地交付，新增范围请另开工作项。");
+  const blocked = localInstallBlock(stateDir, itemId);
+  if (blocked) throw blocked;
   if (args.length !== 6 && args.length !== 11) throw new Error("Invalid session details");
   if (initialStop && !requestChallenge) rejectStop(initialStop);
   if (requestChallenge) {

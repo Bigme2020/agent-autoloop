@@ -579,18 +579,17 @@ for (const variant of [
           [child.id],
         );
         await source.event(separate.events[0]);
-        for (let i = 0; i < 150; i++) {
+        const deadline = Date.now() + 15_000;
+        let childRun;
+        while (Date.now() < deadline) {
           await worker.tick();
-          if (
-            readFileSync(launchLog, "utf8")
-              .trim()
-              .split("\n")
-              .filter((phase) => phase === "development").length === 2 &&
-            worker.entries().length === 0
-          )
-            break;
+          childRun = (await owner.state()).runs.find((run: { events: { subject: string; type: string }[] }) =>
+            run.events.some((event) => event.subject === child.id && event.type === "issue.ready"),
+          );
+          if (childRun?.state === "done" && worker.entries().length === 0) break;
           await new Promise((resolve) => setTimeout(resolve, 20));
         }
+        assert.equal(childRun?.state, "done", JSON.stringify(childRun));
         const phases = readFileSync(launchLog, "utf8").trim().split("\n");
         assert.equal(phases.filter((phase) => phase === "development").length, 2);
         assert.ok(readdirSync(home).some((name) => name.startsWith(`hasaki-worktree-${child.id}-`)));
@@ -4147,9 +4146,12 @@ async function screenshotRecovery(
       .split("\n")
       .map((line: string) => JSON.parse(line))
       .filter((args: string[]) => args.includes("/ship-logic-frontend"));
+    const latestSession = sessions.at(-1);
+    const previousSession = sessions.at(-2);
+    assert.ok(latestSession && previousSession, `expected two frontend launches after card ${screenshot.id}`);
     assert.equal(
-      sessions.at(-1)[sessions.at(-1).indexOf("--session-id") + 1],
-      sessions.at(-2)[sessions.at(-2).indexOf("--session-id") + 1],
+      latestSession[latestSession.indexOf("--session-id") + 1],
+      previousSession[previousSession.indexOf("--session-id") + 1],
     );
     writeFileSync(join(worktree, "file"), "changed after screenshot");
     await owner.answer(second.id, { choice: 0 });
@@ -4434,12 +4436,26 @@ async function screenshotRecovery(
         const launches = readFileSync(launchLog, "utf8");
         if (installState === "installed-staged-writeback") writeFileSync(join(home, "lose-progress"), "commit");
         await owner.answer(partial.id, { choice: 0 });
-        for (let i = 0; i < 250; i++) {
+        const deadline = Date.now() + 15_000;
+        let lastRuns: unknown;
+        while (Date.now() < deadline) {
           await worker.tick();
-          if (activities().length === 2 && worker.entries().length === 0) break;
+          lastRuns = (await owner.state()).runs.slice(0, 3);
+          if (
+            activities()[1]?.data.activity.content.startsWith(`本地提交：${commit}\n`) &&
+            worker.entries().length === 0
+          )
+            break;
           await new Promise((resolve) => setTimeout(resolve, 20));
         }
-        assert.equal(activities().length, 2, "an already-installed commit retries the tracker writeback exactly once");
+        const writes = activities();
+        assert.equal(
+          writes.length,
+          2,
+          `expected one commit writeback for card ${partial.id}: ${JSON.stringify(lastRuns)}`,
+        );
+        assert.equal(writes[1].data.target.id, id);
+        assert.match(writes[1].data.activity.content, new RegExp(`^本地提交：${commit}\n`));
         assert.ok(readFileSync(progressLog, "utf8").startsWith(progressBefore));
         assert.equal(localGit("rev-parse", "HEAD"), installedRef);
         assert.equal(localGit("write-tree"), installedIndex);
@@ -5299,17 +5315,20 @@ test("failed checks, changed content and lost eligibility never install a commit
       summary: "ready",
       detail: JSON.stringify({ id, excluded: [], unassigned: [] }),
     });
-    for (let i = 0; i < 150; i++) {
+    const deadline = Date.now() + 15_000;
+    let card;
+    let alignmentRun;
+    while (Date.now() < deadline) {
       await worker.tick();
-      if (
-        (await owner.state()).cards.some((c: { title: string }) => c.title === title) &&
-        worker.entries().length === 0
-      )
-        break;
+      const state = await owner.state();
+      alignmentRun = state.runs.find((run: { events: { subject: string; type: string }[] }) =>
+        run.events.some((event) => event.subject === id && event.type === "issue.ready"),
+      );
+      card = state.cards.find((c: { title: string; state: string }) => c.title === title && c.state === "open");
+      if (card && alignmentRun?.state === "done" && worker.entries().length === 0) break;
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
-    const card = (await owner.state()).cards.find((c: { title: string }) => c.title === title);
-    assert.ok(card);
+    assert.ok(card && alignmentRun?.state === "done", `missing open card ${title}: ${JSON.stringify(alignmentRun)}`);
     const worktree = join(home, `hasaki-worktree-${id}-avatar`);
     const before = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
     const action =
@@ -6020,7 +6039,10 @@ for (const scenario of ["length", "display", "conflict", "conflict-coalesced"] a
           assert.ok(originalCard);
           output(conflict, second, draft(`${id} blocked draft`));
           await answer(question.title);
-          assert.deepEqual((await open(conflict.title)).map((card: { id: number }) => card.id), [originalCard.id]);
+          assert.deepEqual(
+            (await open(conflict.title)).map((card: { id: number }) => card.id),
+            [originalCard.id],
+          );
           const secondCard = (await open(second.title))[0];
           assert.ok(secondCard);
           assert.equal((await open(`${id} blocked draft`)).length, 0);
@@ -6439,6 +6461,41 @@ test("receiver recovers a moved task ref without running development twice", asy
   assert.match(attempted.reflogDigest, /^[a-f0-9]{64}$/);
   assert.equal(execFileSync(realGit, ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), before);
   const callsBeforeRetry = readFileSync(launchLog, "utf8");
+  assert.equal(attempted.installed, undefined);
+  const openSession = join(dirname(receiver), "open-session.ts");
+  const uncertainManual = spawnSync(
+    process.execPath,
+    [openSession, configPath, "/fake/adapter", stateDir, next.id, "unused", join(stateDir, "sessions")],
+    { cwd: worktree, encoding: "utf8" },
+  );
+  assert.notEqual(uncertainManual.status, 0);
+  assert.match(uncertainManual.stderr, /本地交付结果待核实/);
+  const freshContext = join(home, "commit-recovery-fresh-context.json");
+  writeFileSync(
+    freshContext,
+    JSON.stringify({
+      answers: [],
+      events: [
+        {
+          source: "issue-tracker",
+          id: "fresh-during-install",
+          type: "issue.ready",
+          subject: next.id,
+          summary: "fresh",
+          detail: JSON.stringify({ id: next.id, excluded: [], unassigned: [] }),
+        },
+      ],
+    }),
+  );
+  const uncertainReceiver = spawnSync(process.execPath, [receiver], {
+    cwd: repo,
+    env: { ...env, AGENT_AUTOLOOP_CONTEXT: freshContext },
+    encoding: "utf8",
+  });
+  assert.equal(uncertainReceiver.status, 0, uncertainReceiver.stderr);
+  assert.match(uncertainReceiver.stdout, /本地交付结果待核实/);
+  assert.equal(readFileSync(launchLog, "utf8"), callsBeforeRetry);
+  assert.equal(execFileSync(realGit, ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), before);
   await new Promise((resolve) => setTimeout(resolve, 250));
   const pendingText = readFileSync(pendingPath, "utf8");
   const retryIndexPath = execFileSync(realGit, ["rev-parse", "--path-format=absolute", "--git-path", "index"], {
@@ -6628,7 +6685,7 @@ test("receiver recovers a moved task ref without running development twice", asy
     { cwd: worktree, encoding: "utf8" },
   );
   assert.notEqual(manual.status, 0);
-  assert.match(manual.stderr, /Development route changed/);
+  assert.match(manual.stderr, /工作项已本地交付/);
   assert.equal(readFileSync(launchLog, "utf8"), calls);
   assert.equal(execFileSync(realGit, ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), committed);
   assert.equal(execFileSync(realGit, ["status", "--porcelain"], { cwd: worktree, encoding: "utf8" }), "");
@@ -7261,36 +7318,35 @@ test("hub retry preserves a queued dispatch after the receiver is killed during 
     assert.match(recovery.stdout, /已完成重试开发/);
     hub.finish(retry.run, retry.token, recoveryReceipt.result, now + 301_000);
     claimed = undefined;
-    const processed: string[] = [];
-    const answers: string[] = [];
-    const digest = createHash("sha256").update(next.id).digest("hex");
+    const expectedTimers = new Set(timers.map(({ key }) => key));
+    const consumedTimers: string[] = [];
+    const progressAfterRecovery = readFileSync(progressLog, "utf8");
+    const launchesAfterRecovery = readFileSync(launchLog, "utf8");
     for (let i = 0; i < 5; i++) {
       const at = now + 302_000 + i * 1000;
       hub.tick(at);
       const continuation = hub.claimNext("receiver", `retry-pending-claim-${i}`, at);
       if (!continuation) break;
       claimed = continuation;
+      consumedTimers.push(
+        ...continuation.context.timers.map(({ key }) => key).filter((key) => expectedTimers.has(key)),
+      );
       const continued = run(continuation, false);
       assert.equal(continued.status, 0, continued.stderr);
-      const materials = JSON.parse(
-        readFileSync(join(repo, ".git", "issue-tracker-workspaces", `${digest}.materials.json`), "utf8"),
-      );
-      processed.push(
-        ...materials.events
-          .filter(
-            (event: { source: string; type: string; id: string }) =>
-              event.source === "issue-tracker" && event.type === "issue.ready" && event.id !== "retry-original",
-          )
-          .map((event: { id: string }) => event.id),
-      );
-      for (const answer of materials.answers) if (answer.card === followUp.id) answers.push(answer.text);
+      assert.match(continued.stdout, /工作项已本地交付/);
       const receipt = resultFrom(readMessage(continued.stdout), {});
       assert.equal(receipt.problem, undefined);
+      assert.equal(receipt.result.outcome, "nothing");
       hub.finish(continuation.run, continuation.token, receipt.result, at);
       claimed = undefined;
     }
-    assert.deepEqual(processed.sort(), ["retry-queued", "retry-queued-2"]);
-    assert.deepEqual(answers, ["重试合入的原始回答"]);
+    assert.deepEqual(consumedTimers.sort(), [...expectedTimers].sort());
+    const settled = now + 310_000;
+    hub.tick(settled);
+    assert.equal(hub.claimNext("receiver", "retry-settled", settled), null);
+    assert.equal(readFileSync(launchLog, "utf8"), launchesAfterRecovery);
+    assert.equal(readFileSync(progressLog, "utf8"), progressAfterRecovery);
+    assert.equal(execFileSync(realGit, ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), committed);
   } finally {
     if (claimed) hub.finish(claimed.run, claimed.token, { outcome: "cancelled" });
     rmSync(trackerDown, { force: true });

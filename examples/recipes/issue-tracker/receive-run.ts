@@ -61,7 +61,8 @@ import { prepareRefTransaction } from "./ref-transaction.ts";
 import { cleanupOwnedIndex } from "./index-lock.ts";
 import {
   classifyCommitInstallOperation,
-  installedIntentKeys,
+  localInstallBlock,
+  LocalInstallBlockedError,
   installReflogMessage,
   proveLocalCommitInstall,
   readReflogTransitions,
@@ -1049,8 +1050,8 @@ try {
     throw new Error("Work item no longer eligible");
   }
   const rejectDelivered = () => {
-    const delivered = installedIntentKeys(stateDir, stoppedItem);
-    if (delivered.length && !delivered.includes(intentKey)) throw new Error("Work item already delivered");
+    const blocked = localInstallBlock(stateDir, stoppedItem, intentKey);
+    if (blocked) throw blocked;
   };
   rejectDelivered();
   continuationIndex = join(
@@ -1840,7 +1841,8 @@ try {
         (path) => {
           if (stoppedResume(stateDir, itemId)?.challenge !== binding.challenge)
             throw new Error("Stop fence changed during recovery");
-          if (installedIntentKeys(stateDir, itemId).length) throw new Error("Work item already delivered");
+          const blocked = localInstallBlock(stateDir, itemId);
+          if (blocked) throw blocked;
           durableMarker(resumeGenerationPath(stateDir, itemId), binding.challenge);
         },
         true,
@@ -3688,7 +3690,7 @@ try {
     process.stdout.write(withPendingTimer("没事可做：恢复请求已过期。\n"));
   } else if (error instanceof Error && error.message === "Resume request already handled") {
     process.stdout.write("没事可做：本次恢复请求已处理。\n");
-  } else if (resumeRetry && !(error instanceof Error && error.message === "Work item already delivered")) {
+  } else if (resumeRetry && !(error instanceof LocalInstallBlockedError)) {
     process.stderr.write(`issue receiver: ${error instanceof Error ? error.message : "resume failed"}\n`);
     process.stdout.write("没跑成：恢复核对或原会话启动失败，工作项保持停止。\n");
   } else if (error instanceof StopFencePausedError) {
@@ -3698,8 +3700,8 @@ try {
     // The stopped journal is repaired locally; publishing remains forbidden.
   } else if (!(error instanceof Error && error.message === "Work item no longer eligible") && confirmedStopped()) {
     process.stdout.write(withPendingTimer("工作项已停止，已有改动和会话已保留。\n"));
-  } else if (error instanceof Error && error.message === "Work item already delivered") {
-    process.stdout.write(withPendingTimer("没事可做：工作项已本地交付，新增范围请另开工作项。\n"));
+  } else if (error instanceof LocalInstallBlockedError) {
+    process.stdout.write(withPendingTimer(`没事可做：${error.message}\n`));
   } else if (error instanceof Error && error.message === "Development agreement is no longer current") {
     process.stdout.write(withPendingTimer("旧卡片已失效，当前工作保持不变。\n"));
   } else if (error instanceof Error && error.message === "Work item no longer eligible" && stoppedPath) {

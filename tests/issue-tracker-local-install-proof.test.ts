@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import {
   classifyCommitInstallOperation,
-  installedIntentKeys,
+  localInstallBlock,
   proveLocalCommitInstall,
 } from "../examples/recipes/issue-tracker/local-install-proof.ts";
 
@@ -237,7 +237,8 @@ test("transaction proof requires its unique authorized reflog record, even after
     );
     writeFileSync(join(repo, "file"), "staged after installation");
     git("add", "file");
-    assert.deepEqual(installedIntentKeys(stateDirectory, "item"), [key]);
+    assert.match(localInstallBlock(stateDirectory, "item")?.message ?? "", /本地交付结果待核实/);
+    assert.equal(localInstallBlock(stateDirectory, "item", key), undefined);
     const reflog = join(repo, git("rev-parse", "--git-path", `logs/${ref}`));
     const content = readFileSync(reflog, "utf8");
     const authorized = content.split("\n").find((line) => line.endsWith(`\tissue-tracker install ${transactionId}`));

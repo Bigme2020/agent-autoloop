@@ -3,18 +3,26 @@ import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
 
-export function installedIntentKeys(stateDirectory: string, itemId: string): string[] {
+export function localInstallBlock(stateDirectory: string, itemId: string, recoveringKey?: string): Error | undefined {
   const directory = join(stateDirectory, "commit-intents");
-  if (!existsSync(directory)) return [];
-  return readdirSync(directory).flatMap((name) => {
-    if (!/^[a-f0-9]{64}\.json$/.test(name)) return [];
+  if (!existsSync(directory)) return;
+  let confirmed = false;
+  let attempted = false;
+  for (const name of readdirSync(directory)) {
+    if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
     const intent = JSON.parse(readFileSync(join(directory, name), "utf8"));
-    if (intent.itemId !== itemId || !/^[a-f0-9]{40,64}$/.test(intent.commit)) return [];
-    // An attempted install may have completed before its checkpoint was written.
-    // Only the original intent may resolve that uncertainty, without starting fresh work.
-    return intent.installed === intent.commit || intent.installState === "attempted" ? [name.slice(0, -5)] : [];
-  });
+    if (intent.itemId !== itemId || !/^[a-f0-9]{40,64}$/.test(intent.commit)) continue;
+    if (intent.installed === intent.commit) confirmed = true;
+    else if (intent.installState === "attempted") attempted = true;
+    else continue;
+    // Only the original intent can reconcile an interrupted install.
+    if (name.slice(0, -5) === recoveringKey) return;
+  }
+  if (confirmed) return new LocalInstallBlockedError("工作项已本地交付，新增范围请另开工作项。");
+  if (attempted) return new LocalInstallBlockedError("本地交付结果待核实，请先恢复原交付流程。");
 }
+
+export class LocalInstallBlockedError extends Error {}
 
 type CommitIntent = {
   itemId: string;
