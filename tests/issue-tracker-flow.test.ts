@@ -144,8 +144,10 @@ try {
   else if (args.includes('list-windows')) result = [{id: 'window-1', key: true}];
   else if (args.includes('list-workspaces')) result = {workspaces: state.workspaces};
   else if (args.includes('new-workspace')) {
-    state.workspaces = [{id: 'workspace-1', description: args[args.indexOf('--description') + 1]}];
-    result = {workspace_id: 'workspace-1'};
+    const id = state.nextWorkspaceId ?? 'workspace-1';
+    delete state.nextWorkspaceId;
+    state.workspaces = [{id, description: args[args.indexOf('--description') + 1]}];
+    result = {workspace_id: id};
   } else if (args.includes('list-panes')) result = {panes: [{id: 'pane-1'}]};
   else if (args.includes('list-pane-surfaces')) result = {surfaces: state.closed ? [] : [{id: 'surface-1'}]};
   else if (args.includes('new-surface')) result = {surface_id: 'surface-2'};
@@ -352,14 +354,6 @@ async function drain() {
 test("closed workspace rebuilds B with its original session and invalidates the old reopen route", async () => {
   const id = "ABC-198";
   const next = { ...item, id, rootId: id };
-  const originalCmux = readFileSync(cmux, "utf8");
-  writeFileSync(
-    cmux,
-    originalCmux.replace(
-      "s.workspaces=[{id:'workspace-1',description:a[a.indexOf('--description')+1]}]; out={workspace_id:'workspace-1'};",
-      "const id='workspace-'+s.calls.filter(x=>x.includes('new-workspace')).length; s.workspaces=[{id,description:a[a.indexOf('--description')+1]}]; out={workspace_id:id};",
-    ),
-  );
   writeFileSync(itemPath, JSON.stringify(next));
   writeFileSync(
     alignmentOutput,
@@ -393,6 +387,7 @@ test("closed workspace rebuilds B with its original session and invalidates the 
     const old = JSON.parse(readFileSync(currentPath, "utf8"));
     const fake = JSON.parse(readFileSync(cmuxState, "utf8"));
     fake.workspaces = [];
+    fake.nextWorkspaceId = "reopened-workspace";
     writeFileSync(cmuxState, JSON.stringify(fake));
     await owner.answer(question.id, { choice: 0 });
     let replaced = false;
@@ -447,7 +442,6 @@ test("closed workspace rebuilds B with its original session and invalidates the 
     assert.match(stale.stderr, /Development route changed/);
   } finally {
     if (!receiverSettled) await drain();
-    writeFileSync(cmux, originalCmux);
     writeFileSync(itemPath, JSON.stringify(item));
     for (const path of [alignmentOutput, cmuxState, piLog, launchLog]) rmSync(path, { force: true });
   }
