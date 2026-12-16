@@ -1,8 +1,8 @@
-// Failure modes: an unclaimed, stale, or reassigned tracker item creates a worktree; retries lose changes.
+// Failure modes: an unclaimed, stale, or reassigned tracker item creates a worktree; retries lose changes; the launcher receives an unprepared task worktree.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -177,8 +177,16 @@ test("only a claimed and freshly eligible item creates a persistent worktree", a
       type: "issue.ready",
       detail: JSON.stringify({ id: item.id, title: item.title, excluded: [], unassigned: [] }),
     };
+    const workspaceSetup = join(home, "setup-workspace");
+    const setupLog = join(home, "setup.log");
+    writeFileSync(
+      workspaceSetup,
+      `#!/bin/sh\nset -eu\ntest -f .git\ntest -f restored\n/bin/pwd -P >> ${JSON.stringify(setupLog)}\n`,
+      { mode: 0o700 },
+    );
     const config = {
       repo,
+      workspaceSetup,
       categoryId: "avatar",
       memberId: "me",
       classifierModel: "fake",
@@ -224,6 +232,7 @@ test("only a claimed and freshly eligible item creates a persistent worktree", a
     writeFileSync(contextPath, JSON.stringify({ events: [event], answers: [] }));
     writeFileSync(configPath, JSON.stringify(config));
     writeFileSync(itemPath, JSON.stringify(item));
+    assert.equal(existsSync(setupLog), false);
     process.env.FAKE_FAIL_NOTIFY = "1";
     const run = spawnSync(
       process.execPath,
@@ -247,6 +256,10 @@ test("only a claimed and freshly eligible item creates a persistent worktree", a
     delete process.env.FAKE_FAIL_NOTIFY;
     assert.equal(run.status, 0, run.stderr);
     assert.match(run.stdout, /范围已整理/, run.stderr);
+    const workspace = join(home, "hasaki-worktree-ABC-1-avatar");
+    assert.equal(readFileSync(setupLog, "utf8").trim(), realpathSync(workspace));
+    assert.equal((await receive({ events: [event], answers: [] }, config, tracker)).path, workspace);
+    assert.equal(readFileSync(setupLog, "utf8").trim(), realpathSync(workspace));
     assert.match(run.stdout, /open-session\.ts/);
     assert.match(readFileSync(join(home, "desktop.log"), "utf8"), /open-session\.ts/);
     const reference = /issue-tracker-dispatch:[a-f0-9]{64}/.exec(run.stdout)?.[0];

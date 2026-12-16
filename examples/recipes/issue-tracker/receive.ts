@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { execFileSync, spawnSync } from "node:child_process";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import type { Tracker } from "./poll.ts";
 import type { WorkItem } from "./eligibility.ts";
 import { assessRequirements } from "./requirements.ts";
@@ -11,7 +11,7 @@ import { lockWorkspace } from "./workspace-lock.ts";
 import { prepareWorkspace, workspaceStateDir } from "./workspace.ts";
 
 type Context = { events: { source: string; type: string; detail: string }[]; answers: unknown[] };
-type Config = { repo: string; categoryId: string; memberId: string; classifierModel?: string };
+type Config = { repo: string; categoryId: string; memberId: string; classifierModel?: string; workspaceSetup?: string };
 export class IneligibleItem extends Error {
   readonly item: WorkItem;
   constructor(item: WorkItem) {
@@ -235,6 +235,27 @@ export async function receive(
       const result = spawnSync(install[0], install.slice(1), { cwd: path, stdio: "ignore", timeout: 600_000 });
       if (result.error || result.status !== 0) throw new Error("Dependency restore failed");
       writeFileSync(restored, "done\n", { mode: 0o600 });
+    }
+    if (config.workspaceSetup !== undefined) {
+      const setup = config.workspaceSetup;
+      if (typeof setup !== "string" || !isAbsolute(setup)) throw new Error("Untrusted workspace setup");
+      const tool = lstatSync(setup);
+      if (!tool.isFile() || (tool.uid !== 0 && tool.uid !== process.getuid?.()) || tool.mode & 0o022)
+        throw new Error("Untrusted workspace setup");
+      const { dev, ino } = statSync(path);
+      const identity = JSON.stringify({ setup, path, dev, ino });
+      const marker = join(stateDir, `${digest}.workspace-setup`);
+      if (!existsSync(marker) || readFileSync(marker, "utf8") !== identity) {
+        if (existingOnly) throw new Error("Workspace setup is missing");
+        const result = spawnSync(setup, [], {
+          cwd: path,
+          env: { PATH: "/usr/bin:/bin", SHELL: "/bin/sh" },
+          stdio: "ignore",
+          timeout: 60_000,
+        });
+        if (result.error || result.status !== 0) throw new Error("Workspace setup failed");
+        writeFileSync(marker, identity, { mode: 0o600 });
+      }
     }
     return {
       path,
