@@ -393,8 +393,7 @@ export function createWorker({
     const { exit } = files(entry);
     const externalPath = files(entry).external;
     if (entry.stopping !== undefined) {
-      const stopPath = `${externalPath}.stop`;
-      if (!existsSync(stopPath)) writeFileSync(stopPath, String(entry.stopping), { mode: 0o600, flag: "wx" });
+      requestExternalStop(entry);
       const externalPending = existsSync(externalPath) && !existsSync(`${externalPath}.done`);
       const primary = groupAlive(entry);
       const record = adapter.recover?.(entry.dir, entry.turn);
@@ -450,13 +449,23 @@ export function createWorker({
     }
   }
 
+  function requestExternalStop(entry: Entry) {
+    const externalPath = files(entry).external;
+    if (!existsSync(externalPath)) return;
+    try {
+      const stopPath = `${externalPath}.stop`;
+      if (!existsSync(stopPath)) writeFileSync(stopPath, String(entry.stopping), { mode: 0o600, flag: "wx" });
+    } catch (error) {
+      log(`run ${entry.run}: couldn't record external stop: ${error}`);
+    }
+  }
+
   function stop(entry: Entry, why: "cancel" | "timeout" | "finished") {
     if (entry.stopping !== undefined || entry.result) return;
     entry.stopping = now();
     entry.why = why;
     save(entry);
-    const stopPath = `${files(entry).external}.stop`;
-    if (!existsSync(stopPath)) writeFileSync(stopPath, String(entry.stopping), { mode: 0o600, flag: "wx" });
+    requestExternalStop(entry);
     signal(entry, "SIGTERM");
     log(`run ${entry.run}: stopping (${why})`);
   }
