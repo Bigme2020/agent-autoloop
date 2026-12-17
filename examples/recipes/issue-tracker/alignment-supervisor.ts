@@ -31,11 +31,20 @@ control.on("error", () => {
 control.on("end", () => {
   stop = "SIGKILL";
 });
-let transcript = "";
+let pendingOutput = "";
 const output = child.stdio[4];
 if (output && "setEncoding" in output) output.setEncoding("utf8");
-child.stdio[4]?.on("data", (chunk: string) => {
-  if (transcript.length <= 4 * 1024 * 1024) transcript += chunk;
+output?.on("data", (chunk: string) => {
+  pendingOutput += chunk;
+  if (pendingOutput.length > 4 * 1024 * 1024) {
+    pendingOutput = "";
+    stop = "SIGKILL";
+    return;
+  }
+  for (let newline = pendingOutput.indexOf("\n"); newline >= 0; newline = pendingOutput.indexOf("\n")) {
+    control.write(`${JSON.stringify({ frame: pendingOutput.slice(0, newline) })}\n`);
+    pendingOutput = pendingOutput.slice(newline + 1);
+  }
 });
 let closed = false;
 let status = 1;
@@ -120,6 +129,6 @@ for (;;) {
   }
   await delay(50);
 }
-await new Promise<void>((resolve) => control.end(JSON.stringify({ status, transcript }), resolve));
+await new Promise<void>((resolve) => control.end(`${JSON.stringify({ status })}\n`, resolve));
 control.destroy();
 process.exitCode = status;

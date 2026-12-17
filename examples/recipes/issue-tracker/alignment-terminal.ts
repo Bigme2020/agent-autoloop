@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import {
+  appendFileSync,
   closeSync,
   existsSync,
   openSync,
@@ -56,25 +57,53 @@ if (external && existsSync(`${external}.stop`)) {
   let closed = false;
   let status: number | null = null;
   let transcript = "";
-  let oversized = false;
+  let proof: number | undefined;
+  let pending = "";
+  let count = 0;
   child.on("error", () => {});
   child.on("close", (code) => {
     closed = true;
     status = code;
   });
-  child.stdio[4]?.on("data", (chunk) => {
-    if (!oversized) transcript += chunk.toString();
-    if (transcript.length > 4 * 1024 * 1024) {
-      oversized = true;
-      transcript = "";
+  const output = child.stdio[4];
+  if (output && "setEncoding" in output) output.setEncoding("utf8");
+  let invalid = false;
+  output?.on("data", (chunk: string) => {
+    try {
+      pending += chunk;
+      if (pending.length > 9 * 1024 * 1024) throw new Error("Alignment frame too large");
+      for (let newline = pending.indexOf("\n"); newline >= 0; newline = pending.indexOf("\n")) {
+        const message = JSON.parse(pending.slice(0, newline));
+        pending = pending.slice(newline + 1);
+        if (typeof message.status === "number") {
+          proof = message.status;
+        } else if (typeof message.frame === "string") {
+          const frame = JSON.parse(message.frame);
+          if (++count > 2048) throw new Error("Too many alignment frames");
+          if (["started", "interrupted", "resumed", "paused", "completed"].includes(frame.kind)) {
+            appendFileSync(
+              `${path}.history`,
+              `${JSON.stringify({ ...launch.identity, kind: frame.kind, at: new Date().toISOString() })}\n`,
+              {
+                mode: 0o600,
+              },
+            );
+          }
+          if ((frame.kind === "completed" && typeof frame.text === "string") || frame.kind === "paused")
+            transcript = message.frame;
+        }
+      }
+    } catch {
+      invalid = true;
+      pending = "";
     }
   });
   let sent: string | undefined;
   const control = child.stdio[4];
   control?.on("error", () => {});
   while (!closed) {
-    if (external && existsSync(`${external}.stop`)) {
-      const stoppedAt = Number(readFileSync(`${external}.stop`, "utf8"));
+    if (invalid || (external && existsSync(`${external}.stop`))) {
+      const stoppedAt = invalid ? 0 : Number(readFileSync(`${external}.stop`, "utf8"));
       const signal = Date.now() - stoppedAt >= 10_000 ? "SIGKILL" : "SIGTERM";
       if (sent !== signal && control && "write" in control && control.writable) {
         sent = signal;
@@ -83,8 +112,14 @@ if (external && existsSync(`${external}.stop`)) {
     }
     await delay(50);
   }
-  const proof = JSON.parse(transcript);
-  if (typeof proof.transcript !== "string" || proof.status !== status)
-    throw new Error("Missing restricted supervisor exit confirmation");
-  publish(sent && status !== 0 ? null : status, proof.transcript);
+  if (proof === undefined || proof !== status) throw new Error("Missing restricted supervisor exit confirmation");
+  const outcome = invalid ? "failed" : sent ? "cancelled" : transcript && status === 0 ? "exited" : "failed";
+  appendFileSync(
+    `${path}.history`,
+    `${JSON.stringify({ ...launch.identity, kind: outcome, at: new Date().toISOString() })}\n`,
+    {
+      mode: 0o600,
+    },
+  );
+  publish(sent && status !== 0 ? null : status, invalid ? "" : transcript);
 }
