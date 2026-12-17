@@ -2884,6 +2884,15 @@ test("hub dispatch, answer and revalidation resume the same alignment session", 
   const first = await owner.state();
   const card = first.cards.find((c: { title: string }) => c.title === "请确认");
   assert.ok(card);
+  const stateDir = join(repo, ".git", "issue-tracker-workspaces");
+  const history = readdirSync(stateDir).filter((name) => name.endsWith(".alignment-launch.json.history"));
+  assert.equal(history.length, 1);
+  const entries = readFileSync(join(stateDir, history[0]), "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  assert.equal(entries.at(-1)?.kind, "waiting-confirmation");
+  assert.equal(entries.at(-1)?.itemId, item.id);
   await owner.answer(card.id, { choice: 0 });
   await worker.tick();
   for (let i = 0; i < 150; i++) {

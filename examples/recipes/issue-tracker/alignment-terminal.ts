@@ -14,6 +14,10 @@ import {
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 
+let hungUp = false;
+process.on("SIGHUP", () => {
+  hungUp = true;
+});
 const path = process.argv[2];
 const launch = JSON.parse(readFileSync(path, "utf8"));
 const external = typeof launch.external === "string" ? launch.external : undefined;
@@ -28,7 +32,7 @@ if (external) {
 }
 closeSync(openSync(`${path}.started`, "wx", 0o600));
 const publish = (status: number | null, transcript: string) => {
-  writeFileSync(`${path}.tmp`, JSON.stringify({ status, transcript }), { mode: 0o600, flag: "wx" });
+  writeFileSync(`${path}.tmp`, JSON.stringify({ status, transcript, hungUp }), { mode: 0o600, flag: "wx" });
   renameSync(`${path}.tmp`, `${path}.result`);
   if (external) closeSync(openSync(`${external}.done`, "wx", 0o600));
 };
@@ -102,8 +106,8 @@ if (external && existsSync(`${external}.stop`)) {
   const control = child.stdio[4];
   control?.on("error", () => {});
   while (!closed) {
-    if (invalid || (external && existsSync(`${external}.stop`))) {
-      const stoppedAt = invalid ? 0 : Number(readFileSync(`${external}.stop`, "utf8"));
+    if (invalid || hungUp || (external && existsSync(`${external}.stop`))) {
+      const stoppedAt = invalid || hungUp ? 0 : Number(readFileSync(`${external}.stop`, "utf8"));
       const signal = Date.now() - stoppedAt >= 10_000 ? "SIGKILL" : "SIGTERM";
       if (sent !== signal && control && "write" in control && control.writable) {
         sent = signal;
