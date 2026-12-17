@@ -166,14 +166,15 @@ test("a bad exit code, or no last message, is a failure saying why", async () =>
 
 test("a last message saying it couldn't, or that there was nothing to do, is what it says", async () => {
   const hub = fakeHub();
-  hub.jobs.push(
-    job({ command: ["/bin/sh", "-c", "echo 没跑成：连不上数据库"] }),
-    job({ command: ["/bin/sh", "-c", "echo 没事可做：已经恢复了"] }),
-  );
+  const failed = job({ command: ["/bin/sh", "-c", "echo 没跑成：连不上数据库"] });
+  const nothing = job({ command: ["/bin/sh", "-c", "echo 没事可做：已经恢复了"] });
+  hub.jobs.push(failed, nothing);
   const w = worker(hub);
   await until(w, () => hub.results.length === 2);
-  assert.deepEqual([hub.results[0].outcome, hub.results[0].error], ["failed", "连不上数据库"]);
-  assert.deepEqual([hub.results[1].outcome, hub.results[1].summary], ["nothing", "已经恢复了"]);
+  const failure = hub.results.find((result) => result.run === failed.run);
+  const noWork = hub.results.find((result) => result.run === nothing.run);
+  assert.deepEqual([failure?.outcome, failure?.error], ["failed", "连不上数据库"]);
+  assert.deepEqual([noWork?.outcome, noWork?.summary], ["nothing", "已经恢复了"]);
 });
 
 test("a result waits for the hub and goes once; one it refuses is dropped, and said so", async () => {
