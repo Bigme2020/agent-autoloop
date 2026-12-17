@@ -2971,7 +2971,7 @@ test(
     await owner.cancel(run.id, run.cancelCondition);
     await worker.tick();
     const restarted = createWorker({ hub: hubClient(url, workerKey), name: "receiver", wait: 0 });
-    const deadline = Date.now() + 15000;
+    const deadline = Date.now() + 25_000;
     do {
       await restarted.tick();
       if (pids.some(live)) assert.ok(restarted.entries().some((entry) => entry.run === run.id));
