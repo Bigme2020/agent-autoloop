@@ -79,10 +79,10 @@ child?.on("close", (code) => {
   closed = true;
   status = code ?? 1;
 });
-function processEnvironment(pid: number): string[] {
+function processEnvironment(pid: number): string[] | undefined {
   try {
     if (process.platform === "linux") return readFileSync(`/proc/${pid}/environ`, "utf8").split("\0");
-    if (process.platform !== "darwin") return [];
+    if (process.platform !== "darwin") return undefined;
     // Darwin's KERN_PROCARGS2 gives argc and NUL-delimited strings. ps e flattens argv and env together.
     const raw = execFileSync(
       "/usr/bin/perl",
@@ -100,21 +100,21 @@ print substr($data, 0, unpack('J', $size));`,
       ],
       { env: {}, stdio: ["ignore", "pipe", "ignore"] },
     );
-    if (raw.length < 5) return [];
+    if (raw.length < 5) return undefined;
     const argc = raw.readInt32LE();
     const executableEnd = raw.indexOf(0, 4);
-    if (argc <= 0 || executableEnd < 0) return [];
+    if (argc <= 0 || executableEnd < 0) return undefined;
     let offset = executableEnd + 1;
     while (raw[offset] === 0) offset++;
     for (let i = 0; i < argc; i++) {
       const end = raw.indexOf(0, offset);
-      if (end < 0) return [];
+      if (end < 0) return undefined;
       offset = end + 1;
     }
     const end = raw.lastIndexOf(0);
     return end < offset ? [] : raw.subarray(offset, end).toString().split("\0");
   } catch {
-    return [];
+    return undefined;
   }
 }
 
@@ -129,8 +129,10 @@ function scanProcesses() {
       const [owner, pid, group, state] = row.trim().split(/\s+/);
       if (!state || state.startsWith("Z") || Number(owner) !== uid) return [];
       const candidate = Number(pid);
-      if (processEnvironment(candidate).includes(marker)) return [candidate];
-      if (Number(group) === (child?.pid ?? Number(args[0]))) unresolved = true;
+      if (candidate === process.pid) return [];
+      const environment = processEnvironment(candidate);
+      if (environment?.includes(marker)) return [candidate];
+      if (!environment || Number(group) === (child?.pid ?? Number(args[0]))) unresolved = true;
       return [];
     });
   return { owned, unresolved };
@@ -144,7 +146,7 @@ for (;;) {
     if (stop !== lastStop) signalled.clear();
     lastStop = stop;
     for (const pid of owned) {
-      if (signalled.has(pid) || !processEnvironment(pid).includes(marker)) continue;
+      if (signalled.has(pid) || !processEnvironment(pid)?.includes(marker)) continue;
       try {
         process.kill(pid, stop);
       } catch (error) {

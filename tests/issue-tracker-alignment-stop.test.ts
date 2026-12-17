@@ -1,7 +1,7 @@
 // Failure mode: a restricted terminal acknowledges stop while its non-cooperative tool is alive.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -52,6 +52,7 @@ test(
       assert.equal(spawnSync(launcher, ["alignment", "/bin/kill", "-KILL", String(supervisor)]).status, 0);
       for (let i = 0; i < 100 && !existsSync(`${external}.done`); i++) await delay(25);
       assert.ok(existsSync(`${external}.done`));
+      assert.equal(readlinkSync(`${external}.done`), `${launch}.result`);
       assert.equal(JSON.parse(readFileSync(`${launch}.result`, "utf8")).status, null);
       const decoy = spawnSync("/bin/ps", ["-p", String(unrelated), "-o", "stat="], { encoding: "utf8" });
       assert.equal(decoy.status, 0);

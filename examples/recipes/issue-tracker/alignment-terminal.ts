@@ -34,8 +34,9 @@ if (external) {
 closeSync(openSync(`${path}.started`, "wx", 0o600));
 const publish = (status: number | null, transcript: string) => {
   writeFileSync(`${path}.tmp`, JSON.stringify({ status, transcript, hungUp }), { mode: 0o600, flag: "wx" });
+  // Both observers see completion at the result rename, even if this process dies immediately afterward.
+  if (external) symlinkSync(`${path}.result`, `${external}.done`);
   renameSync(`${path}.tmp`, `${path}.result`);
-  if (external) closeSync(openSync(`${external}.done`, "wx", 0o600));
 };
 const stopPath = `${external ?? path}.stop`;
 if (existsSync(stopPath)) {
