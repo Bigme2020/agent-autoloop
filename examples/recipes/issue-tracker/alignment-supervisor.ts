@@ -121,6 +121,7 @@ print substr($data, 0, unpack('J', $size));`,
 const uid = process.getuid?.();
 function scanProcesses() {
   let unresolved = false;
+  let vanished = false;
   const owned = execFileSync("/bin/ps", ["-ax", "-o", "uid=", "-o", "pid=", "-o", "pgid=", "-o", "stat="], {
     encoding: "utf8",
   })
@@ -137,19 +138,24 @@ function scanProcesses() {
         try {
           process.kill(candidate, 0);
         } catch (error) {
-          if (error instanceof Error && "code" in error && error.code === "ESRCH") return [];
+          if (error instanceof Error && "code" in error && error.code === "ESRCH") {
+            // Its descendants may have been created after the snapshot.
+            vanished = true;
+            return [];
+          }
         }
       }
       if (!environment || Number(group) === (child?.pid ?? Number(args[0]))) unresolved = true;
       return [];
     });
-  return { owned, unresolved };
+  return { owned, unresolved, vanished };
 }
 const signalled = new Set<number>();
 let lastStop = stop;
 for (;;) {
-  const { owned, unresolved } = closed || stop ? scanProcesses() : { owned: [], unresolved: false };
-  if (closed && !owned.length && !unresolved) break;
+  const { owned, unresolved, vanished } =
+    closed || stop ? scanProcesses() : { owned: [], unresolved: false, vanished: false };
+  if (closed && !owned.length && !unresolved && !vanished) break;
   if (stop) {
     if (stop !== lastStop) signalled.clear();
     lastStop = stop;

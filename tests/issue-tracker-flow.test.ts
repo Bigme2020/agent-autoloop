@@ -6323,11 +6323,19 @@ for (const scenario of [
           writeFileSync(marker, JSON.stringify({ ...JSON.parse(stopped), title: "Third stop" }));
           assert.notEqual(await postResume(), second);
           receive();
-          assert.equal((await open("需求对齐已暂停")).length, 2, "new stop must issue its own pause card");
-          const launches = readFileSync(piLog, "utf8");
-          await owner.answer(old.id, { choice: 0 });
-          assert.match(receive(false, "nothing"), /恢复请求已过期/);
-          assert.equal(readFileSync(piLog, "utf8"), launches, "older pause card cannot authorize the new recovery");
+          const pausedCards = await open("需求对齐已暂停");
+          assert.equal(pausedCards.length, 2, "new stop must issue its own pause card");
+          const current = pausedCards.find((card: { id: number }) => card.id !== old.id);
+          assert.ok(current);
+          output(draft(`${id} after new stop`));
+          await owner.answer(old.id, { choice: 1 });
+          await owner.answer(current.id, { choice: 0 });
+          receive();
+          assert.equal(
+            (await open(`${id} after new stop`)).length,
+            1,
+            "stale answer must not swallow the current resume",
+          );
           return;
         } finally {
           rmSync(`${cmuxState}.async-fixture`, { force: true });

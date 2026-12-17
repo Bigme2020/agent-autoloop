@@ -100,16 +100,29 @@ type PendingTimer = { key: string; at: string; about: string; once?: boolean };
 const pendingTimers = new Map<string, PendingTimer>();
 const recoveredTimerKeys = new Set<string>();
 const pendingOperations: unknown[] = [];
-const addPendingTimer = (timer: PendingTimer) => {
+const addPendingTimer = (timer: unknown) => {
   if (
-    typeof timer?.key !== "string" ||
+    !timer ||
+    typeof timer !== "object" ||
+    !("key" in timer) ||
+    typeof timer.key !== "string" ||
     !/^issue-pending:[a-f0-9]{64}$/.test(timer.key) ||
+    !("about" in timer) ||
+    typeof timer.about !== "string" ||
     !/^issue-pending:[a-f0-9]{64}$/.test(timer.about) ||
+    !("at" in timer) ||
     typeof timer.at !== "string" ||
-    !Number.isFinite(Date.parse(timer.at))
+    !Number.isFinite(Date.parse(timer.at)) ||
+    ("once" in timer && timer.once !== undefined && typeof timer.once !== "boolean")
   )
     throw new Error("Invalid pending dispatch continuation");
-  if (!pendingTimers.has(timer.key)) pendingTimers.set(timer.key, timer);
+  if (!pendingTimers.has(timer.key))
+    pendingTimers.set(timer.key, {
+      key: timer.key,
+      about: timer.about,
+      at: timer.at,
+      ...("once" in timer && typeof timer.once === "boolean" ? { once: timer.once } : {}),
+    });
 };
 const restoreRecoveredTimers = (recovered: unknown, timers: PendingTimer[]) => {
   if (recovered === undefined) return;
@@ -644,6 +657,24 @@ receiver: try {
   let deferred = false;
   let deferredPause = false;
   let pauseChallenge: string | undefined;
+  let expiredPause = false;
+  const restoreContinuationTimers = (saved: {
+    pendingOperations?: unknown;
+    pendingTimer?: unknown;
+    pendingTimers?: unknown;
+    recovered?: unknown;
+  }) => {
+    if (saved.pendingOperations !== undefined) {
+      if (!Array.isArray(saved.pendingOperations)) throw new Error("Invalid pending timer operations");
+      pendingOperations.push(...saved.pendingOperations);
+    }
+    if (saved.pendingTimer !== undefined) addPendingTimer(saved.pendingTimer);
+    if (saved.pendingTimers !== undefined) {
+      if (!Array.isArray(saved.pendingTimers)) throw new Error("Invalid pending dispatch continuation");
+      for (const timer of saved.pendingTimers) addPendingTimer(timer);
+      restoreRecoveredTimers(saved.recovered, saved.pendingTimers);
+    }
+  };
   for (const answer of original.answers) {
     if (typeof answer.about !== "string") continue;
     const match = /^(issue-tracker-dispatch:[a-f0-9]{64})\nissue-continuation:([a-f0-9]{64})$/.exec(answer.about);
@@ -662,6 +693,22 @@ receiver: try {
       throw new Error("Invalid paused recovery challenge");
     const indexPath = join(continuationDir, `${continuationScope(match[1], challenge)}.open`);
     if (existsSync(indexPath) && readFileSync(indexPath, "utf8") === match[2]) rmSync(indexPath);
+    if (challenge !== undefined) {
+      const dispatch = resumeDispatch<Parameters<typeof resumeDispatch>[0]>(
+        { events: [], answers: [{ about: match[1] }] },
+        dispatchDir,
+      );
+      const detail: unknown = JSON.parse(dispatch.context.events[0].detail);
+      if (!detail || typeof detail !== "object" || !("id" in detail) || typeof detail.id !== "string")
+        throw new Error("Invalid tracker dispatch");
+      const binding = stoppedResume(stateDir, detail.id);
+      if (binding?.challenge !== challenge || binding.reference !== match[1]) {
+        restoreContinuationTimers(saved);
+        deferredContinuations.add(answer);
+        expiredPause = true;
+        continue;
+      }
+    }
     if (continuationReference && continuationReference !== match[1]) {
       const token = createHash("sha256").update(`${turnKey}:continuation:${answer.card}`).digest("hex");
       addPendingTimer(storePending(token, { reference: match[1], answer }));
@@ -670,10 +717,7 @@ receiver: try {
     }
     continuationReference = match[1];
     hasContinuation = true;
-    if (challenge !== undefined) {
-      if (pauseChallenge && pauseChallenge !== challenge) throw new Error("Conflicting paused recovery");
-      pauseChallenge = challenge;
-    }
+    if (challenge !== undefined) pauseChallenge = challenge;
     if (answer.choice === 1) {
       deferred = true;
       deferredPause ||= answer.title === pausedTitle;
@@ -687,19 +731,16 @@ receiver: try {
         throw new Error("Invalid continuation intent");
       restoredIntentKey = saved.intentKey;
     }
-    if (saved.pendingOperations !== undefined) {
-      if (!Array.isArray(saved.pendingOperations)) throw new Error("Invalid pending timer operations");
-      pendingOperations.push(...saved.pendingOperations);
-    }
-    if (saved.pendingTimer !== undefined) addPendingTimer(saved.pendingTimer);
-    if (saved.pendingTimers !== undefined) {
-      if (!Array.isArray(saved.pendingTimers)) throw new Error("Invalid pending dispatch continuation");
-      for (const timer of saved.pendingTimers) addPendingTimer(timer);
-      restoreRecoveredTimers(saved.recovered, saved.pendingTimers);
-    }
+    restoreContinuationTimers(saved);
     restoredAnswers.push(...saved.answers);
   }
   original.answers = original.answers.filter((answer: unknown) => !deferredContinuations.has(answer));
+  if (
+    expiredPause &&
+    !original.answers.length &&
+    !original.events.some((event: { type?: unknown }) => event.type !== "card.answered" && event.type !== "timer.due")
+  )
+    throw new Error("Resume request expired");
   const intentKey = restoredIntentKey ?? turnKey;
   const invalidatedIntentPath = join(stateDir, "commit-intents-invalidated", `${intentKey}.json`);
   if (existsSync(invalidatedIntentPath)) restoredIntentKey = undefined;
