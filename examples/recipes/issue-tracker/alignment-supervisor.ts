@@ -79,50 +79,75 @@ child?.on("close", (code) => {
   closed = true;
   status = code ?? 1;
 });
-function processEnvironment(pid: number): string[] | undefined {
-  try {
-    if (process.platform === "linux") return readFileSync(`/proc/${pid}/environ`, "utf8").split("\0");
-    if (process.platform !== "darwin") return undefined;
-    // Darwin's KERN_PROCARGS2 gives argc and NUL-delimited strings. ps e flattens argv and env together.
-    const raw = execFileSync(
-      "/usr/bin/perl",
-      [
-        "-T",
-        "-e",
-        `use strict;
-my $mib = pack('i*', 1, 49, $ARGV[0]);
-my $size = pack('J', 0);
-exit 1 if syscall(202, $mib, 3, 0, $size, 0, 0) != 0;
-my $data = "\\0" x unpack('J', $size);
-exit 1 if syscall(202, $mib, 3, $data, $size, 0, 0) != 0;
-print substr($data, 0, unpack('J', $size));`,
-        String(pid),
-      ],
-      { env: {}, stdio: ["ignore", "pipe", "ignore"] },
-    );
-    if (raw.length < 5) return undefined;
-    const argc = raw.readInt32LE();
-    const executableEnd = raw.indexOf(0, 4);
-    if (argc <= 0 || executableEnd < 0) return undefined;
-    let offset = executableEnd + 1;
-    while (raw[offset] === 0) offset++;
-    for (let i = 0; i < argc; i++) {
-      const end = raw.indexOf(0, offset);
-      if (end < 0) return undefined;
-      offset = end + 1;
-    }
-    const end = raw.lastIndexOf(0);
-    return end < offset ? [] : raw.subarray(offset, end).toString().split("\0");
-  } catch {
-    return undefined;
+function hasMarker(raw: Buffer): boolean | undefined {
+  if (raw.length < 5) return undefined;
+  const argc = raw.readInt32LE();
+  const executableEnd = raw.indexOf(0, 4);
+  if (argc <= 0 || executableEnd < 0) return undefined;
+  let offset = executableEnd + 1;
+  while (raw[offset] === 0) offset++;
+  for (let i = 0; i < argc; i++) {
+    const end = raw.indexOf(0, offset);
+    if (end < 0) return undefined;
+    offset = end + 1;
   }
+  const end = raw.lastIndexOf(0);
+  return end >= offset && raw.subarray(offset, end).toString().split("\0").includes(marker);
+}
+
+function processMarkers(pids: number[]): Map<number, boolean | undefined> {
+  const markers = new Map<number, boolean | undefined>();
+  if (!pids.length) return markers;
+  if (process.platform === "linux") {
+    for (const pid of pids) {
+      try {
+        markers.set(pid, readFileSync(`/proc/${pid}/environ`, "utf8").split("\0").includes(marker));
+      } catch {
+        // A missing environment is resolved against a fresh process snapshot.
+      }
+    }
+  } else if (process.platform === "darwin") {
+    try {
+      // KERN_PROCARGS2 preserves argv and environment boundaries unlike ps e.
+      const batch = execFileSync(
+        "/usr/bin/perl",
+        [
+          "-T",
+          "-e",
+          `use strict;
+for my $pid (@ARGV) {
+  my $mib = pack('i*', 1, 49, $pid);
+  my $size = pack('J', 0);
+  next if syscall(202, $mib, 3, 0, $size, 0, 0) != 0;
+  my $data = "\\0" x unpack('J', $size);
+  next if syscall(202, $mib, 3, $data, $size, 0, 0) != 0;
+  my $length = unpack('J', $size);
+  print pack('V2', $pid, $length), substr($data, 0, $length);
+}`,
+          ...pids.map(String),
+        ],
+        { env: {}, stdio: ["ignore", "pipe", "ignore"], maxBuffer: 16 * 1024 * 1024 },
+      );
+      for (let offset = 0; offset + 8 <= batch.length;) {
+        const pid = batch.readUInt32LE(offset);
+        const length = batch.readUInt32LE(offset + 4);
+        offset += 8;
+        if (offset + length > batch.length) break;
+        markers.set(pid, hasMarker(batch.subarray(offset, offset + length)));
+        offset += length;
+      }
+    } catch {
+      // An unreadable batch cannot establish exit.
+    }
+  }
+  return markers;
 }
 
 const uid = process.getuid?.();
 function scanProcesses() {
   let unresolved = false;
   let vanished = false;
-  const owned = execFileSync("/bin/ps", ["-ax", "-o", "uid=", "-o", "pid=", "-o", "pgid=", "-o", "stat="], {
+  const candidates = execFileSync("/bin/ps", ["-ax", "-o", "uid=", "-o", "pid=", "-o", "pgid=", "-o", "stat="], {
     encoding: "utf8",
   })
     .split("\n")
@@ -131,23 +156,27 @@ function scanProcesses() {
       if (!state || state.startsWith("Z") || Number(owner) !== uid) return [];
       const candidate = Number(pid);
       if (candidate === process.pid) return [];
-      const environment = processEnvironment(candidate);
-      if (environment?.includes(marker)) return [candidate];
-      if (!environment) {
-        // A short-lived process can disappear between ps and the environment lookup.
-        try {
-          process.kill(candidate, 0);
-        } catch (error) {
-          if (error instanceof Error && "code" in error && error.code === "ESRCH") {
-            // Its descendants may have been created after the snapshot.
-            vanished = true;
-            return [];
-          }
+      return [{ pid: candidate, group: Number(group) }];
+    });
+  const markers = processMarkers(candidates.map(({ pid }) => pid));
+  const owned = candidates.flatMap(({ pid, group }) => {
+    const marked = markers.get(pid);
+    if (marked) return [pid];
+    if (marked === undefined) {
+      // A short-lived process can disappear between ps and the environment lookup.
+      try {
+        process.kill(pid, 0);
+      } catch (error) {
+        if (error instanceof Error && "code" in error && error.code === "ESRCH") {
+          // Its descendants may have been created after the snapshot.
+          vanished = true;
+          return [];
         }
       }
-      if (!environment || Number(group) === (child?.pid ?? Number(args[0]))) unresolved = true;
-      return [];
-    });
+    }
+    if (marked === undefined || group === (child?.pid ?? Number(args[0]))) unresolved = true;
+    return [];
+  });
   return { owned, unresolved, vanished };
 }
 const signalled = new Set<number>();
@@ -160,7 +189,7 @@ for (;;) {
     if (stop !== lastStop) signalled.clear();
     lastStop = stop;
     for (const pid of owned) {
-      if (signalled.has(pid) || !processEnvironment(pid)?.includes(marker)) continue;
+      if (signalled.has(pid) || processMarkers([pid]).get(pid) !== true) continue;
       try {
         process.kill(pid, stop);
       } catch (error) {
