@@ -156,7 +156,8 @@ try {
   if (args.includes('respawn-pane')) {
     const cmd = args[args.indexOf('--command')+1];
     const cancellation = path + '.cancel-fixture';
-    if (fs.existsSync(cancellation)) {
+    if (fs.existsSync(cancellation + '.defer')) fs.writeFileSync(cancellation + '.command', cmd);
+    else if (fs.existsSync(cancellation)) {
       const child = spawn('/bin/sh', ['-c', cmd], {detached:true,stdio:'ignore'});
       child.unref();
       fs.writeFileSync(cancellation + '.pid', String(child.pid));
@@ -2970,6 +2971,45 @@ test(
     } while (Date.now() < deadline);
     assert.equal((await owner.state()).runs.find((entry: { id: number }) => entry.id === run.id)?.state, "cancelled");
     assert.deepEqual(pids.filter(live), [], "worker settled while terminal processes were still alive");
+  },
+);
+
+test(
+  "conditional stop fences a delayed terminal start",
+  { skip: process.env.TEST_INTERACTIVE_STOP !== "1" },
+  async (t) => {
+    const config = readFileSync(configPath, "utf8");
+    const marker = `${cmuxState}.cancel-fixture`;
+    t.after(() => {
+      for (const suffix of [".defer", ".command"]) rmSync(`${marker}${suffix}`, { force: true });
+      writeFileSync(configPath, config);
+    });
+    writeFileSync(configPath, JSON.stringify({ ...JSON.parse(config), interactiveAlignment: true }));
+    writeFileSync(`${marker}.defer`, "");
+    await source.event({
+      id: "delayed-terminal",
+      type: "issue.ready",
+      subject: item.id,
+      summary: "ready",
+      detail: JSON.stringify({ id: item.id, title: item.title, excluded: [], unassigned: [] }),
+    });
+    for (let i = 0; i < 200 && !existsSync(`${marker}.command`); i++) {
+      await worker.tick();
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    const command = readFileSync(`${marker}.command`, "utf8");
+    const [active] = worker.entries();
+    const run = (await owner.state()).runs.find((entry: { id: number }) => entry.id === active.run);
+    assert.ok(run?.cancelCondition);
+    await owner.cancel(run.id, run.cancelCondition);
+    for (let i = 0; i < 60 && worker.entries().length; i++) {
+      await worker.tick();
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.equal((await owner.state()).runs.find((entry: { id: number }) => entry.id === run.id)?.state, "cancelled");
+    const priorLaunches = readFileSync(launchLog, "utf8");
+    assert.equal(spawnSync("/bin/sh", ["-c", command], { timeout: 2000 }).status, 0);
+    assert.equal(readFileSync(launchLog, "utf8"), priorLaunches);
   },
 );
 

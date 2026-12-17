@@ -1,10 +1,29 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { closeSync, existsSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  openSync,
+  readFileSync,
+  readlinkSync,
+  renameSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 
 const path = process.argv[2];
 const launch = JSON.parse(readFileSync(path, "utf8"));
 const external = typeof launch.external === "string" ? launch.external : undefined;
+if (external) {
+  try {
+    symlinkSync("started", `${external}.claim`);
+  } catch (error) {
+    if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error;
+    if (readlinkSync(`${external}.claim`) === "aborted") unlinkSync(launch.material);
+    process.exit(0);
+  }
+}
 closeSync(openSync(`${path}.started`, "wx", 0o600));
 const publish = (status: number | null, transcript: string) => {
   writeFileSync(`${path}.tmp`, JSON.stringify({ status, transcript }), { mode: 0o600, flag: "wx" });

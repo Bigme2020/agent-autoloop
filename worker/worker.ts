@@ -15,6 +15,8 @@ import {
   renameSync,
   rmSync,
   statSync,
+  symlinkSync,
+  readlinkSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -394,7 +396,7 @@ export function createWorker({
     const externalPath = files(entry).external;
     if (entry.stopping !== undefined) {
       requestExternalStop(entry);
-      const externalPending = existsSync(externalPath) && !existsSync(`${externalPath}.done`);
+      const externalPending = externalStillRunning(externalPath);
       const primary = groupAlive(entry);
       const record = adapter.recover?.(entry.dir, entry.turn);
       const tracked = record?.process;
@@ -409,7 +411,7 @@ export function createWorker({
     }
     const hasExit = existsSync(exit);
     if (hasExit || !alive(entry)) {
-      if (existsSync(externalPath) && !existsSync(`${externalPath}.done`)) return;
+      if (externalStillRunning(externalPath)) return;
       if (!hasExit && adapter.recover && groupAlive(entry)) {
         // The wrapper can disappear while its relay can still authorize a new process.
         signal(entry, "SIGKILL");
@@ -446,6 +448,20 @@ export function createWorker({
       } else if (moment - entry.finishedAt > GRACE) {
         stop(entry, "finished");
       }
+    }
+  }
+
+  function externalStillRunning(external: string) {
+    if (!existsSync(external) || existsSync(`${external}.done`)) return false;
+    try {
+      symlinkSync("aborted", `${external}.claim`);
+      return false;
+    } catch (error) {
+      if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) {
+        log(`couldn't fence external launch: ${error}`);
+        return true;
+      }
+      return readlinkSync(`${external}.claim`) !== "aborted";
     }
   }
 
