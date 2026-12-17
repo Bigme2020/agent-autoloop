@@ -1,3 +1,4 @@
+import { alignmentSurfaceDisappeared } from "./alignment-surface.ts";
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
@@ -3322,36 +3323,7 @@ try {
               typeof surface.id !== "string"
             )
               throw new Error("Missing original alignment surface");
-            const query = (...args: string[]) => {
-              const response = spawnSync(
-                cmux,
-                ["--json", "--id-format", "uuids", ...args, "--window", surface.window],
-                {
-                  encoding: "utf8",
-                  timeout: 5000,
-                },
-              );
-              if (response.status !== 0) throw new Error("Cannot verify alignment terminal closure");
-              return JSON.parse(response.stdout);
-            };
-            const windows = spawnSync(cmux, ["--json", "--id-format", "uuids", "list-windows"], {
-              encoding: "utf8",
-              timeout: 5000,
-            });
-            if (
-              windows.status !== 0 ||
-              !JSON.parse(windows.stdout).some((window: { id: string }) => window.id === surface.window)
-            )
-              throw new Error("Cannot verify alignment terminal closure");
-            const workspaces = query("list-workspaces").workspaces;
-            const exists = workspaces.some((workspace: { id: string }) => workspace.id === surface.workspace);
-            if (
-              !exists ||
-              !query("list-panes", "--workspace", surface.workspace).panes.some((pane: { surface_ids: string[] }) =>
-                pane.surface_ids.includes(surface.id),
-              )
-            )
-              return null;
+            if (alignmentSurfaceDisappeared(cmux, surface)) return null;
             throw new Error("Alignment terminal disconnected");
           }
           if (exit.status !== 0 || typeof exit.transcript !== "string") throw new Error("Alignment session failed");
