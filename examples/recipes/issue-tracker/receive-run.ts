@@ -213,10 +213,12 @@ const availabilityOptions = ["已恢复，继续", "稍后再说"];
 const pausedOptions = ["继续需求对齐", "保持暂停"];
 class AlignmentPaused extends Error {
   readonly receiptPath?: string;
-  constructor(receiptPath?: string) {
+  constructor(receiptPath?: string, challenge?: string) {
     super(pausedTitle);
     this.receiptPath = receiptPath;
+    this.challenge = challenge;
   }
+  readonly challenge?: string;
 }
 let continuation: { answers: unknown[]; reference: string; stateDir: string; intentKey?: string } | undefined;
 let resumeRetry = false;
@@ -617,6 +619,7 @@ try {
   const deferredContinuations = new Set<unknown>();
   let deferred = false;
   let deferredPause = false;
+  let pauseChallenge: string | undefined;
   for (const answer of original.answers) {
     if (typeof answer.about !== "string") continue;
     const match = /^(issue-tracker-dispatch:[a-f0-9]{64})\nissue-continuation:([a-f0-9]{64})$/.exec(answer.about);
@@ -640,6 +643,11 @@ try {
     }
     continuationReference = match[1];
     hasContinuation = true;
+    if (answer.title === pausedTitle && saved.pauseChallenge !== undefined) {
+      if (!validChallenge(saved.pauseChallenge)) throw new Error("Invalid paused recovery challenge");
+      if (pauseChallenge && pauseChallenge !== saved.pauseChallenge) throw new Error("Conflicting paused recovery");
+      pauseChallenge = saved.pauseChallenge;
+    }
     if (answer.choice === 1) {
       deferred = true;
       deferredPause ||= answer.title === pausedTitle;
@@ -969,6 +977,7 @@ try {
       !earlyIntent &&
       binding?.reference === reference &&
       (explicitResume?.challenge === binding.challenge ||
+        pauseChallenge === binding.challenge ||
         (resumeGeneration(stateDir, stoppedItem) === binding.challenge &&
           recovered.context.answers.some(
             (answer: { about?: unknown }) => routeFor(answer, stoppedItem, true)?.generation === binding.challenge,
@@ -978,6 +987,7 @@ try {
       resumeRetry = true;
     }
   }
+  if (pauseChallenge && !resuming) throw new Error("Resume request expired");
   if (existsSync(stoppedPath) && !resuming) {
     const saved = JSON.parse(readFileSync(stoppedPath, "utf8"));
     if (!saved || typeof saved !== "object" || saved.id !== stoppedItem || typeof saved.title !== "string")
@@ -1086,14 +1096,15 @@ try {
   }
   restoredIntentRequired = restoredIntentKey !== undefined;
   continuation.intentKey = intentKey;
-  if (deferredPause) throw new AlignmentPaused();
+  if (deferredPause) throw new AlignmentPaused(undefined, resuming?.challenge);
   if (deferred) throw new Error("Recovery deferred");
   const receiptsDir = join(stateDir, "receipts");
   mkdirSync(receiptsDir, { recursive: true, mode: 0o700 });
   const receiptPath = join(receiptsDir, `${turnKey}.txt`);
   const notificationPath = `${receiptPath}.notify`;
   if (existsSync(receiptPath) && !earlyIntent && readMessage(readFileSync(receiptPath, "utf8")).outcome !== "failed") {
-    const cached = readMessage(readFileSync(receiptPath, "utf8"));
+    const savedReceipt = readFileSync(receiptPath, "utf8");
+    const cached = readMessage(savedReceipt);
     if (
       restoredIntentKey ||
       (cached.outcome === "done" &&
@@ -1138,7 +1149,11 @@ try {
         );
       }
     }
-    const cachedReceipt = withPendingTimer(readFileSync(receiptPath, "utf8"), true);
+    const asks = cached.receipt?.ask;
+    const cachedReceipt =
+      Array.isArray(asks) && asks.some((ask) => ask?.title === pausedTitle)
+        ? savedReceipt
+        : withPendingTimer(savedReceipt, true);
     if (pendingTimers.size) {
       // Persist directory entries created by the replay before returning its wake-up receipt.
       for (const path of [stateDir, dirname(stateDir)]) {
@@ -3362,7 +3377,7 @@ try {
             throw new Error("Invalid alignment completion");
           return transcript.text;
         })();
-        if (alignmentText === null) throw new AlignmentPaused(receiptPath);
+        if (alignmentText === null) throw new AlignmentPaused(receiptPath, resuming?.challenge);
         const verifyRulingDraft = (title: string, draft: string, rulings: ConflictRuling[]) => {
           const payload = {
             title,
@@ -3856,7 +3871,7 @@ try {
     process.stdout.write("没事可做：本次恢复请求已处理。\n");
   } else if (error instanceof Error && error.message === "Answer cards are obsolete") {
     process.stdout.write(withPendingTimer("旧卡片已失效，当前工作保持不变。\n"));
-  } else if (resumeRetry && !(error instanceof LocalInstallBlockedError)) {
+  } else if (resumeRetry && !(error instanceof LocalInstallBlockedError || error instanceof AlignmentPaused)) {
     process.stderr.write(`issue receiver: ${error instanceof Error ? error.message : "resume failed"}\n`);
     process.stdout.write("没跑成：恢复核对或原会话启动失败，工作项保持停止。\n");
   } else if (error instanceof StopFencePausedError) {
@@ -3864,7 +3879,16 @@ try {
     process.exitCode = 1;
   } else if (error instanceof Error && error.message === "Stopped commit index repaired") {
     // The stopped journal is repaired locally; publishing remains forbidden.
-  } else if (!(error instanceof Error && error.message === "Work item no longer eligible") && confirmedStopped()) {
+  } else if (
+    !(error instanceof Error && error.message === "Work item no longer eligible") &&
+    !(
+      error instanceof AlignmentPaused &&
+      error.challenge &&
+      continuation &&
+      stoppedResume(continuation.stateDir, stoppedItem)?.challenge === error.challenge
+    ) &&
+    confirmedStopped()
+  ) {
     process.stdout.write(withPendingTimer("工作项已停止，已有改动和会话已保留。\n"));
   } else if (error instanceof LocalInstallBlockedError) {
     process.stdout.write(withPendingTimer(`没事可做：${error.message}\n`));
@@ -3937,6 +3961,7 @@ try {
         JSON.stringify({
           reference: continuation.reference,
           answers,
+          ...(error instanceof AlignmentPaused && error.challenge ? { pauseChallenge: error.challenge } : {}),
           ...(pendingOperations.length ? { pendingOperations } : {}),
           ...(pendingTimers.size
             ? {

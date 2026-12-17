@@ -6111,7 +6111,15 @@ test("failed checks, changed content and lost eligibility never install a commit
   rmSync(developmentEdit);
 });
 
-for (const scenario of ["length", "display", "conflict", "conflict-coalesced", "stale-mixed", "stale-alone"] as const) {
+for (const scenario of [
+  "length",
+  "display",
+  "conflict",
+  "conflict-coalesced",
+  "stale-mixed",
+  "stale-alone",
+  "pause",
+] as const) {
   const stale = scenario.startsWith("stale-");
   test(`stopped recovery routes ${scenario} answers to the original alignment session`, async () => {
     const id = `RECOVERY-${scenario}`;
@@ -6263,6 +6271,27 @@ for (const scenario of ["length", "display", "conflict", "conflict-coalesced", "
         stdio: "ignore",
       });
       assert.equal(await new Promise((resolve) => posted.once("close", resolve)), 0);
+      if (scenario === "pause") {
+        writeFileSync(
+          configPath,
+          JSON.stringify({ ...JSON.parse(readFileSync(configPath, "utf8")), interactiveAlignment: true }),
+        );
+        writeFileSync(`${cmuxState}.async-fixture`, "");
+        writeFileSync(alignmentOutput, "fixture-pause");
+        try {
+          assert.match(receive(), /需求对齐已暂停/);
+          assert.equal(readFileSync(marker, "utf8"), stopped);
+          assert.equal((await open("需求对齐已暂停")).length, 1);
+          output(draft(`${id} after pause`));
+          await answer("需求对齐已暂停");
+          assert.equal((await open(`${id} after pause`)).length, 1);
+          const argv = JSON.parse(readFileSync(piLog, "utf8").trim().split("\n").at(-1)!);
+          assert.equal(argv[argv.indexOf("--session-id") + 1], entry.session);
+          return;
+        } finally {
+          rmSync(`${cmuxState}.async-fixture`, { force: true });
+        }
+      }
       receive();
       const completed = draft(`${id} final`);
       if (stale) {
