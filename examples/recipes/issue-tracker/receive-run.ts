@@ -207,6 +207,17 @@ const withPendingTimer = (text: string, cached = false) => {
   if (resultFrom(readMessage(output), {}).problem) throw new Error("Invalid pending dispatch receipt");
   return output;
 };
+const availabilityTitle = "请核对工作项和访问权限";
+const pausedTitle = "需求对齐已暂停";
+const availabilityOptions = ["已恢复，继续", "稍后再说"];
+const pausedOptions = ["继续需求对齐", "保持暂停"];
+class AlignmentPaused extends Error {
+  readonly receiptPath?: string;
+  constructor(receiptPath?: string) {
+    super(pausedTitle);
+    this.receiptPath = receiptPath;
+  }
+}
 let continuation: { answers: unknown[]; reference: string; stateDir: string; intentKey?: string } | undefined;
 let resumeRetry = false;
 const cmux = process.env.ISSUE_TRACKER_CMUX ?? "cmux";
@@ -597,7 +608,7 @@ try {
   }
   recoveryCardOpen =
     Array.isArray(original.open) &&
-    original.open.some((card: { title?: unknown }) => card.title === "请核对工作项和访问权限");
+    original.open.some((card: { title?: unknown }) => card.title === availabilityTitle || card.title === pausedTitle);
   const continuationDir = join(stateDir, "continuations");
   const restoredAnswers: unknown[] = [];
   let restoredIntentKey: string | undefined;
@@ -605,13 +616,15 @@ try {
   let continuationReference: string | undefined;
   const deferredContinuations = new Set<unknown>();
   let deferred = false;
+  let deferredPause = false;
   for (const answer of original.answers) {
     if (typeof answer.about !== "string") continue;
     const match = /^(issue-tracker-dispatch:[a-f0-9]{64})\nissue-continuation:([a-f0-9]{64})$/.exec(answer.about);
     if (!match) continue;
+    const options = answer.title === pausedTitle ? pausedOptions : availabilityOptions;
     if (
-      answer.title !== "请核对工作项和访问权限" ||
-      JSON.stringify(answer.options) !== JSON.stringify(["已恢复，继续", "稍后再说"]) ||
+      (answer.title !== availabilityTitle && answer.title !== pausedTitle) ||
+      JSON.stringify(answer.options) !== JSON.stringify(options) ||
       (answer.choice !== 0 && answer.choice !== 1)
     )
       throw new Error("Invalid continuation answer");
@@ -627,7 +640,10 @@ try {
     }
     continuationReference = match[1];
     hasContinuation = true;
-    if (answer.choice === 1) deferred = true;
+    if (answer.choice === 1) {
+      deferred = true;
+      deferredPause ||= answer.title === pausedTitle;
+    }
     if (saved.intentKey !== undefined) {
       if (
         typeof saved.intentKey !== "string" ||
@@ -1070,6 +1086,7 @@ try {
   }
   restoredIntentRequired = restoredIntentKey !== undefined;
   continuation.intentKey = intentKey;
+  if (deferredPause) throw new AlignmentPaused();
   if (deferred) throw new Error("Recovery deferred");
   const receiptsDir = join(stateDir, "receipts");
   mkdirSync(receiptsDir, { recursive: true, mode: 0o700 });
@@ -3345,12 +3362,7 @@ try {
             throw new Error("Invalid alignment completion");
           return transcript.text;
         })();
-        if (alignmentText === null) {
-          const pausedReceipt = "没事可做：需求对齐已暂停，保留原会话。\n";
-          durableMarker(receiptPath, pausedReceipt);
-          process.stdout.write(pausedReceipt);
-          break alignment;
-        }
+        if (alignmentText === null) throw new AlignmentPaused(receiptPath);
         const verifyRulingDraft = (title: string, draft: string, rulings: ConflictRuling[]) => {
           const payload = {
             title,
@@ -3871,15 +3883,16 @@ try {
       process.stdout.write(withPendingTimer("工作项已停止，已有改动和会话已保留。\n"));
     }
   } else {
-    process.stderr.write(`issue receiver: ${error instanceof Error ? error.message : "unknown error"}\n`);
-    if (cmuxEntry) {
+    const paused = error instanceof AlignmentPaused;
+    if (!paused) process.stderr.write(`issue receiver: ${error instanceof Error ? error.message : "unknown error"}\n`);
+    if (cmuxEntry && !paused) {
       try {
         notifyAlignment(cmux, cmuxEntry);
       } catch {
         process.stderr.write("issue receiver: cmux notification failed\n");
       }
     }
-    if (openCommand)
+    if (openCommand && !paused)
       spawnSync(
         "osascript",
         [
@@ -3946,8 +3959,9 @@ try {
       renameSync(indexTemp, indexPath);
       about = `${continuation.reference}\nissue-continuation:${token}`;
     }
-    const text =
-      error instanceof WorkspaceCreationPending
+    const text = paused
+      ? "已有改动和原 Pi 会话已保留。准备好后选择继续，接单程序会重新核对工作项，并打开原会话。"
+      : error instanceof WorkspaceCreationPending
         ? `cmux 工作区还未出现。请在 cmux 中核对标记 ${error.marker}。找到工作区后选择继续。如果已确认本次创建没有留下工作区，请先停掉接收程序，把 ${error.path} 改名留档，再启动接收程序并选择继续。`
         : error instanceof Error && error.message === "Design changed during commit installation"
           ? "设计版本已变化，但先前提交的安装状态尚未确认。请检查任务工作目录的分支、reflog、索引和保留的提交记录，确认改动归属并协调恢复后，再重新对齐确认需求和截图；不要直接重置或回退。"
@@ -3962,9 +3976,15 @@ try {
                   : openCommand
                     ? `暂时无法核对资料或继续会话，请检查连接和权限。打开会话：${openCommand}`
                     : "暂时无法核对工作项或准备会话，请检查连接、权限和本地环境。";
-    process.stdout.write(
-      `待你处理：请核对工作项和访问权限\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: continuation ? `issue-receiver:${createHash("sha256").update(continuation.reference).digest("hex")}` : "issue-receiver", title: "请核对工作项和访问权限", text, options: ["已恢复，继续", "稍后再说"], recommend: 0, about }] })}\n\`\`\`\n`,
-    );
+    const title = paused ? pausedTitle : availabilityTitle;
+    const options = paused ? pausedOptions : availabilityOptions;
+    const key = paused ? "issue-paused" : "issue-receiver";
+    const taggedKey = continuation
+      ? `${key}:${createHash("sha256").update(continuation.reference).digest("hex")}`
+      : key;
+    const receipt = `待你处理：${title}\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: taggedKey, title, text, options, recommend: 0, about }] })}\n\`\`\`\n`;
+    if (error instanceof AlignmentPaused && error.receiptPath) durableMarker(error.receiptPath, receipt);
+    process.stdout.write(receipt);
   }
 } finally {
   if (unlock) unlock();
