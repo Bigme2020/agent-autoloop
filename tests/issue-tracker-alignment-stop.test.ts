@@ -123,6 +123,8 @@ for (const suffix of ["verified", "result.tmp", "partial"] as const)
     const external = join(dir, "external");
     const verified = JSON.stringify({ status: 0, transcript: "receipt", hungUp: false });
     writeFileSync(launch, JSON.stringify({ external }));
+    // A torn group write cannot authorize Pi or block recovery.
+    if (suffix === "partial") writeFileSync(`${launch}.group.tmp`, "");
     writeFileSync(
       `${launch}.${suffix === "partial" ? "result.tmp" : suffix}`,
       suffix === "partial" ? verified.slice(0, -1) : verified,

@@ -217,7 +217,8 @@ if (existsSync(stopPath)) {
           supervisorPid = message.ready;
           group = message.group;
           writeFileSync(`${path}.supervisor`, String(supervisorPid), { mode: 0o600, flag: "wx" });
-          writeFileSync(`${path}.group`, String(group), { mode: 0o600, flag: "wx" });
+          writeFileSync(`${path}.group.tmp`, String(group), { mode: 0o600, flag: "wx" });
+          renameSync(`${path}.group.tmp`, `${path}.group`);
           if (output && "write" in output) output.write("start\n");
         } else if (typeof message.status === "number") {
           proof = message.status;
