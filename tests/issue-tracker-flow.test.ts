@@ -95,6 +95,7 @@ writeFileSync(
     mcpConfig: "/fake/mcp.json",
     alignmentMcpConfig: "/fake/narrow.json",
     alignmentSessionDir: home,
+    interactiveAlignment: false,
     developmentLauncher: launcher,
     developmentSkill: "/ship-logic",
     developmentTools: "read,write,bash",
@@ -2871,7 +2872,8 @@ test("automatic alignment requires the launcher", () => {
 test("hub dispatch, answer and revalidation resume the same alignment session", async (t) => {
   const originalConfig = readFileSync(configPath, "utf8");
   t.after(() => writeFileSync(configPath, originalConfig));
-  writeFileSync(configPath, JSON.stringify({ ...JSON.parse(originalConfig), interactiveAlignment: true }));
+  const { interactiveAlignment: _legacy, ...normalConfig } = JSON.parse(originalConfig);
+  writeFileSync(configPath, JSON.stringify(normalConfig));
   assert.equal(existsSync(cmuxState), false);
   await source.event({
     id: "one",

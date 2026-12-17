@@ -144,6 +144,7 @@ for (const [name, choice, outage, fresh, mixed, extra] of [
           mcpConfig: "mcp",
           alignmentMcpConfig: "mcp",
           alignmentSessionDir: home,
+          interactiveAlignment: false,
           developmentLauncher: "launcher",
         }),
       );

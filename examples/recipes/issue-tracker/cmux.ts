@@ -38,7 +38,7 @@ export function alignmentEntry(options: {
       encoding: "utf8",
       timeout: 15000,
     });
-    if (result.error || result.status !== 0) throw new Error("cmux unavailable");
+    if (result.error || result.status !== 0) throw new Error("cmux unavailable", { cause: result.error });
     return result.stdout;
   };
   const rawCall = (...args: string[]): Record<string, unknown> | Record<string, unknown>[] => {
@@ -130,23 +130,33 @@ export function alignmentEntry(options: {
     // Reserve the attempt before contacting cmux so a lost acknowledgement cannot cause a second create.
     writeFileSync(pendingPath, "creating", { mode: 0o600, flag: "wx" });
     // Some cmux versions acknowledge creation with a text ref even in JSON mode.
-    const createdOutput = execute(
-      "new-workspace",
-      "--name",
-      label,
-      "--cwd",
-      cwd,
-      "--description",
-      marker,
-      "--window",
-      window,
-      "--group",
-      group.id,
-      "--focus",
-      "false",
-      "--command",
-      `printf '%s\\n' '${quoted}'`,
-    );
+    let createdOutput: string;
+    try {
+      createdOutput = execute(
+        "new-workspace",
+        "--name",
+        label,
+        "--cwd",
+        cwd,
+        "--description",
+        marker,
+        "--window",
+        window,
+        "--group",
+        group.id,
+        "--focus",
+        "false",
+        "--command",
+        `printf '%s\\n' '${quoted}'`,
+      );
+    } catch (error) {
+      const cause = error instanceof Error ? error.cause : undefined;
+      if (cause instanceof Error && "code" in cause && (cause.code === "ENOENT" || cause.code === "EACCES")) {
+        rmSync(pendingPath);
+        throw error;
+      }
+      throw new WorkspaceCreationPending(pendingPath, marker);
+    }
     if (/^OK workspace:\d+\s*$/.test(createdOutput)) {
       writeFileSync(pendingPath, createdOutput, { mode: 0o600 });
       let published = workspacesIn(window);

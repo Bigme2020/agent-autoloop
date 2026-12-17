@@ -194,6 +194,7 @@ test("only a claimed and freshly eligible item creates a persistent worktree", a
       alignmentTools: "read,bash,mcp",
       alignmentMcpConfig: "/fake/narrow.json",
       alignmentSessionDir: home,
+      interactiveAlignment: false,
       developmentLauncher: join(home, "fake-launcher"),
       mcpConfig: "/fake/mcp.json",
     };
