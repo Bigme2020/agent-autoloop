@@ -1,10 +1,63 @@
-// Failure mode: a restricted terminal acknowledges stop while its non-cooperative tool is alive.
+// Failure modes: a restricted terminal acknowledges stop while its tool is alive, or large environments stall recovery.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { once } from "node:events";
+import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+
+test(
+  "Darwin recovery keeps ownership results small with a large tool environment",
+  { skip: process.platform !== "darwin", timeout: 5000 },
+  async () => {
+    const fixtureDir = mkdtempSync(join(tmpdir(), "alignment-scan-"));
+    const limit = join(fixtureDir, "limit.mjs");
+    writeFileSync(
+      limit,
+      `import childProcess from 'node:child_process';
+import {syncBuiltinESMExports} from 'node:module';
+const exec = childProcess.execFileSync;
+childProcess.execFileSync = (file, args, options) => exec(file, args, file === '/usr/bin/perl' ? { ...options, maxBuffer: 4096 } : options);
+syncBuiltinESMExports();`,
+    );
+    const token = randomUUID();
+    const tool = spawn(process.execPath, ["-e", "console.log('ready'); setInterval(()=>{},1000)"], {
+      env: { AGENT_AUTOLOOP_ALIGNMENT_RUN: token, FIXTURE_PADDING: "x".repeat(32000) },
+    });
+    let supervisor: ReturnType<typeof spawn> | undefined;
+    try {
+      await once(tool.stdout, "data");
+      const exited = once(tool, "exit");
+      supervisor = spawn(
+        process.execPath,
+        [
+          "--import",
+          limit,
+          new URL("../examples/recipes/issue-tracker/alignment-supervisor.ts", import.meta.url).pathname,
+          token,
+          "--recover",
+          "0",
+        ],
+        { stdio: ["ignore", "ignore", "inherit", "ignore", "pipe"] },
+      );
+      let receipt = "";
+      supervisor.stdio[4]?.on("data", (chunk) => {
+        receipt += String(chunk);
+      });
+      const status = await Promise.race([once(supervisor, "close"), delay(2500, null, { ref: false })]);
+      assert.deepEqual(status, [1, null]);
+      assert.deepEqual(await exited, [null, "SIGKILL"]);
+      assert.equal(receipt.trim(), '{"status":1}');
+    } finally {
+      supervisor?.kill("SIGKILL");
+      tool.kill("SIGKILL");
+      rmSync(fixtureDir, { recursive: true, force: true });
+    }
+  },
+);
 
 const launcher = process.env.ISSUE_TRACKER_TEST_LAUNCHER;
 for (const killed of ["supervisor", "runner"] as const)

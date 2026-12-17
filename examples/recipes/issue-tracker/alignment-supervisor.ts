@@ -79,22 +79,6 @@ child?.on("close", (code) => {
   closed = true;
   status = code ?? 1;
 });
-function hasMarker(raw: Buffer): boolean | undefined {
-  if (raw.length < 5) return undefined;
-  const argc = raw.readInt32LE();
-  const executableEnd = raw.indexOf(0, 4);
-  if (argc <= 0 || executableEnd < 0) return undefined;
-  let offset = executableEnd + 1;
-  while (raw[offset] === 0) offset++;
-  for (let i = 0; i < argc; i++) {
-    const end = raw.indexOf(0, offset);
-    if (end < 0) return undefined;
-    offset = end + 1;
-  }
-  const end = raw.lastIndexOf(0);
-  return end >= offset && raw.subarray(offset, end).toString().split("\0").includes(marker);
-}
-
 function processMarkers(pids: number[]): Map<number, boolean | undefined> {
   const markers = new Map<number, boolean | undefined>();
   if (!pids.length) return markers;
@@ -115,26 +99,40 @@ function processMarkers(pids: number[]): Map<number, boolean | undefined> {
           "-T",
           "-e",
           `use strict;
-for my $pid (@ARGV) {
+my $marker = shift @ARGV;
+sub marked {
+  my ($pid) = @_;
   my $mib = pack('i*', 1, 49, $pid);
   my $size = pack('J', 0);
-  next if syscall(202, $mib, 3, 0, $size, 0, 0) != 0;
+  return '?' if syscall(202, $mib, 3, 0, $size, 0, 0) != 0;
   my $data = "\\0" x unpack('J', $size);
-  next if syscall(202, $mib, 3, $data, $size, 0, 0) != 0;
-  my $length = unpack('J', $size);
-  print pack('V2', $pid, $length), substr($data, 0, $length);
+  return '?' if syscall(202, $mib, 3, $data, $size, 0, 0) != 0;
+  $data = substr($data, 0, unpack('J', $size));
+  return '?' if length($data) < 5;
+  my $argc = unpack('l<', $data);
+  return '?' if $argc <= 0;
+  pos($data) = 4;
+  return '?' unless $data =~ /\\G[^\\0]*\\0+/gc;
+  for (1 .. $argc) {
+    return '?' unless $data =~ /\\G[^\\0]*\\0/gc;
+  }
+  while ($data =~ /\\G([^\\0]*)\\0/gc) {
+    return '1' if $1 eq $marker;
+  }
+  return '0';
+}
+while (<STDIN>) {
+  chomp;
+  print marked($_);
 }`,
-          ...pids.map(String),
+          marker,
         ],
-        { env: {}, stdio: ["ignore", "pipe", "ignore"], maxBuffer: 16 * 1024 * 1024 },
+        { env: {}, input: `${pids.join("\n")}\n`, encoding: "ascii", stdio: ["pipe", "pipe", "ignore"] },
       );
-      for (let offset = 0; offset + 8 <= batch.length;) {
-        const pid = batch.readUInt32LE(offset);
-        const length = batch.readUInt32LE(offset + 4);
-        offset += 8;
-        if (offset + length > batch.length) break;
-        markers.set(pid, hasMarker(batch.subarray(offset, offset + length)));
-        offset += length;
+      if (batch.length === pids.length && /^[01?]+$/.test(batch)) {
+        for (const [index, pid] of pids.entries()) {
+          if (batch[index] !== "?") markers.set(pid, batch[index] === "1");
+        }
       }
     } catch {
       // An unreadable batch cannot establish exit.
