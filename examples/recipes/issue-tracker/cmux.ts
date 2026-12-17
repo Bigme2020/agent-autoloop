@@ -23,13 +23,16 @@ export function alignmentEntry(options: {
   openCommand: string;
 }): Entry {
   const { command, stateDir, itemId, title, cwd, openCommand } = options;
-  const rawCall = (...args: string[]): Record<string, unknown> | Record<string, unknown>[] => {
+  const execute = (...args: string[]) => {
     const result = spawnSync(command, ["--json", "--id-format", "uuids", ...args], {
       encoding: "utf8",
       timeout: 15000,
     });
     if (result.error || result.status !== 0) throw new Error("cmux unavailable");
-    const value: unknown = JSON.parse(result.stdout);
+    return result.stdout;
+  };
+  const rawCall = (...args: string[]): Record<string, unknown> | Record<string, unknown>[] => {
+    const value: unknown = JSON.parse(execute(...args));
     return Array.isArray(value) ? value.map(object) : object(value);
   };
   const call = (...args: string[]) => object(rawCall(...args));
@@ -74,17 +77,20 @@ export function alignmentEntry(options: {
   const windows = rawCall("list-windows");
   if (!Array.isArray(windows) || !windows.length) throw new Error("Invalid cmux windows");
   const marker = `agent-autoloop:${hash}`;
-  const matches: { workspace: string; window: string }[] = [];
-  for (const value of windows) {
+  const workspacesIn = (window: string) => {
+    const list = call("list-workspaces", "--window", window).workspaces;
+    if (!Array.isArray(list)) throw new Error("Invalid cmux workspaces");
+    return list
+      .map(object)
+      .flatMap((row) =>
+        row.description === marker && typeof row.id === "string" ? [{ workspace: row.id, window }] : [],
+      );
+  };
+  const matches = windows.flatMap((value) => {
     const win = object(value);
     if (typeof win.id !== "string") throw new Error("Invalid cmux window");
-    const list = call("list-workspaces", "--window", win.id).workspaces;
-    if (!Array.isArray(list)) throw new Error("Invalid cmux workspaces");
-    for (const value of list) {
-      const row = object(value);
-      if (row.description === marker && typeof row.id === "string") matches.push({ workspace: row.id, window: win.id });
-    }
-  }
+    return workspacesIn(win.id);
+  });
   if (matches.length > 1) throw new Error("Duplicate cmux workspace identity");
   let workspace = matches[0]?.workspace ?? "";
   let createdWorkspace = false;
@@ -108,7 +114,8 @@ export function alignmentEntry(options: {
       .replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, "")
       .slice(0, 300);
     const quoted = openCommand.replace(/'/g, "'\\''");
-    const result = call(
+    // Some cmux versions acknowledge creation with a text ref even in JSON mode.
+    const createdOutput = execute(
       "new-workspace",
       "--name",
       label,
@@ -125,8 +132,20 @@ export function alignmentEntry(options: {
       "--command",
       `printf '%s\\n' '${quoted}'`,
     );
-    if (typeof result.workspace_id !== "string") throw new Error("Invalid cmux workspace");
-    workspace = result.workspace_id;
+    if (/^OK workspace:\d+\s*$/.test(createdOutput)) {
+      let published = workspacesIn(window);
+      for (let i = 0; published.length === 0 && i < 5; i++) {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 100);
+        published = workspacesIn(window);
+      }
+      const [created, duplicate] = published;
+      if (!created || duplicate) throw new Error("Cannot identify the created cmux workspace safely");
+      workspace = created.workspace;
+    } else {
+      const created = object(JSON.parse(createdOutput));
+      if (typeof created.workspace_id !== "string") throw new Error("Invalid cmux workspace");
+      workspace = created.workspace_id;
+    }
     createdWorkspace = true;
   }
   const panes = call("list-panes", "--window", window, "--workspace", workspace).panes;
