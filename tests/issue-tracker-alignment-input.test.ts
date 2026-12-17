@@ -60,7 +60,7 @@ test("cmux delivers protected input through FD 3 on its terminal surface", { ski
     const staged = stageAlignmentInput(original, "_autoloop_run");
     try {
       const fixture =
-        'test "$(/usr/bin/id -u)" = 561 && test "$PWD" = /private/tmp && exec 3<"$1" && test -t 0 && test -t 1 && /bin/cat <&3';
+        'test "$(/usr/bin/id -u)" = 561 && test "$PWD" = /private/tmp && exec 3<"$1" && test -t 0 && test -t 1 && /bin/cat <&3 && /bin/sleep 10';
       call(
         "new-workspace",
         "--name",
