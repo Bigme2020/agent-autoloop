@@ -80,13 +80,18 @@ if (external && existsSync(`${external}.stop`)) {
       for (let newline = pending.indexOf("\n"); newline >= 0; newline = pending.indexOf("\n")) {
         const message = JSON.parse(pending.slice(0, newline));
         pending = pending.slice(newline + 1);
-        if (Number.isSafeInteger(message.ready) && message.ready > 1 && supervisorPid === undefined) {
+        if (
+          Number.isSafeInteger(message.ready) &&
+          message.ready > 1 &&
+          supervisorPid === undefined &&
+          Number.isSafeInteger(message.group) &&
+          message.group > 1
+        ) {
           supervisorPid = message.ready;
-          writeFileSync(`${path}.supervisor`, String(supervisorPid), { mode: 0o600, flag: "wx" });
-          if (output && "write" in output) output.write("start\n");
-        } else if (Number.isSafeInteger(message.group) && message.group > 1 && group === undefined) {
           group = message.group;
+          writeFileSync(`${path}.supervisor`, String(supervisorPid), { mode: 0o600, flag: "wx" });
           writeFileSync(`${path}.group`, String(group), { mode: 0o600, flag: "wx" });
+          if (output && "write" in output) output.write("start\n");
         } else if (typeof message.status === "number") {
           proof = message.status;
         } else if (typeof message.frame === "string") {

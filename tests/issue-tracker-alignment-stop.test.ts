@@ -71,3 +71,48 @@ test(
     }
   },
 );
+
+test("supervisor death before authorization leaves no launched Pi", { skip: !launcher, timeout: 8000 }, async () => {
+  if (!launcher) return;
+  const script = new URL("../examples/recipes/issue-tracker/alignment-supervisor.ts", import.meta.url).pathname;
+  const child = spawn(
+    launcher,
+    ["alignment", process.execPath, script, "00000000-0000-4000-8000-000000000001", "/bin/echo", "launched"],
+    { stdio: ["ignore", "pipe", "inherit", "pipe", "pipe"] },
+  );
+  let stdout = "";
+  child.stdout?.on("data", (chunk) => {
+    stdout += chunk;
+  });
+  const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
+  const control = child.stdio[4];
+  let frame = "";
+  control?.on("data", (chunk) => {
+    frame += chunk;
+  });
+  try {
+    for (let i = 0; i < 100 && !frame.includes("\n"); i++) await delay(25);
+    const ready = JSON.parse(frame.split("\n")[0]);
+    try {
+      assert.ok(ready.group > 1);
+      assert.equal(
+        spawnSync("/bin/ps", ["-p", String(ready.group), "-o", "pgid="], { encoding: "utf8" }).stdout.trim(),
+        String(ready.group),
+      );
+    } finally {
+      if (ready.ready > 1) spawnSync(launcher, ["alignment", "/bin/kill", "-KILL", String(ready.ready)]);
+    }
+    await closed;
+    assert.equal(stdout, "");
+    for (let i = 0; i < 100; i++) {
+      const probe = spawnSync("/bin/ps", ["-p", String(ready.group), "-o", "stat="], { encoding: "utf8" });
+      assert.ifError(probe.error);
+      if (probe.status === 1 || probe.stdout.trim().startsWith("Z")) return;
+      await delay(25);
+    }
+    assert.fail("Idle wrapper survived its supervisor");
+  } finally {
+    if (control && "destroy" in control) control.destroy();
+    child.kill();
+  }
+});

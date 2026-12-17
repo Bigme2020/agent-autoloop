@@ -10,22 +10,31 @@ const recovery = command === "--recover";
 const control = new Socket({ fd: 4, readable: true, writable: true });
 const child = recovery
   ? undefined
-  : await new Promise<ReturnType<typeof spawn>>((resolve, reject) => {
-      control.once("end", () => reject(new Error("Alignment launch authorization lost")));
-      control.once("error", reject);
-      control.once("data", (data: Buffer) => {
-        if (data.toString() !== "start\n") return reject(new Error("Invalid alignment launch authorization"));
-        resolve(
-          spawn(command, args, {
-            detached: true,
-            stdio: ["inherit", "inherit", "inherit", 3, "pipe"],
-            env: { ...process.env, AGENT_AUTOLOOP_ALIGNMENT_RUN: token },
-          }),
-        );
-      });
-      control.write(`${JSON.stringify({ ready: process.pid })}\n`);
-    });
-if (child?.pid) control.write(`${JSON.stringify({ group: child.pid })}\n`);
+  : spawn(
+      "/bin/sh",
+      [
+        "-c",
+        'IFS= read -r permit <&5 && [ "$permit" = start ] || exit 1; exec 5<&-; exec "$@"',
+        "sh",
+        command,
+        ...args,
+      ],
+      {
+        detached: true,
+        stdio: ["inherit", "inherit", "inherit", 3, "pipe", "pipe"],
+        env: { ...process.env, AGENT_AUTOLOOP_ALIGNMENT_RUN: token },
+      },
+    );
+const gate = child?.stdio.at(5);
+if (gate && "end" in gate) {
+  gate.on("error", () => {});
+  control.once("data", (data: Buffer) => {
+    gate.end(data.toString() === "start\n" ? "start\n" : "");
+  });
+  control.once("end", () => gate.end());
+  control.once("error", () => gate.end());
+  control.write(`${JSON.stringify({ ready: process.pid, group: child?.pid })}\n`);
+}
 let stop: "SIGTERM" | "SIGKILL" | undefined = recovery ? "SIGKILL" : undefined;
 let pending = "";
 control.setEncoding("utf8");
