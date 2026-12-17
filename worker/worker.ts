@@ -95,6 +95,7 @@ function agentEnvironment(entry: Entry) {
     AGENT_AUTOLOOP_RUN: String(entry.run),
     AGENT_AUTOLOOP_TURN: String(entry.turn),
     AGENT_AUTOLOOP_CONTEXT: path.join(entry.dir, "context.json"),
+    AGENT_AUTOLOOP_EXTERNAL: path.join(entry.dir, `external-${entry.turn}`),
   };
 }
 
@@ -102,6 +103,7 @@ const files = (entry: Entry) => ({
   out: path.join(entry.dir, `stdout-${entry.turn}.log`),
   err: path.join(entry.dir, `stderr-${entry.turn}.log`),
   exit: path.join(entry.dir, `exit-${entry.turn}`),
+  external: path.join(entry.dir, `external-${entry.turn}`),
 });
 const marker = (entry: Entry) => `agent-autoloop-run:${entry.run}:${entry.attempt}:${entry.turn}`;
 
@@ -389,21 +391,26 @@ export function createWorker({
       }
     }
     const { exit } = files(entry);
+    const externalPath = files(entry).external;
     if (entry.stopping !== undefined) {
+      const stopPath = `${externalPath}.stop`;
+      if (!existsSync(stopPath)) writeFileSync(stopPath, String(entry.stopping), { mode: 0o600, flag: "wx" });
+      const externalPending = existsSync(externalPath) && !existsSync(`${externalPath}.done`);
       const primary = groupAlive(entry);
       const record = adapter.recover?.(entry.dir, entry.turn);
       const tracked = record?.process;
       const external = tracked && trackedAlive(tracked);
       const force = now() - entry.stopping > STOP_GRACE;
       if (external) stopTracked(tracked, force ? "SIGKILL" : "SIGTERM");
-      if (primary || external || producerAlive(record?.producer)) {
-        if (force) signal(entry, "SIGKILL");
+      if (primary || external || externalPending || producerAlive(record?.producer)) {
+        if (force && primary) signal(entry, "SIGKILL");
         return;
       }
       return conclude(entry, adapter, existsSync(exit) ? Number(readFileSync(exit, "utf8").trim()) : null);
     }
     const hasExit = existsSync(exit);
     if (hasExit || !alive(entry)) {
+      if (existsSync(externalPath) && !existsSync(`${externalPath}.done`)) return;
       if (!hasExit && adapter.recover && groupAlive(entry)) {
         // The wrapper can disappear while its relay can still authorize a new process.
         signal(entry, "SIGKILL");
@@ -448,6 +455,8 @@ export function createWorker({
     entry.stopping = now();
     entry.why = why;
     save(entry);
+    const stopPath = `${files(entry).external}.stop`;
+    if (!existsSync(stopPath)) writeFileSync(stopPath, String(entry.stopping), { mode: 0o600, flag: "wx" });
     signal(entry, "SIGTERM");
     log(`run ${entry.run}: stopping (${why})`);
   }

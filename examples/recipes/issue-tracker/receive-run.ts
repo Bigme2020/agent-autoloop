@@ -3264,11 +3264,19 @@ try {
           prompt,
         ];
         if (!existsSync(launchPath)) {
+          const external = process.env.AGENT_AUTOLOOP_EXTERNAL;
+          if (external) writeFileSync(external, "", { mode: 0o600, flag: "wx" });
           const stagedMaterial = `${launchPath}.materials`;
           writeFileSync(stagedMaterial, readFileSync(materialPath), { mode: 0o600 });
           writeFileSync(
             launchPath,
-            JSON.stringify({ launcher: config.developmentLauncher, args, cwd: result.path, material: stagedMaterial }),
+            JSON.stringify({
+              launcher: config.developmentLauncher,
+              args,
+              cwd: result.path,
+              material: stagedMaterial,
+              external,
+            }),
             { flag: "wx", mode: 0o600 },
           );
           const quote = (word: string) => `'${word.replaceAll("'", "'\\''")}'`;
