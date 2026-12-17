@@ -29,6 +29,7 @@ import {
   completeWorkspace,
   developmentEntry,
   notifyAlignment,
+  WorkspaceCreationPending,
   stopWorkspace,
 } from "./cmux.ts";
 import { resumeDispatch } from "./resume.ts";
@@ -3935,19 +3936,21 @@ try {
       about = `${continuation.reference}\nissue-continuation:${token}`;
     }
     const text =
-      error instanceof Error && error.message === "Design changed during commit installation"
-        ? "设计版本已变化，但先前提交的安装状态尚未确认。请检查任务工作目录的分支、reflog、索引和保留的提交记录，确认改动归属并协调恢复后，再重新对齐确认需求和截图；不要直接重置或回退。"
-        : error instanceof Error && /design (reference|verifier|verification|evidence|changed)/i.test(error.message)
-          ? "设计资料或版本无法核对，请检查工作项的设计链接和只读核对命令；设计有变化时重新确认范围并截图。"
-          : error instanceof Error && error.message === "Missing frontendSkill"
-            ? "已选择有设计稿，请在接收配置中设置 frontendSkill，然后继续。"
-            : error instanceof Error && error.message === "Work item scope expansion requires coordination"
-              ? "新增子项可能已独立派发。请先协调子项负责人，恢复原排除范围后继续；当前不能自动扩大范围。"
-              : error instanceof Error && error.message === "Commit installation is ambiguous"
-                ? "无法确认先前的提交是否曾经安装，请检查任务分支和 reflog 后再继续。"
-                : openCommand
-                  ? `暂时无法核对资料或继续会话，请检查连接和权限。打开会话：${openCommand}`
-                  : "暂时无法核对工作项或准备会话，请检查连接、权限和本地环境。";
+      error instanceof WorkspaceCreationPending
+        ? `cmux 工作区还未出现。请在 cmux 中核对标记 ${error.marker}。找到工作区后选择继续。如果已确认本次创建没有留下工作区，请先停掉接收程序，把 ${error.path} 改名留档，再启动接收程序并选择继续。`
+        : error instanceof Error && error.message === "Design changed during commit installation"
+          ? "设计版本已变化，但先前提交的安装状态尚未确认。请检查任务工作目录的分支、reflog、索引和保留的提交记录，确认改动归属并协调恢复后，再重新对齐确认需求和截图；不要直接重置或回退。"
+          : error instanceof Error && /design (reference|verifier|verification|evidence|changed)/i.test(error.message)
+            ? "设计资料或版本无法核对，请检查工作项的设计链接和只读核对命令；设计有变化时重新确认范围并截图。"
+            : error instanceof Error && error.message === "Missing frontendSkill"
+              ? "已选择有设计稿，请在接收配置中设置 frontendSkill，然后继续。"
+              : error instanceof Error && error.message === "Work item scope expansion requires coordination"
+                ? "新增子项可能已独立派发。请先协调子项负责人，恢复原排除范围后继续；当前不能自动扩大范围。"
+                : error instanceof Error && error.message === "Commit installation is ambiguous"
+                  ? "无法确认先前的提交是否曾经安装，请检查任务分支和 reflog 后再继续。"
+                  : openCommand
+                    ? `暂时无法核对资料或继续会话，请检查连接和权限。打开会话：${openCommand}`
+                    : "暂时无法核对工作项或准备会话，请检查连接、权限和本地环境。";
     process.stdout.write(
       `待你处理：请核对工作项和访问权限\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: continuation ? `issue-receiver:${createHash("sha256").update(continuation.reference).digest("hex")}` : "issue-receiver", title: "请核对工作项和访问权限", text, options: ["已恢复，继续", "稍后再说"], recommend: 0, about }] })}\n\`\`\`\n`,
     );

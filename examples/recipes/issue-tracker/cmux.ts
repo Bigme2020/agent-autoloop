@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { stopFencePending, writeStopFence } from "./stop-fence.ts";
 import { lockStopNotification } from "./stop-notification.ts";
@@ -14,6 +14,16 @@ const object = (value: unknown): Record<string, unknown> => {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid cmux response");
   return value as Record<string, unknown>;
 };
+export class WorkspaceCreationPending extends Error {
+  readonly path: string;
+  readonly marker: string;
+  constructor(path: string, marker: string) {
+    super("Still awaiting cmux workspace publication");
+    this.path = path;
+    this.marker = marker;
+  }
+}
+
 export function alignmentEntry(options: {
   command: string;
   stateDir: string;
@@ -73,6 +83,8 @@ export function alignmentEntry(options: {
   const hash = createHash("sha256").update(itemId).digest("hex");
   const session = alignmentSession(itemId);
   const statePath = join(stateDir, `${hash}.cmux.json`);
+  const pendingPath = `${statePath}.pending`;
+  const pending = existsSync(pendingPath);
   const saved: unknown = existsSync(statePath) ? JSON.parse(readFileSync(statePath, "utf8")) : null;
   const windows = rawCall("list-windows");
   if (!Array.isArray(windows) || !windows.length) throw new Error("Invalid cmux windows");
@@ -94,6 +106,7 @@ export function alignmentEntry(options: {
   if (matches.length > 1) throw new Error("Duplicate cmux workspace identity");
   let workspace = matches[0]?.workspace ?? "";
   let createdWorkspace = false;
+  if (!workspace && pending) throw new WorkspaceCreationPending(pendingPath, marker);
   let window =
     matches[0]?.window ?? String(object(windows.find((value: unknown) => object(value).key === true) ?? windows[0]).id);
   if (!workspace) {
@@ -114,6 +127,8 @@ export function alignmentEntry(options: {
       .replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, "")
       .slice(0, 300);
     const quoted = openCommand.replace(/'/g, "'\\''");
+    // Reserve the attempt before contacting cmux so a lost acknowledgement cannot cause a second create.
+    writeFileSync(pendingPath, "creating", { mode: 0o600, flag: "wx" });
     // Some cmux versions acknowledge creation with a text ref even in JSON mode.
     const createdOutput = execute(
       "new-workspace",
@@ -133,13 +148,15 @@ export function alignmentEntry(options: {
       `printf '%s\\n' '${quoted}'`,
     );
     if (/^OK workspace:\d+\s*$/.test(createdOutput)) {
+      writeFileSync(pendingPath, createdOutput, { mode: 0o600 });
       let published = workspacesIn(window);
       for (let i = 0; published.length === 0 && i < 5; i++) {
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 100);
         published = workspacesIn(window);
       }
       const [created, duplicate] = published;
-      if (!created || duplicate) throw new Error("Cannot identify the created cmux workspace safely");
+      if (duplicate) throw new Error("Duplicate cmux workspace identity");
+      if (!created) throw new WorkspaceCreationPending(pendingPath, marker);
       workspace = created.workspace;
     } else {
       const created = object(JSON.parse(createdOutput));
@@ -226,6 +243,7 @@ export function alignmentEntry(options: {
   const tmp = `${statePath}.${process.pid}.tmp`;
   writeFileSync(tmp, JSON.stringify(entry), { mode: 0o600 });
   renameSync(tmp, statePath);
+  rmSync(pendingPath, { force: true });
   call("rename-tab", "--window", window, "--workspace", workspace, "--surface", surface, "A · 需求对齐");
   return entry;
 }

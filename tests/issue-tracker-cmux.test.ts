@@ -52,20 +52,24 @@ test("background entry is reused and a closed workspace resumes the same session
       state = join(dir, "fake.json");
     writeFileSync(
       cmd,
-      `#!${process.execPath}\nimport fs from 'node:fs'; const p=process.env.FAKE_CMUX_STATE; const s=fs.existsSync(p)?JSON.parse(fs.readFileSync(p)): {workspaces:[],calls:[],count:0}; const a=process.argv.slice(2); s.calls.push(a); let out={}; if(a.includes('workspace-group')) out={group:{id:'group-1'}}; else if(a.includes('list-windows')) out=[{id:'window-1',key:true}]; else if(a.includes('list-workspaces')) {out={workspaces:s.publishDelay?s.workspaces.slice(0,-1):s.workspaces}; s.publishDelay=false;} else if(a.includes('new-workspace')) {const id='workspace-'+(++s.count); s.workspaces.push({id,description:a[a.indexOf('--description')+1]}); s.publishDelay=true; out='OK workspace:'+s.count;} else if(a.includes('list-panes')) out={panes:[{id:'pane-1'},{id:'pane-2'}]}; else if(a.includes('list-pane-surfaces')) out={surfaces:s.closed?[{id:'unrelated',title:'other'}]:a[a.indexOf('--pane')+1]==='pane-1'?[{id:'other',title:'other'}]:[{id:'surface-1',title:'A · 需求对齐'}]}; else if(a.includes('new-surface')) out={surface_id:'replacement'}; else if(a.includes('read-screen')) out={text:a[a.indexOf('--surface')+1]==='other'?'resume-session':'unrelated'}; else if(a.includes('ping')) out={}; fs.writeFileSync(p,JSON.stringify(s)); console.log(typeof out==='string'?out:JSON.stringify(out));`,
+      `#!${process.execPath}\nimport fs from 'node:fs'; const p=process.env.FAKE_CMUX_STATE; const s=fs.existsSync(p)?JSON.parse(fs.readFileSync(p)): {workspaces:[],calls:[],count:0}; const a=process.argv.slice(2); s.calls.push(a); let out={}; if(a.includes('workspace-group')) out={group:{id:'group-1'}}; else if(a.includes('list-windows')) out=[{id:'window-1',key:true}]; else if(a.includes('list-workspaces')) {out={workspaces:s.publishDelay>0?s.workspaces.slice(0,-1):s.workspaces}; s.publishDelay--;} else if(a.includes('new-workspace')) {const id='workspace-'+(++s.count); s.workspaces.push({id,description:a[a.indexOf('--description')+1]}); s.publishDelay=7; out='OK workspace:'+s.count;} else if(a.includes('list-panes')) out={panes:[{id:'pane-1'},{id:'pane-2'}]}; else if(a.includes('list-pane-surfaces')) out={surfaces:s.closed?[{id:'unrelated',title:'other'}]:a[a.indexOf('--pane')+1]==='pane-1'?[{id:'other',title:'other'}]:[{id:'surface-1',title:'A · 需求对齐'}]}; else if(a.includes('new-surface')) out={surface_id:'replacement'}; else if(a.includes('read-screen')) out={text:a[a.indexOf('--surface')+1]==='other'?'resume-session':'unrelated'}; else if(a.includes('ping')) out={}; fs.writeFileSync(p,JSON.stringify(s)); console.log(typeof out==='string'?out:JSON.stringify(out));`,
       { mode: 0o700 },
     );
     const before = process.env.FAKE_CMUX_STATE;
     process.env.FAKE_CMUX_STATE = state;
     try {
-      const first = alignmentEntry({
-        command: cmd,
-        stateDir: dir,
-        itemId: "ABC-1",
-        title: "Title\u001b[31m",
-        cwd: dir,
-        openCommand: "resume-session",
-      });
+      const open = () =>
+        alignmentEntry({
+          command: cmd,
+          stateDir: dir,
+          itemId: "ABC-1",
+          title: "Title\u001b[31m",
+          cwd: dir,
+          openCommand: "resume-session",
+        });
+      assert.throws(open, /awaiting cmux workspace/);
+      assert.throws(open, /awaiting cmux workspace/);
+      const first = open();
       unlinkSync(join(dir, `${createHash("sha256").update("ABC-1").digest("hex")}.cmux.json`));
       const again = alignmentEntry({
         command: cmd,
@@ -97,6 +101,19 @@ test("background entry is reused and a closed workspace resumes the same session
       fake.closed = false;
       fake.workspaces = [];
       writeFileSync(state, JSON.stringify(fake));
+      assert.throws(
+        () =>
+          alignmentEntry({
+            command: cmd,
+            stateDir: dir,
+            itemId: "ABC-1",
+            title: "New title",
+            cwd: dir,
+            openCommand: "resume-session",
+          }),
+        /awaiting cmux workspace/,
+      );
+      assert.throws(open, /awaiting cmux workspace/);
       const reopened = alignmentEntry({
         command: cmd,
         stateDir: dir,
