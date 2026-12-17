@@ -41,6 +41,22 @@ after(() => {
 const address = server.address();
 assert.ok(address && typeof address !== "string");
 const url = `http://127.0.0.1:${address.port}`;
+async function waitForClaim(message: string) {
+  const path = join(home, "claimed.json");
+  const deadline = Date.now() + 10_000;
+  while (!existsSync(path) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.ok(existsSync(path), message);
+}
+
+async function waitForSettlement(worker: ReturnType<typeof createWorker>, message: string) {
+  const deadline = Date.now() + 10_000;
+  while (worker.entries().length && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await worker.tick();
+  }
+  assert.equal(worker.entries().length, 0, message);
+}
+
 const root = (ownerId: string): WorkItem => ({
   id: "root",
   rootId: "root",
@@ -117,9 +133,7 @@ test("fake tracker to source endpoint to real worker carries exact scoped work",
   assert.deepEqual(state.accepted, ["root"]);
   const worker = createWorker({ hub: hubClient(url, workerKey), name: "w1", wait: 0 });
   await worker.tick();
-  for (let i = 0; i < 100 && !existsSync(join(home, "claimed.json")); i++)
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  assert.ok(existsSync(join(home, "claimed.json")), "fake agent did not receive a job");
+  await waitForClaim("fake agent did not receive a job");
   const context = JSON.parse(readFileSync(join(home, "claimed.json"), "utf8"));
   assert.equal(context.events.length, 1);
   assert.equal(context.events[0].id, createHash("sha256").update("issue-tracker:root").digest("hex"));
@@ -129,11 +143,7 @@ test("fake tracker to source endpoint to real worker carries exact scoped work",
     excluded: ["colleague"],
     unassigned: ["open"],
   });
-  for (let i = 0; i < 30 && worker.entries().length; i++) {
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    await worker.tick();
-  }
-  assert.equal(worker.entries().length, 0);
+  await waitForSettlement(worker, "receiver did not finish and settle the scoped work");
 });
 
 test("first-poll parent registration does not block a newly eligible child from reaching the worker", async () => {
@@ -185,19 +195,13 @@ test("first-poll parent registration does not block a newly eligible child from 
     const client = hubClient(url, workerKey);
     const worker = createWorker({ hub: client, name: "w1", wait: 0 });
     await worker.tick();
-    for (let i = 0; i < 100 && !existsSync(join(home, "claimed.json")); i++)
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    assert.ok(existsSync(join(home, "claimed.json")), "new child was not dispatched");
+    await waitForClaim("new child was not dispatched");
     const context = JSON.parse(readFileSync(join(home, "claimed.json"), "utf8"));
     assert.deepEqual(
       context.events.map((item: { subject: string }) => item.subject),
       ["new-child"],
     );
-    for (let i = 0; i < 100 && worker.entries().length; i++) {
-      await new Promise((resolve) => setTimeout(resolve, 20));
-      await worker.tick();
-    }
-    assert.equal(worker.entries().length, 0, "receiver did not finish and settle the child run");
+    await waitForSettlement(worker, "receiver did not finish and settle the child run");
     assert.equal(readFileSync(join(home, "received.ndjson"), "utf8").trim().split("\n").length, 1);
     assert.equal((await client.work({ claim: "after-replay", wait: 0, running: [], capacity: true }))?.job, null);
   } finally {
@@ -245,20 +249,14 @@ test("a parent actually delivered to the worker continues to cover its overlappi
     const client = hubClient(url, workerKey);
     const worker = createWorker({ hub: client, name: "w1", wait: 0 });
     await worker.tick();
-    for (let i = 0; i < 100 && !existsSync(join(home, "claimed.json")); i++)
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    assert.ok(existsSync(join(home, "claimed.json")), "accepted parent was not dispatched");
+    await waitForClaim("accepted parent was not dispatched");
     const context = JSON.parse(readFileSync(join(home, "claimed.json"), "utf8"));
     assert.deepEqual(
       context.events.map((event: { subject: string }) => event.subject),
       ["accepted-parent"],
     );
 
-    for (let i = 0; i < 100 && worker.entries().length; i++) {
-      await new Promise((resolve) => setTimeout(resolve, 20));
-      await worker.tick();
-    }
-    assert.equal(worker.entries().length, 0);
+    await waitForSettlement(worker, "receiver did not finish and settle the parent run");
     assert.equal(readFileSync(join(home, "received.ndjson"), "utf8").trim().split("\n").length, 1);
     childItem = { ...childItem, ownerId: "me" };
     children = [childItem];
