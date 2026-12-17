@@ -211,6 +211,10 @@ const availabilityTitle = "请核对工作项和访问权限";
 const pausedTitle = "需求对齐已暂停";
 const availabilityOptions = ["已恢复，继续", "稍后再说"];
 const pausedOptions = ["继续需求对齐", "保持暂停"];
+const continuationScope = (reference: string, challenge?: string) =>
+  createHash("sha256")
+    .update(challenge ? `${reference}:${challenge}` : reference)
+    .digest("hex");
 class AlignmentPaused extends Error {
   readonly receiptPath?: string;
   constructor(receiptPath?: string, challenge?: string) {
@@ -223,7 +227,7 @@ class AlignmentPaused extends Error {
 let continuation: { answers: unknown[]; reference: string; stateDir: string; intentKey?: string } | undefined;
 let resumeRetry = false;
 const cmux = process.env.ISSUE_TRACKER_CMUX ?? "cmux";
-try {
+receiver: try {
   const output = join(dir, "result.json");
   const adapter = process.env.ISSUE_TRACKER_ADAPTER_EXTENSION;
   const configPath = process.env.ISSUE_TRACKER_RECEIVER_CONFIG;
@@ -417,6 +421,26 @@ try {
     original.answers = original.answers.filter((answer: { card: number }) => handled.answers.includes(answer.card));
     original.timers = (original.timers ?? []).filter((timer: { key: string }) => handled.timers.includes(timer.key));
     dispatchPresent = original.events.some(trackerDispatch);
+    const savedReceipt = readFileSync(oldReceipt, "utf8");
+    const asks = readMessage(savedReceipt).receipt?.ask;
+    const pause = Array.isArray(asks) ? asks.find((ask) => ask?.title === pausedTitle) : undefined;
+    if (pause) {
+      if (pendingTimers.size) {
+        const token = typeof pause.about === "string" && /\nissue-continuation:([a-f0-9]{64})$/.exec(pause.about)?.[1];
+        if (!token) stopForInventory("cached pause receipt has no continuation");
+        const path = join(stateDir, "continuations", `${token}.json`);
+        const saved = JSON.parse(readFileSync(path, "utf8"));
+        if (pause.about !== `${saved.reference}\nissue-continuation:${token}` || !Array.isArray(saved.answers))
+          stopForInventory("invalid cached pause continuation");
+        for (const timer of saved.pendingTimers ?? []) addPendingTimer(timer);
+        durableMarker(path, {
+          ...saved,
+          pendingTimers: [...pendingTimers.values()].sort((a, b) => a.key.localeCompare(b.key)),
+        });
+      }
+      process.stdout.write(savedReceipt);
+      break receiver;
+    }
   }
   const due = [...(original.timers ?? [])];
   const pendingClaims: { path: string; pending: object }[] = [];
@@ -633,7 +657,10 @@ try {
       throw new Error("Invalid continuation answer");
     const saved = JSON.parse(readFileSync(join(continuationDir, `${match[2]}.json`), "utf8"));
     if (saved.reference !== match[1] || !Array.isArray(saved.answers)) throw new Error("Invalid continuation");
-    const indexPath = join(continuationDir, `${createHash("sha256").update(match[1]).digest("hex")}.open`);
+    const challenge: unknown = saved.pauseChallenge;
+    if (challenge !== undefined && (answer.title !== pausedTitle || !validChallenge(challenge)))
+      throw new Error("Invalid paused recovery challenge");
+    const indexPath = join(continuationDir, `${continuationScope(match[1], challenge)}.open`);
     if (existsSync(indexPath) && readFileSync(indexPath, "utf8") === match[2]) rmSync(indexPath);
     if (continuationReference && continuationReference !== match[1]) {
       const token = createHash("sha256").update(`${turnKey}:continuation:${answer.card}`).digest("hex");
@@ -643,10 +670,9 @@ try {
     }
     continuationReference = match[1];
     hasContinuation = true;
-    if (answer.title === pausedTitle && saved.pauseChallenge !== undefined) {
-      if (!validChallenge(saved.pauseChallenge)) throw new Error("Invalid paused recovery challenge");
-      if (pauseChallenge && pauseChallenge !== saved.pauseChallenge) throw new Error("Conflicting paused recovery");
-      pauseChallenge = saved.pauseChallenge;
+    if (challenge !== undefined) {
+      if (pauseChallenge && pauseChallenge !== challenge) throw new Error("Conflicting paused recovery");
+      pauseChallenge = challenge;
     }
     if (answer.choice === 1) {
       deferred = true;
@@ -1096,12 +1122,15 @@ try {
   }
   restoredIntentRequired = restoredIntentKey !== undefined;
   continuation.intentKey = intentKey;
-  if (deferredPause) throw new AlignmentPaused(undefined, resuming?.challenge);
-  if (deferred) throw new Error("Recovery deferred");
+  if (deferred && !deferredPause) throw new Error("Recovery deferred");
   const receiptsDir = join(stateDir, "receipts");
   mkdirSync(receiptsDir, { recursive: true, mode: 0o700 });
   const receiptPath = join(receiptsDir, `${turnKey}.txt`);
   const notificationPath = `${receiptPath}.notify`;
+  if (deferredPause) {
+    saveInventory(true);
+    throw new AlignmentPaused(receiptPath, resuming?.challenge);
+  }
   if (existsSync(receiptPath) && !earlyIntent && readMessage(readFileSync(receiptPath, "utf8")).outcome !== "failed") {
     const savedReceipt = readFileSync(receiptPath, "utf8");
     const cached = readMessage(savedReceipt);
@@ -1149,11 +1178,7 @@ try {
         );
       }
     }
-    const asks = cached.receipt?.ask;
-    const cachedReceipt =
-      Array.isArray(asks) && asks.some((ask) => ask?.title === pausedTitle)
-        ? savedReceipt
-        : withPendingTimer(savedReceipt, true);
+    const cachedReceipt = withPendingTimer(savedReceipt, true);
     if (pendingTimers.size) {
       // Persist directory entries created by the replay before returning its wake-up receipt.
       for (const path of [stateDir, dirname(stateDir)]) {
@@ -3377,7 +3402,10 @@ try {
             throw new Error("Invalid alignment completion");
           return transcript.text;
         })();
-        if (alignmentText === null) throw new AlignmentPaused(receiptPath, resuming?.challenge);
+        if (alignmentText === null) {
+          saveInventory(true);
+          throw new AlignmentPaused(receiptPath, resuming?.challenge);
+        }
         const verifyRulingDraft = (title: string, draft: string, rulings: ConflictRuling[]) => {
           const payload = {
             title,
@@ -3928,10 +3956,12 @@ try {
         { stdio: "ignore" },
       );
     let about = reference ? `${reference}\n重新核对工作项并继续需求对齐。` : "重新核对工作项并继续需求对齐。";
-    if (continuation) {
+    const challenge = error instanceof AlignmentPaused ? error.challenge : undefined;
+    const scope = continuation && continuationScope(continuation.reference, challenge);
+    if (continuation && scope) {
       const directory = join(continuation.stateDir, "continuations");
       mkdirSync(directory, { recursive: true, mode: 0o700 });
-      const indexPath = join(directory, `${createHash("sha256").update(continuation.reference).digest("hex")}.open`);
+      const indexPath = join(directory, `${scope}.open`);
       const token =
         recoveryCardOpen && existsSync(indexPath) ? readFileSync(indexPath, "utf8") : randomBytes(32).toString("hex");
       if (!/^[a-f0-9]{64}$/.test(token)) throw new Error("Invalid continuation token");
@@ -4004,9 +4034,7 @@ try {
     const title = paused ? pausedTitle : availabilityTitle;
     const options = paused ? pausedOptions : availabilityOptions;
     const key = paused ? "issue-paused" : "issue-receiver";
-    const taggedKey = continuation
-      ? `${key}:${createHash("sha256").update(continuation.reference).digest("hex")}`
-      : key;
+    const taggedKey = scope ? `${key}:${scope}` : key;
     const receipt = `待你处理：${title}\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: taggedKey, title, text, options, recommend: 0, about }] })}\n\`\`\`\n`;
     if (error instanceof AlignmentPaused && error.receiptPath) durableMarker(error.receiptPath, receipt);
     process.stdout.write(receipt);

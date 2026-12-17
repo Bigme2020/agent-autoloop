@@ -6157,7 +6157,7 @@ for (const scenario of [
         (card: { title: string; state: string }) => card.title === title && card.state === "open",
       );
     let claim = 0;
-    const receive = () => {
+    const receive = (replayPause = false, expectedOutcome = "done") => {
       const now = Date.now() + 5_000;
       const job = hub.claimNext("receiver", `${id}-${++claim}`, now);
       assert.ok(job);
@@ -6171,7 +6171,29 @@ for (const scenario of [
       assert.equal(result.status, 0, result.stderr);
       const receipt = resultFrom(readMessage(result.stdout), {}).result;
       assert.ok(receipt, result.stderr);
-      assert.equal(receipt.outcome, "done", `${result.stdout}\n${result.stderr}`);
+      assert.equal(receipt.outcome, expectedOutcome, `${result.stdout}\n${result.stderr}`);
+      if (replayPause) {
+        const extra = {
+          ...job.context.events[0],
+          id: `${id}-coalesced`,
+          source: "issue-tracker",
+          type: "issue.ready",
+          subject: id,
+          detail: JSON.stringify({ id, title: next.title, excluded: [], unassigned: [] }),
+        };
+        writeFileSync(input, JSON.stringify({ ...job.context, events: [...job.context.events, extra] }));
+        const replay = spawnSync(process.execPath, [receiver], {
+          cwd: repo,
+          env: { ...process.env, AGENT_AUTOLOOP_CONTEXT: input, AGENT_AUTOLOOP_RUN: String(job.run) },
+          encoding: "utf8",
+        });
+        assert.equal(replay.status, 0, replay.stderr);
+        assert.equal(replay.stdout, result.stdout, replay.stderr);
+        const token = /issue-continuation:([a-f0-9]{64})/.exec(replay.stdout)?.[1];
+        assert.ok(token);
+        const continuation = JSON.parse(readFileSync(join(state, "continuations", `${token}.json`), "utf8"));
+        assert.ok(continuation.pendingTimers?.length, "coalesced input must remain reachable from the pause card");
+      }
       hub.finish(job.run, job.token, receipt, now);
       return result.stdout;
     };
@@ -6246,31 +6268,35 @@ for (const scenario of [
           args.includes("new-workspace"),
         ).length;
       const before = calls();
-      const challenge = execFileSync(
-        process.execPath,
-        [
-          join(dirname(receiver), "open-session.ts"),
-          configPath,
-          "/adapter",
-          state,
-          id,
-          entry.session,
-          join(state, "sessions"),
-          "--resume-challenge",
-        ],
-        { cwd: join(home, `hasaki-worktree-${id}-avatar`), encoding: "utf8" },
-      ).trim();
+      const postResume = async () => {
+        const challenge = execFileSync(
+          process.execPath,
+          [
+            join(dirname(receiver), "open-session.ts"),
+            configPath,
+            "/adapter",
+            state,
+            id,
+            entry.session,
+            join(state, "sessions"),
+            "--resume-challenge",
+          ],
+          { cwd: join(home, `hasaki-worktree-${id}-avatar`), encoding: "utf8" },
+        ).trim();
+        const sourceKeyFile = join(home, `${id}.key`);
+        writeFileSync(sourceKeyFile, sourceKey, { mode: 0o600 });
+        const posted = spawn(process.execPath, [join(dirname(receiver), "run.ts"), "--resume", id, challenge], {
+          cwd: home,
+          env: { PATH: process.env.PATH, ISSUE_TRACKER_HUB_URL: url, ISSUE_TRACKER_SOURCE_KEY_FILE: sourceKeyFile },
+          stdio: "ignore",
+        });
+        assert.equal(await new Promise((resolve) => posted.once("close", resolve)), 0);
+        return challenge;
+      };
       const long = draft(`${id} draft`, scenario === "length" ? 3950 : 3970);
       if (scenario === "length") output(long);
       else output(conflict, question);
-      const sourceKeyFile = join(home, `${id}.key`);
-      writeFileSync(sourceKeyFile, sourceKey, { mode: 0o600 });
-      const posted = spawn(process.execPath, [join(dirname(receiver), "run.ts"), "--resume", id, challenge], {
-        cwd: home,
-        env: { PATH: process.env.PATH, ISSUE_TRACKER_HUB_URL: url, ISSUE_TRACKER_SOURCE_KEY_FILE: sourceKeyFile },
-        stdio: "ignore",
-      });
-      assert.equal(await new Promise((resolve) => posted.once("close", resolve)), 0);
+      const challenge = await postResume();
       if (scenario === "pause") {
         writeFileSync(
           configPath,
@@ -6279,7 +6305,7 @@ for (const scenario of [
         writeFileSync(`${cmuxState}.async-fixture`, "");
         writeFileSync(alignmentOutput, "fixture-pause");
         try {
-          assert.match(receive(), /需求对齐已暂停/);
+          assert.match(receive(true), /需求对齐已暂停/);
           assert.equal(readFileSync(marker, "utf8"), stopped);
           assert.equal((await open("需求对齐已暂停")).length, 1);
           output(draft(`${id} after pause`));
@@ -6287,6 +6313,21 @@ for (const scenario of [
           assert.equal((await open(`${id} after pause`)).length, 1);
           const argv = JSON.parse(readFileSync(piLog, "utf8").trim().split("\n").at(-1)!);
           assert.equal(argv[argv.indexOf("--session-id") + 1], entry.session);
+          writeFileSync(alignmentOutput, "fixture-pause");
+          writeFileSync(marker, JSON.stringify({ ...JSON.parse(stopped), title: "Second stop" }));
+          const second = await postResume();
+          assert.notEqual(second, challenge);
+          receive();
+          const [old] = await open("需求对齐已暂停");
+          assert.ok(old);
+          writeFileSync(marker, JSON.stringify({ ...JSON.parse(stopped), title: "Third stop" }));
+          assert.notEqual(await postResume(), second);
+          receive();
+          assert.equal((await open("需求对齐已暂停")).length, 2, "new stop must issue its own pause card");
+          const launches = readFileSync(piLog, "utf8");
+          await owner.answer(old.id, { choice: 0 });
+          assert.match(receive(false, "nothing"), /恢复请求已过期/);
+          assert.equal(readFileSync(piLog, "utf8"), launches, "older pause card cannot authorize the new recovery");
           return;
         } finally {
           rmSync(`${cmuxState}.async-fixture`, { force: true });
