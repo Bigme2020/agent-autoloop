@@ -1,7 +1,7 @@
 // Failure mode: a restricted terminal acknowledges stop while its non-cooperative tool is alive.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -113,5 +113,30 @@ test("supervisor death before authorization leaves no launched Pi", { skip: !lau
   } finally {
     if (control && "destroy" in control) control.destroy();
     child.kill();
+  }
+});
+
+test("runner loss replays a verified result awaiting publication", async () => {
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? "/tmp", "alignment-verified-"));
+  const launch = join(dir, "launch");
+  const external = join(dir, "external");
+  const verified = JSON.stringify({ status: 0, transcript: "receipt", hungUp: false });
+  writeFileSync(launch, JSON.stringify({ external }));
+  writeFileSync(`${launch}.verified`, verified);
+  symlinkSync("started:fixture", `${external}.claim`);
+  try {
+    const watcher = spawnSync(
+      process.execPath,
+      [
+        new URL("../examples/recipes/issue-tracker/alignment-terminal.ts", import.meta.url).pathname,
+        launch,
+        "started:fixture",
+      ],
+      { input: "", encoding: "utf8", timeout: 5000 },
+    );
+    assert.equal(watcher.status, 0, watcher.stderr);
+    assert.equal(readFileSync(`${external}.done`, "utf8"), verified);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

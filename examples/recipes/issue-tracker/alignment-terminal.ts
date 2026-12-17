@@ -23,11 +23,14 @@ process.on("SIGHUP", () => {
 const path = process.argv[2];
 const launch = JSON.parse(readFileSync(path, "utf8"));
 const external = typeof launch.external === "string" ? launch.external : undefined;
+const stagedResult = `${path}.verified`;
 const publish = (status: number | null, transcript: string) => {
-  writeFileSync(`${path}.${process.pid}.tmp`, JSON.stringify({ status, transcript, hungUp }), {
-    mode: 0o600,
-    flag: "wx",
-  });
+  const temporary = `${path}.${process.pid}.tmp`;
+  writeFileSync(temporary, JSON.stringify({ status, transcript, hungUp }), { mode: 0o600, flag: "wx" });
+  renameSync(temporary, stagedResult);
+  publishVerified();
+};
+function publishVerified() {
   // Both observers see completion at the result rename, even if this process dies immediately afterward.
   if (external) {
     try {
@@ -40,8 +43,8 @@ const publish = (status: number | null, transcript: string) => {
         throw error;
     }
   }
-  renameSync(`${path}.${process.pid}.tmp`, `${path}.result`);
-};
+  renameSync(stagedResult, `${path}.result`);
+}
 const script = fileURLToPath(import.meta.url);
 const supervisorScript = fileURLToPath(new URL("./alignment-supervisor.ts", import.meta.url));
 function recover(token: string, group: number | undefined) {
@@ -82,6 +85,10 @@ if (watcherClaim && external) {
     throw error;
   }
   if (owner !== watcherClaim || existsSync(`${path}.result`)) process.exit(0);
+  if (existsSync(stagedResult)) {
+    publishVerified();
+    process.exit(0);
+  }
   // The runner sends authorization only after both identity files exist.
   if (existsSync(`${path}.group`)) {
     const pid = Number(readFileSync(`${path}.supervisor`, "utf8"));
@@ -89,7 +96,6 @@ if (watcherClaim && external) {
     const token = readFileSync(`${path}.owner`, "utf8");
     if (![pid, group].every((n) => Number.isSafeInteger(n) && n > 1) || !/^[a-f0-9-]{36}$/.test(token))
       throw new Error("Invalid alignment owner");
-    const deadline = Date.now() + 15000;
     for (;;) {
       const snapshot = spawnSync("/bin/ps", ["-p", String(pid), "-o", "stat="], { encoding: "utf8", timeout: 1000 });
       if (
@@ -98,10 +104,17 @@ if (watcherClaim && external) {
         (snapshot.status === 1 || (snapshot.status === 0 && snapshot.stdout.trim().startsWith("Z")))
       )
         break;
-      if (Date.now() >= deadline) throw new Error("Cannot prove alignment supervisor exited after runner loss");
-      await delay(100);
+      await delay(1000);
     }
-    recover(token, group);
+    for (;;) {
+      try {
+        recover(token, group);
+        break;
+      } catch (error) {
+        process.stderr.write(`${error}\n`);
+        await delay(5000);
+      }
+    }
   }
   appendFileSync(
     `${path}.history`,
