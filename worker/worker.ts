@@ -410,8 +410,14 @@ export function createWorker({
       return conclude(entry, adapter, existsSync(exit) ? Number(readFileSync(exit, "utf8").trim()) : null);
     }
     const hasExit = existsSync(exit);
+    const moment = now();
+    const limit = (entry.job.agent.timeout ?? TIMEOUT_MINUTES) * 60_000;
+    const timedOut = moment - (entry.launchedAt ?? moment) > limit;
     if (hasExit || !alive(entry)) {
-      if (externalStillRunning(externalPath)) return;
+      if (externalStillRunning(externalPath)) {
+        if (timedOut) stop(entry, "timeout");
+        return;
+      }
       if (!hasExit && adapter.recover && groupAlive(entry)) {
         // The wrapper can disappear while its relay can still authorize a new process.
         signal(entry, "SIGKILL");
@@ -437,9 +443,7 @@ export function createWorker({
         log(`run ${entry.run}: couldn't say it started: ${error}`);
       }
     }
-    const moment = now();
-    const limit = (entry.job.agent.timeout ?? TIMEOUT_MINUTES) * 60_000;
-    if (moment - (entry.launchedAt ?? moment) > limit) return stop(entry, "timeout");
+    if (timedOut) return stop(entry, "timeout");
     if (seen.finished) {
       // Its turn is over but it hasn't gone: whatever it's stuck on, the answer is already there.
       if (!entry.finishedAt) {

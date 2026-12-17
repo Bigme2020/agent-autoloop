@@ -415,6 +415,32 @@ test("a receipt that can't be read is asked for again in the same session, doing
   assert.deepEqual(hub.results[0].usage, { input: 2, output: 2 }, "both turns count; no turn reported a price");
 });
 
+test("timeout requests external stop after the receiver exits", async () => {
+  const hub = fakeHub();
+  let clock = Date.now();
+  hub.jobs.push(
+    job({
+      timeout: 1,
+      command: [
+        "/bin/sh",
+        "-c",
+        'printf claim-v1 > "$AGENT_AUTOLOOP_EXTERNAL"; ln -s started "$AGENT_AUTOLOOP_EXTERNAL.claim"',
+      ],
+    }),
+  );
+  const w = worker(hub, { now: () => clock });
+  await until(w, () => w.entries().some((entry) => existsSync(join(entry.dir, `exit-${entry.turn}`))));
+  const [entry] = w.entries();
+  const external = join(entry.dir, `external-${entry.turn}`);
+  clock += 61_000;
+  await w.tick();
+  assert.ok(existsSync(`${external}.stop`));
+  assert.equal(hub.results.length, 0);
+  writeFileSync(`${external}.done`, "");
+  await until(w, () => hub.results.length === 1);
+  assert.equal(hub.results[0].outcome, "failed");
+});
+
 for (const failure of ["exit", "timeout", "unreadable", "empty", "failed-message"] as const) {
   test(`a ${failure} receipt repair keeps the original completed business result`, async () => {
     const hub = fakeHub();

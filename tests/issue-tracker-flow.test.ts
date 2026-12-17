@@ -2917,110 +2917,100 @@ test("hub dispatch, answer and revalidation resume the same alignment session", 
   assert.ok(cmuxCalls.some((args: string[]) => args.includes("notify") && args.includes("surface-1")));
 });
 
-test(
-  "conditional stop waits for the A terminal and non-cooperative tool",
-  { skip: process.env.TEST_INTERACTIVE_STOP !== "1" },
-  async (t) => {
-    const originalConfig = readFileSync(configPath, "utf8");
-    const marker = `${cmuxState}.cancel-fixture`;
-    const live = (pid: number) => {
-      const status = spawnSync("ps", ["-p", String(pid), "-o", "stat="], { encoding: "utf8" });
-      return status.status === 0 && !status.stdout.trim().startsWith("Z");
-    };
-    t.after(() => {
-      if (existsSync(`${marker}.pid`)) {
-        const pids: number[] = existsSync(`${marker}.active`)
-          ? JSON.parse(readFileSync(`${marker}.active`, "utf8"))
-          : [];
-        for (const pid of [...pids, Number(readFileSync(`${marker}.pid`, "utf8"))]) {
-          const group = pid;
-          try {
-            process.kill(group, "SIGKILL");
-          } catch (error) {
-            if (!(error instanceof Error && "code" in error && error.code === "ESRCH")) throw error;
-          }
+test("conditional stop waits for the A terminal and non-cooperative tool", async (t) => {
+  const originalConfig = readFileSync(configPath, "utf8");
+  const marker = `${cmuxState}.cancel-fixture`;
+  const live = (pid: number) => {
+    const status = spawnSync("ps", ["-p", String(pid), "-o", "stat="], { encoding: "utf8" });
+    return status.status === 0 && !status.stdout.trim().startsWith("Z");
+  };
+  t.after(() => {
+    if (existsSync(`${marker}.pid`)) {
+      const pids: number[] = existsSync(`${marker}.active`) ? JSON.parse(readFileSync(`${marker}.active`, "utf8")) : [];
+      for (const pid of [...pids, Number(readFileSync(`${marker}.pid`, "utf8"))]) {
+        const group = pid;
+        try {
+          process.kill(group, "SIGKILL");
+        } catch (error) {
+          if (!(error instanceof Error && "code" in error && error.code === "ESRCH")) throw error;
         }
       }
-      for (const suffix of ["", ".pid", ".active"]) rmSync(`${marker}${suffix}`, { force: true });
-      writeFileSync(configPath, originalConfig);
-    });
-    writeFileSync(configPath, JSON.stringify({ ...JSON.parse(originalConfig), interactiveAlignment: true }));
-    writeFileSync(marker, "active");
-    await source.event({
-      id: "interactive-stop",
-      type: "issue.ready",
-      subject: item.id,
-      summary: "ready",
-      detail: JSON.stringify({ id: item.id, title: item.title, excluded: [], unassigned: [] }),
-    });
-    const waitFor = async (predicate: () => boolean, timeout: number) => {
-      const deadline = Date.now() + timeout;
-      while (!predicate() && Date.now() < deadline) {
-        await worker.tick();
-        await new Promise((resolve) => setTimeout(resolve, 25));
-      }
-      assert.ok(predicate());
-    };
-    await waitFor(() => existsSync(`${marker}.active`), 5000);
-    const pids: number[] = JSON.parse(readFileSync(`${marker}.active`, "utf8"));
-    assert.ok(pids.every(live));
-    const [active] = worker.entries();
-    assert.ok(active);
-    const run = (await owner.state()).runs.find((entry: { id: number }) => entry.id === active.run);
-    assert.ok(run?.cancelCondition);
-    await owner.cancel(run.id, run.cancelCondition);
-    await worker.tick();
-    const restarted = createWorker({ hub: hubClient(url, workerKey), name: "receiver", wait: 0 });
-    const deadline = Date.now() + 25_000;
-    do {
-      await restarted.tick();
-      if (pids.some(live)) assert.ok(restarted.entries().some((entry) => entry.run === run.id));
-      if (!restarted.entries().length) break;
+    }
+    for (const suffix of ["", ".pid", ".active"]) rmSync(`${marker}${suffix}`, { force: true });
+    writeFileSync(configPath, originalConfig);
+  });
+  writeFileSync(configPath, JSON.stringify({ ...JSON.parse(originalConfig), interactiveAlignment: true }));
+  writeFileSync(marker, "active");
+  await source.event({
+    id: "interactive-stop",
+    type: "issue.ready",
+    subject: item.id,
+    summary: "ready",
+    detail: JSON.stringify({ id: item.id, title: item.title, excluded: [], unassigned: [] }),
+  });
+  const waitFor = async (predicate: () => boolean, timeout: number) => {
+    const deadline = Date.now() + timeout;
+    while (!predicate() && Date.now() < deadline) {
+      await worker.tick();
       await new Promise((resolve) => setTimeout(resolve, 25));
-    } while (Date.now() < deadline);
-    assert.equal((await owner.state()).runs.find((entry: { id: number }) => entry.id === run.id)?.state, "cancelled");
-    assert.deepEqual(pids.filter(live), [], "worker settled while terminal processes were still alive");
-  },
-);
+    }
+    assert.ok(predicate());
+  };
+  await waitFor(() => existsSync(`${marker}.active`), 5000);
+  const pids: number[] = JSON.parse(readFileSync(`${marker}.active`, "utf8"));
+  assert.ok(pids.every(live));
+  const [active] = worker.entries();
+  assert.ok(active);
+  const run = (await owner.state()).runs.find((entry: { id: number }) => entry.id === active.run);
+  assert.ok(run?.cancelCondition);
+  await owner.cancel(run.id, run.cancelCondition);
+  await worker.tick();
+  const restarted = createWorker({ hub: hubClient(url, workerKey), name: "receiver", wait: 0 });
+  const deadline = Date.now() + 25_000;
+  do {
+    await restarted.tick();
+    if (pids.some(live)) assert.ok(restarted.entries().some((entry) => entry.run === run.id));
+    if (!restarted.entries().length) break;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  } while (Date.now() < deadline);
+  assert.equal((await owner.state()).runs.find((entry: { id: number }) => entry.id === run.id)?.state, "cancelled");
+  assert.deepEqual(pids.filter(live), [], "worker settled while terminal processes were still alive");
+});
 
-test(
-  "conditional stop fences a delayed terminal start",
-  { skip: process.env.TEST_INTERACTIVE_STOP !== "1" },
-  async (t) => {
-    const config = readFileSync(configPath, "utf8");
-    const marker = `${cmuxState}.cancel-fixture`;
-    t.after(() => {
-      for (const suffix of [".defer", ".command"]) rmSync(`${marker}${suffix}`, { force: true });
-      writeFileSync(configPath, config);
-    });
-    writeFileSync(configPath, JSON.stringify({ ...JSON.parse(config), interactiveAlignment: true }));
-    writeFileSync(`${marker}.defer`, "");
-    await source.event({
-      id: "delayed-terminal",
-      type: "issue.ready",
-      subject: item.id,
-      summary: "ready",
-      detail: JSON.stringify({ id: item.id, title: item.title, excluded: [], unassigned: [] }),
-    });
-    for (let i = 0; i < 200 && !existsSync(`${marker}.command`); i++) {
-      await worker.tick();
-      await new Promise((resolve) => setTimeout(resolve, 25));
-    }
-    const command = readFileSync(`${marker}.command`, "utf8");
-    const [active] = worker.entries();
-    const run = (await owner.state()).runs.find((entry: { id: number }) => entry.id === active.run);
-    assert.ok(run?.cancelCondition);
-    await owner.cancel(run.id, run.cancelCondition);
-    for (let i = 0; i < 60 && worker.entries().length; i++) {
-      await worker.tick();
-      await new Promise((resolve) => setTimeout(resolve, 25));
-    }
-    assert.equal((await owner.state()).runs.find((entry: { id: number }) => entry.id === run.id)?.state, "cancelled");
-    const priorLaunches = readFileSync(launchLog, "utf8");
-    assert.equal(spawnSync("/bin/sh", ["-c", command], { timeout: 2000 }).status, 0);
-    assert.equal(readFileSync(launchLog, "utf8"), priorLaunches);
-  },
-);
+test("conditional stop fences a delayed terminal start", async (t) => {
+  const config = readFileSync(configPath, "utf8");
+  const marker = `${cmuxState}.cancel-fixture`;
+  t.after(() => {
+    for (const suffix of [".defer", ".command"]) rmSync(`${marker}${suffix}`, { force: true });
+    writeFileSync(configPath, config);
+  });
+  writeFileSync(configPath, JSON.stringify({ ...JSON.parse(config), interactiveAlignment: true }));
+  writeFileSync(`${marker}.defer`, "");
+  await source.event({
+    id: "delayed-terminal",
+    type: "issue.ready",
+    subject: item.id,
+    summary: "ready",
+    detail: JSON.stringify({ id: item.id, title: item.title, excluded: [], unassigned: [] }),
+  });
+  for (let i = 0; i < 200 && !existsSync(`${marker}.command`); i++) {
+    await worker.tick();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  const command = readFileSync(`${marker}.command`, "utf8");
+  const [active] = worker.entries();
+  const run = (await owner.state()).runs.find((entry: { id: number }) => entry.id === active.run);
+  assert.ok(run?.cancelCondition);
+  await owner.cancel(run.id, run.cancelCondition);
+  for (let i = 0; i < 60 && worker.entries().length; i++) {
+    await worker.tick();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.equal((await owner.state()).runs.find((entry: { id: number }) => entry.id === run.id)?.state, "cancelled");
+  const priorLaunches = readFileSync(launchLog, "utf8");
+  assert.equal(spawnSync("/bin/sh", ["-c", command], { timeout: 2000 }).status, 0);
+  assert.equal(readFileSync(launchLog, "utf8"), priorLaunches);
+});
 
 test("a material conflict pauses in A until the whole ruled agreement is explicitly confirmed", () =>
   materialConflictFlow("full"));
