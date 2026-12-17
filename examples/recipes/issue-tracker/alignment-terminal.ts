@@ -24,8 +24,8 @@ const path = process.argv[2];
 const launch = JSON.parse(readFileSync(path, "utf8"));
 const external = typeof launch.external === "string" ? launch.external : undefined;
 const stagedResult = `${path}.verified`;
+const temporary = `${path}.result.tmp`;
 const publish = (status: number | null, transcript: string) => {
-  const temporary = `${path}.${process.pid}.tmp`;
   writeFileSync(temporary, JSON.stringify({ status, transcript, hungUp }), { mode: 0o600, flag: "wx" });
   renameSync(temporary, stagedResult);
   publishVerified();
@@ -85,6 +85,22 @@ if (watcherClaim && external) {
     throw error;
   }
   if (owner !== watcherClaim || existsSync(`${path}.result`)) process.exit(0);
+  if (!existsSync(stagedResult) && existsSync(temporary)) {
+    const bytes = readFileSync(temporary, "utf8");
+    let complete = false;
+    try {
+      const { status, transcript, hungUp } = JSON.parse(bytes) ?? {};
+      complete =
+        (status === null || Number.isSafeInteger(status)) &&
+        typeof transcript === "string" &&
+        typeof hungUp === "boolean" &&
+        bytes === JSON.stringify({ status, transcript, hungUp });
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+    }
+    if (complete) renameSync(temporary, stagedResult);
+    else unlinkSync(temporary);
+  }
   if (existsSync(stagedResult)) {
     publishVerified();
     process.exit(0);

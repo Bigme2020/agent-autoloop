@@ -116,27 +116,34 @@ test("supervisor death before authorization leaves no launched Pi", { skip: !lau
   }
 });
 
-test("runner loss replays a verified result awaiting publication", async () => {
-  const dir = mkdtempSync(join(process.env.TMPDIR ?? "/tmp", "alignment-verified-"));
-  const launch = join(dir, "launch");
-  const external = join(dir, "external");
-  const verified = JSON.stringify({ status: 0, transcript: "receipt", hungUp: false });
-  writeFileSync(launch, JSON.stringify({ external }));
-  writeFileSync(`${launch}.verified`, verified);
-  symlinkSync("started:fixture", `${external}.claim`);
-  try {
-    const watcher = spawnSync(
-      process.execPath,
-      [
-        new URL("../examples/recipes/issue-tracker/alignment-terminal.ts", import.meta.url).pathname,
-        launch,
-        "started:fixture",
-      ],
-      { input: "", encoding: "utf8", timeout: 5000 },
+for (const suffix of ["verified", "result.tmp", "partial"] as const)
+  test(`runner loss recovers a result at ${suffix}`, () => {
+    const dir = mkdtempSync(join(process.env.TMPDIR ?? "/tmp", "alignment-verified-"));
+    const launch = join(dir, "launch");
+    const external = join(dir, "external");
+    const verified = JSON.stringify({ status: 0, transcript: "receipt", hungUp: false });
+    writeFileSync(launch, JSON.stringify({ external }));
+    writeFileSync(
+      `${launch}.${suffix === "partial" ? "result.tmp" : suffix}`,
+      suffix === "partial" ? verified.slice(0, -1) : verified,
     );
-    assert.equal(watcher.status, 0, watcher.stderr);
-    assert.equal(readFileSync(`${external}.done`, "utf8"), verified);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
+    symlinkSync("started:fixture", `${external}.claim`);
+    try {
+      const watcher = spawnSync(
+        process.execPath,
+        [
+          new URL("../examples/recipes/issue-tracker/alignment-terminal.ts", import.meta.url).pathname,
+          launch,
+          "started:fixture",
+        ],
+        { input: "", encoding: "utf8", timeout: 5000 },
+      );
+      assert.equal(watcher.status, 0, watcher.stderr);
+      assert.equal(
+        readFileSync(`${external}.done`, "utf8"),
+        suffix === "partial" ? JSON.stringify({ status: null, transcript: "", hungUp: false }) : verified,
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
