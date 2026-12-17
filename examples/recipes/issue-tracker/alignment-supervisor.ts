@@ -1,11 +1,17 @@
 import { execFileSync, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { Socket } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 
 const [command, ...args] = process.argv.slice(2);
 const control = new Socket({ fd: 4, readable: true, writable: true });
-const child = spawn(command, args, { detached: true, stdio: ["inherit", "inherit", "inherit", 3, "pipe"] });
-const pid = child.pid;
+const marker = `AGENT_AUTOLOOP_ALIGNMENT_RUN=${randomUUID()}`;
+const child = spawn(command, args, {
+  detached: true,
+  stdio: ["inherit", "inherit", "inherit", 3, "pipe"],
+  env: { ...process.env, AGENT_AUTOLOOP_ALIGNMENT_RUN: marker.split("=")[1] },
+});
 let stop: "SIGTERM" | "SIGKILL" | undefined;
 let pending = "";
 control.setEncoding("utf8");
@@ -38,23 +44,79 @@ child.on("close", (code) => {
   closed = true;
   status = code ?? 1;
 });
-const alive = () =>
-  pid !== undefined &&
-  execFileSync("/bin/ps", ["-ax", "-o", "pgid=", "-o", "stat="], { encoding: "utf8" })
-    .split("\n")
-    .some((row) => {
-      const [group, state] = row.trim().split(/\s+/);
-      return Number(group) === pid && !state.startsWith("Z");
-    });
-let sent: typeof stop;
-while (!closed || alive()) {
-  if (pid && stop && stop !== sent && alive()) {
-    try {
-      process.kill(-pid, stop);
-    } catch (error) {
-      if (!(error instanceof Error && "code" in error && error.code === "ESRCH")) throw error;
+function processEnvironment(pid: number): string[] {
+  try {
+    if (process.platform === "linux") return readFileSync(`/proc/${pid}/environ`, "utf8").split("\0");
+    if (process.platform !== "darwin") return [];
+    // Darwin's KERN_PROCARGS2 gives argc and NUL-delimited strings. ps e flattens argv and env together.
+    const raw = execFileSync(
+      "/usr/bin/perl",
+      [
+        "-T",
+        "-e",
+        `use strict;
+my $mib = pack('i*', 1, 49, $ARGV[0]);
+my $size = pack('J', 0);
+exit 1 if syscall(202, $mib, 3, 0, $size, 0, 0) != 0;
+my $data = "\\0" x unpack('J', $size);
+exit 1 if syscall(202, $mib, 3, $data, $size, 0, 0) != 0;
+print substr($data, 0, unpack('J', $size));`,
+        String(pid),
+      ],
+      { env: {}, stdio: ["ignore", "pipe", "ignore"] },
+    );
+    if (raw.length < 5) return [];
+    const argc = raw.readInt32LE();
+    const executableEnd = raw.indexOf(0, 4);
+    if (argc <= 0 || executableEnd < 0) return [];
+    let offset = executableEnd + 1;
+    while (raw[offset] === 0) offset++;
+    for (let i = 0; i < argc; i++) {
+      const end = raw.indexOf(0, offset);
+      if (end < 0) return [];
+      offset = end + 1;
     }
-    sent = stop;
+    const end = raw.lastIndexOf(0);
+    return end < offset ? [] : raw.subarray(offset, end).toString().split("\0");
+  } catch {
+    return [];
+  }
+}
+
+const uid = process.getuid?.();
+function scanProcesses() {
+  let unresolved = false;
+  const owned = execFileSync("/bin/ps", ["-ax", "-o", "uid=", "-o", "pid=", "-o", "pgid=", "-o", "stat="], {
+    encoding: "utf8",
+  })
+    .split("\n")
+    .flatMap((row) => {
+      const [owner, pid, group, state] = row.trim().split(/\s+/);
+      if (!state || state.startsWith("Z") || Number(owner) !== uid) return [];
+      const candidate = Number(pid);
+      if (processEnvironment(candidate).includes(marker)) return [candidate];
+      if (Number(group) === child.pid) unresolved = true;
+      return [];
+    });
+  return { owned, unresolved };
+}
+const signalled = new Set<number>();
+let lastStop = stop;
+for (;;) {
+  const { owned, unresolved } = closed || stop ? scanProcesses() : { owned: [], unresolved: false };
+  if (closed && !owned.length && !unresolved) break;
+  if (stop) {
+    if (stop !== lastStop) signalled.clear();
+    lastStop = stop;
+    for (const pid of owned) {
+      if (signalled.has(pid) || !processEnvironment(pid).includes(marker)) continue;
+      try {
+        process.kill(pid, stop);
+      } catch (error) {
+        if (!(error instanceof Error && "code" in error && error.code === "ESRCH")) throw error;
+      }
+      signalled.add(pid);
+    }
   }
   await delay(50);
 }

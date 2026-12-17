@@ -17,7 +17,7 @@ test(
     const input = join(dir, "input");
     const external = join(dir, "external");
     const tool = 'process.on("SIGTERM",()=>{}); console.log(process.pid); setInterval(()=>{},1000)';
-    const fixture = `if(process.getuid()!==561) process.exit(4); const {spawn}=require('node:child_process'); spawn(process.execPath,['-e',${JSON.stringify(tool)}],{stdio:'inherit'}); console.log(process.pid); setInterval(()=>{},1000)`;
+    const fixture = `if(process.getuid()!==561) process.exit(4); const {spawn}=require('node:child_process'); spawn(process.execPath,['-e',${JSON.stringify(tool)}],{stdio:'inherit',detached:true}).unref(); const unrelated=spawn(process.execPath,['-e','setInterval(()=>{},1000)','AGENT_AUTOLOOP_ALIGNMENT_RUN='+process.env.AGENT_AUTOLOOP_ALIGNMENT_RUN],{stdio:'ignore',detached:true,env:{}}); unrelated.unref(); console.log('unrelated:'+unrelated.pid); console.log(process.pid); setInterval(()=>{},1000)`;
     writeFileSync(input, "fixture");
     writeFileSync(
       launch,
@@ -45,10 +45,15 @@ test(
     try {
       for (let i = 0; i < 100 && pids().length < 2; i++) await delay(25);
       assert.equal(pids().length, 2);
+      const unrelated = Number(/unrelated:(\d+)/.exec(output)?.[1]);
+      assert.ok(unrelated > 1);
       writeFileSync(`${external}.stop`, String(Date.now() - 10_000));
       for (let i = 0; i < 100 && !existsSync(`${external}.done`); i++) await delay(25);
       assert.ok(existsSync(`${external}.done`));
       assert.equal(JSON.parse(readFileSync(`${launch}.result`, "utf8")).status, null);
+      const decoy = spawnSync("/bin/ps", ["-p", String(unrelated), "-o", "stat="], { encoding: "utf8" });
+      assert.equal(decoy.status, 0);
+      assert.match(decoy.stdout.trim(), /^[^Z]/);
       for (const pid of pids()) {
         const result = spawnSync("/bin/ps", ["-p", String(pid), "-o", "stat="], { encoding: "utf8" });
         assert.ifError(result.error);
@@ -56,7 +61,9 @@ test(
         assert.ok(result.status === 1 || (result.status === 0 && result.stdout.trim().startsWith("Z")));
       }
     } finally {
-      for (const pid of pids().reverse()) spawnSync(launcher, ["alignment", "/bin/kill", "-KILL", String(pid)]);
+      const unrelated = Number(/unrelated:(\d+)/.exec(output)?.[1]);
+      const cleanup = unrelated > 1 ? [...pids(), unrelated] : pids();
+      for (const pid of cleanup.reverse()) spawnSync(launcher, ["alignment", "/bin/kill", "-KILL", String(pid)]);
       runner.kill();
       rmSync(dir, { recursive: true, force: true });
     }
