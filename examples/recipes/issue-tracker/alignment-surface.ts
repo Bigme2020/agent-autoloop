@@ -16,6 +16,7 @@ export function alignmentSurfaceDisappeared(
     const windows = query("list-windows");
     if (!windows.some((window: { id: string }) => window.id === surface.window)) return false;
     const workspaces = query("list-workspaces", "--window", surface.window).workspaces;
+    if (!workspaces.every((workspace: { id?: unknown }) => typeof workspace?.id === "string")) return false;
     if (!workspaces.some((workspace: { id: string }) => workspace.id === surface.workspace)) return true;
     const panes = query("list-panes", "--window", surface.window, "--workspace", surface.workspace).panes;
     return (

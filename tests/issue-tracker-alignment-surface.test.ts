@@ -15,11 +15,12 @@ test("hangup pauses only when the original window is reachable and the exact sur
     ["present", false],
     ["changed", false],
     ["unreachable", false],
+    ["malformed", false],
   ] as const) {
     const command = join(dir, mode);
     writeFileSync(
       command,
-      `#!${process.execPath}\nconst mode=${JSON.stringify(mode)}; const args=process.argv.slice(2); if(mode==='unreachable') process.exit(1); console.log(JSON.stringify(args.includes('list-windows')?[{id:mode==='changed'?'other':'window-1'}]:args.includes('list-workspaces')?{workspaces:[{id:'workspace-1'}]}:{panes:[{surface_ids:[mode==='present'?'original':'replacement']}]}));`,
+      `#!${process.execPath}\nconst mode=${JSON.stringify(mode)}; const args=process.argv.slice(2); if(mode==='unreachable') process.exit(1); console.log(JSON.stringify(args.includes('list-windows')?[{id:mode==='changed'?'other':'window-1'}]:args.includes('list-workspaces')?{workspaces:[mode==='malformed'?{}:{id:'workspace-1'}]}:{panes:[{surface_ids:[mode==='present'?'original':'replacement']}]}));`,
       { mode: 0o700 },
     );
     assert.equal(alignmentSurfaceDisappeared(command, surface), expected, mode);
