@@ -1,4 +1,5 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import {
   appendFileSync,
   closeSync,
@@ -42,14 +43,14 @@ if (external && existsSync(`${external}.stop`)) {
 } else {
   const input = openSync(launch.material, "r");
   unlinkSync(launch.material);
+  const token = randomUUID();
+  writeFileSync(`${path}.owner`, token, { mode: 0o600, flag: "wx" });
+  const supervisorScript = fileURLToPath(new URL("./alignment-supervisor.ts", import.meta.url));
+  let supervisorPid: number | undefined;
+  let group: number | undefined;
   const child = spawn(
     launch.launcher,
-    [
-      launch.args[0],
-      process.execPath,
-      fileURLToPath(new URL("./alignment-supervisor.ts", import.meta.url)),
-      ...launch.args.slice(1),
-    ],
+    [launch.args[0], process.execPath, supervisorScript, token, ...launch.args.slice(1)],
     {
       cwd: launch.cwd,
       detached: true,
@@ -79,7 +80,14 @@ if (external && existsSync(`${external}.stop`)) {
       for (let newline = pending.indexOf("\n"); newline >= 0; newline = pending.indexOf("\n")) {
         const message = JSON.parse(pending.slice(0, newline));
         pending = pending.slice(newline + 1);
-        if (typeof message.status === "number") {
+        if (Number.isSafeInteger(message.ready) && message.ready > 1 && supervisorPid === undefined) {
+          supervisorPid = message.ready;
+          writeFileSync(`${path}.supervisor`, String(supervisorPid), { mode: 0o600, flag: "wx" });
+          if (output && "write" in output) output.write("start\n");
+        } else if (Number.isSafeInteger(message.group) && message.group > 1 && group === undefined) {
+          group = message.group;
+          writeFileSync(`${path}.group`, String(group), { mode: 0o600, flag: "wx" });
+        } else if (typeof message.status === "number") {
           proof = message.status;
         } else if (typeof message.frame === "string") {
           const frame = JSON.parse(message.frame);
@@ -106,7 +114,7 @@ if (external && existsSync(`${external}.stop`)) {
   const control = child.stdio[4];
   control?.on("error", () => {});
   while (!closed) {
-    if (invalid || hungUp || (external && existsSync(`${external}.stop`))) {
+    if (group !== undefined && (invalid || hungUp || (external && existsSync(`${external}.stop`)))) {
       const stoppedAt = invalid || hungUp ? 0 : Number(readFileSync(`${external}.stop`, "utf8"));
       const signal = Date.now() - stoppedAt >= 10_000 ? "SIGKILL" : "SIGTERM";
       if (sent !== signal && control && "write" in control && control.writable) {
@@ -116,7 +124,45 @@ if (external && existsSync(`${external}.stop`)) {
     }
     await delay(50);
   }
-  if (proof === undefined || proof !== status) throw new Error("Missing restricted supervisor exit confirmation");
+  if (proof === undefined || proof !== status) {
+    if (supervisorPid !== undefined) {
+      const snapshot = spawnSync("/bin/ps", ["-p", String(supervisorPid), "-o", "stat="], { encoding: "utf8" });
+      if (
+        snapshot.error ||
+        snapshot.stderr ||
+        !(snapshot.status === 1 || (snapshot.status === 0 && snapshot.stdout.trim().startsWith("Z")))
+      ) {
+        throw new Error("Cannot prove original alignment supervisor exited");
+      }
+      if (group === undefined) throw new Error("Missing original alignment process group");
+    }
+    const recovery = spawnSync(
+      launch.launcher,
+      [
+        launch.args[0],
+        process.execPath,
+        supervisorScript,
+        token,
+        "--recover",
+        String(group ?? 0),
+        ...launch.args.slice(1),
+      ],
+      {
+        stdio: ["ignore", "ignore", "inherit", "ignore", "pipe"],
+        encoding: "utf8",
+        timeout: 15000,
+      },
+    );
+    if (recovery.error || recovery.status !== 1 || recovery.output[4]?.trim() !== '{"status":1}')
+      throw new Error("Missing restricted supervisor recovery confirmation");
+    appendFileSync(
+      `${path}.history`,
+      `${JSON.stringify({ ...launch.identity, kind: "failed", at: new Date().toISOString() })}\n`,
+      { mode: 0o600 },
+    );
+    publish(null, "");
+    process.exit(0);
+  }
   const outcome = invalid ? "failed" : sent ? "cancelled" : transcript && status === 0 ? "exited" : "failed";
   appendFileSync(
     `${path}.history`,

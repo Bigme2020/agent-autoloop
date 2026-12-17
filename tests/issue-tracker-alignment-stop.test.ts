@@ -8,7 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 
 const launcher = process.env.ISSUE_TRACKER_TEST_LAUNCHER;
 test(
-  "installed launcher stops the restricted tool before acknowledgement",
+  "installed launcher recovers after the restricted supervisor is killed",
   { skip: !launcher, timeout: 8000 },
   async () => {
     if (!launcher) return;
@@ -17,7 +17,7 @@ test(
     const input = join(dir, "input");
     const external = join(dir, "external");
     const tool = 'process.on("SIGTERM",()=>{}); console.log(process.pid); setInterval(()=>{},1000)';
-    const fixture = `if(process.getuid()!==561) process.exit(4); const {spawn}=require('node:child_process'); spawn(process.execPath,['-e',${JSON.stringify(tool)}],{stdio:'inherit',detached:true}).unref(); const unrelated=spawn(process.execPath,['-e','setInterval(()=>{},1000)','AGENT_AUTOLOOP_ALIGNMENT_RUN='+process.env.AGENT_AUTOLOOP_ALIGNMENT_RUN],{stdio:'ignore',detached:true,env:{}}); unrelated.unref(); console.log('unrelated:'+unrelated.pid); console.log(process.pid); setInterval(()=>{},1000)`;
+    const fixture = `if(process.getuid()!==561) process.exit(4); console.log("supervisor:"+process.ppid); const {spawn}=require('node:child_process'); spawn(process.execPath,['-e',${JSON.stringify(tool)}],{stdio:'inherit',detached:true}).unref(); const unrelated=spawn(process.execPath,['-e','setInterval(()=>{},1000)','AGENT_AUTOLOOP_ALIGNMENT_RUN='+process.env.AGENT_AUTOLOOP_ALIGNMENT_RUN],{stdio:'ignore',detached:true,env:{}}); unrelated.unref(); console.log('unrelated:'+unrelated.pid); console.log(process.pid); setInterval(()=>{},1000)`;
     writeFileSync(input, "fixture");
     writeFileSync(
       launch,
@@ -47,7 +47,9 @@ test(
       assert.equal(pids().length, 2);
       const unrelated = Number(/unrelated:(\d+)/.exec(output)?.[1]);
       assert.ok(unrelated > 1);
-      writeFileSync(`${external}.stop`, String(Date.now() - 10_000));
+      const supervisor = Number(/supervisor:(\d+)/.exec(output)?.[1]);
+      assert.ok(supervisor > 1);
+      assert.equal(spawnSync(launcher, ["alignment", "/bin/kill", "-KILL", String(supervisor)]).status, 0);
       for (let i = 0; i < 100 && !existsSync(`${external}.done`); i++) await delay(25);
       assert.ok(existsSync(`${external}.done`));
       assert.equal(JSON.parse(readFileSync(`${launch}.result`, "utf8")).status, null);

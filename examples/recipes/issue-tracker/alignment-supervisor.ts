@@ -1,18 +1,32 @@
 import { execFileSync, spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { Socket } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 
-const [command, ...args] = process.argv.slice(2);
+const [token, command, ...args] = process.argv.slice(2);
+if (!/^[a-f0-9-]{36}$/.test(token)) throw new Error("Invalid alignment run marker");
+const marker = `AGENT_AUTOLOOP_ALIGNMENT_RUN=${token}`;
+const recovery = command === "--recover";
 const control = new Socket({ fd: 4, readable: true, writable: true });
-const marker = `AGENT_AUTOLOOP_ALIGNMENT_RUN=${randomUUID()}`;
-const child = spawn(command, args, {
-  detached: true,
-  stdio: ["inherit", "inherit", "inherit", 3, "pipe"],
-  env: { ...process.env, AGENT_AUTOLOOP_ALIGNMENT_RUN: marker.split("=")[1] },
-});
-let stop: "SIGTERM" | "SIGKILL" | undefined;
+const child = recovery
+  ? undefined
+  : await new Promise<ReturnType<typeof spawn>>((resolve, reject) => {
+      control.once("end", () => reject(new Error("Alignment launch authorization lost")));
+      control.once("error", reject);
+      control.once("data", (data: Buffer) => {
+        if (data.toString() !== "start\n") return reject(new Error("Invalid alignment launch authorization"));
+        resolve(
+          spawn(command, args, {
+            detached: true,
+            stdio: ["inherit", "inherit", "inherit", 3, "pipe"],
+            env: { ...process.env, AGENT_AUTOLOOP_ALIGNMENT_RUN: token },
+          }),
+        );
+      });
+      control.write(`${JSON.stringify({ ready: process.pid })}\n`);
+    });
+if (child?.pid) control.write(`${JSON.stringify({ group: child.pid })}\n`);
+let stop: "SIGTERM" | "SIGKILL" | undefined = recovery ? "SIGKILL" : undefined;
 let pending = "";
 control.setEncoding("utf8");
 control.on("data", (data: string) => {
@@ -32,7 +46,7 @@ control.on("end", () => {
   stop = "SIGKILL";
 });
 let pendingOutput = "";
-const output = child.stdio[4];
+const output = child?.stdio[4];
 if (output && "setEncoding" in output) output.setEncoding("utf8");
 output?.on("data", (chunk: string) => {
   pendingOutput += chunk;
@@ -46,10 +60,10 @@ output?.on("data", (chunk: string) => {
     pendingOutput = pendingOutput.slice(newline + 1);
   }
 });
-let closed = false;
+let closed = recovery;
 let status = 1;
-child.on("error", () => {});
-child.on("close", (code) => {
+child?.on("error", () => {});
+child?.on("close", (code) => {
   closed = true;
   status = code ?? 1;
 });
@@ -104,7 +118,7 @@ function scanProcesses() {
       if (!state || state.startsWith("Z") || Number(owner) !== uid) return [];
       const candidate = Number(pid);
       if (processEnvironment(candidate).includes(marker)) return [candidate];
-      if (Number(group) === child.pid) unresolved = true;
+      if (Number(group) === (child?.pid ?? Number(args[0]))) unresolved = true;
       return [];
     });
   return { owned, unresolved };
@@ -129,6 +143,6 @@ for (;;) {
   }
   await delay(50);
 }
-await new Promise<void>((resolve) => control.end(`${JSON.stringify({ status })}\n`, resolve));
+await new Promise<void>((resolve) => control.end(`${JSON.stringify({ status, group: child?.pid })}\n`, resolve));
 control.destroy();
 process.exitCode = status;
