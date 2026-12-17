@@ -3277,6 +3277,7 @@ try {
                 args,
                 cwd: result.path,
                 material: stagedMaterial,
+                surface: { window: entry.window, workspace: entry.workspace, id: entry.surface },
                 identity: { itemId, stage: "alignment", round: turnKey, session: entry.session },
                 external,
               }),
@@ -3312,12 +3313,24 @@ try {
             await new Promise((resolve) => setTimeout(resolve, 100));
           }
           const exit = JSON.parse(readFileSync(`${launchPath}.result`, "utf8"));
-          if (exit.hungUp === true) {
+          if (exit.hungUp === true && !(exit.status === 0 && exit.transcript)) {
+            const { surface } = JSON.parse(readFileSync(launchPath, "utf8"));
+            if (
+              !surface ||
+              typeof surface.window !== "string" ||
+              typeof surface.workspace !== "string" ||
+              typeof surface.id !== "string"
+            )
+              throw new Error("Missing original alignment surface");
             const query = (...args: string[]) => {
-              const response = spawnSync(cmux, ["--json", "--id-format", "uuids", ...args, "--window", entry.window], {
-                encoding: "utf8",
-                timeout: 5000,
-              });
+              const response = spawnSync(
+                cmux,
+                ["--json", "--id-format", "uuids", ...args, "--window", surface.window],
+                {
+                  encoding: "utf8",
+                  timeout: 5000,
+                },
+              );
               if (response.status !== 0) throw new Error("Cannot verify alignment terminal closure");
               return JSON.parse(response.stdout);
             };
@@ -3327,15 +3340,15 @@ try {
             });
             if (
               windows.status !== 0 ||
-              !JSON.parse(windows.stdout).some((window: { id: string }) => window.id === entry.window)
+              !JSON.parse(windows.stdout).some((window: { id: string }) => window.id === surface.window)
             )
               throw new Error("Cannot verify alignment terminal closure");
             const workspaces = query("list-workspaces").workspaces;
-            const exists = workspaces.some((workspace: { id: string }) => workspace.id === entry.workspace);
+            const exists = workspaces.some((workspace: { id: string }) => workspace.id === surface.workspace);
             if (
               !exists ||
-              !query("list-panes", "--workspace", entry.workspace).panes.some((pane: { surface_ids: string[] }) =>
-                pane.surface_ids.includes(entry.surface),
+              !query("list-panes", "--workspace", surface.workspace).panes.some((pane: { surface_ids: string[] }) =>
+                pane.surface_ids.includes(surface.id),
               )
             )
               return null;
