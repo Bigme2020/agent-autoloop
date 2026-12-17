@@ -3311,7 +3311,18 @@ try {
             if (terminal.status !== 0) throw new Error("Cannot launch alignment terminal");
           }
           const deadline = Date.now() + 600_000;
-          while (!existsSync(`${launchPath}.result`) && Date.now() < deadline) {
+          while (!existsSync(`${launchPath}.result`)) {
+            if (Date.now() >= deadline) {
+              const external = process.env.AGENT_AUTOLOOP_EXTERNAL;
+              const stop = `${external ?? launchPath}.stop`;
+              if (!existsSync(stop)) {
+                try {
+                  writeFileSync(stop, String(Date.now()), { mode: 0o600, flag: "wx" });
+                } catch (error) {
+                  if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error;
+                }
+              }
+            }
             await new Promise((resolve) => setTimeout(resolve, 100));
           }
           const exit = JSON.parse(readFileSync(`${launchPath}.result`, "utf8"));

@@ -37,7 +37,8 @@ const publish = (status: number | null, transcript: string) => {
   renameSync(`${path}.tmp`, `${path}.result`);
   if (external) closeSync(openSync(`${external}.done`, "wx", 0o600));
 };
-if (external && existsSync(`${external}.stop`)) {
+const stopPath = `${external ?? path}.stop`;
+if (existsSync(stopPath)) {
   unlinkSync(launch.material);
   publish(null, "");
 } else {
@@ -119,8 +120,8 @@ if (external && existsSync(`${external}.stop`)) {
   const control = child.stdio[4];
   control?.on("error", () => {});
   while (!closed) {
-    if (group !== undefined && (invalid || hungUp || (external && existsSync(`${external}.stop`)))) {
-      const stoppedAt = invalid || hungUp ? 0 : Number(readFileSync(`${external}.stop`, "utf8"));
+    if (group !== undefined && (invalid || hungUp || existsSync(stopPath))) {
+      const stoppedAt = invalid || hungUp ? 0 : Number(readFileSync(stopPath, "utf8"));
       const signal = Date.now() - stoppedAt >= 10_000 ? "SIGKILL" : "SIGTERM";
       if (sent !== signal && control && "write" in control && control.writable) {
         sent = signal;
