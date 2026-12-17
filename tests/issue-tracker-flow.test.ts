@@ -5233,21 +5233,22 @@ test("confirmation of the complete agreement starts an independent development s
   const card = (await owner.state()).cards.find((c: { title: string }) => c.title === "确认整份需求");
   assert.ok(card);
   await approveAgreement(card);
-  for (let i = 0; i < 150; i++) {
-    await worker.tick();
-    const calls = readFileSync(piLog, "utf8")
+  const calls = (): string[][] =>
+    readFileSync(piLog, "utf8")
       .trim()
       .split("\n")
-      .map((line: string) => JSON.parse(line));
-    if (calls.length >= 4 && worker.entries().length === 0) break;
+      .map((line: string) => JSON.parse(line))
+      .filter((args: string[]) => args[args.indexOf("--name") + 1]?.startsWith(`${next.id} · `));
+  const session = (args: string[]) => args[args.indexOf("--session-id") + 1];
+  for (let i = 0; i < 150; i++) {
+    await worker.tick();
+    if (calls().length >= 2 && worker.entries().length === 0) break;
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
-  const calls = readFileSync(piLog, "utf8")
-    .trim()
-    .split("\n")
-    .map((line: string) => JSON.parse(line));
-  assert.notEqual(calls[2][calls[2].indexOf("--session-id") + 1], calls[3][calls[3].indexOf("--session-id") + 1]);
-  assert.ok(calls[3].includes("/ship-logic"));
+  const [alignment, development] = calls();
+  assert.ok(alignment && development);
+  assert.notEqual(session(alignment), session(development));
+  assert.ok(development.includes("/ship-logic"));
   assert.equal(
     JSON.parse(readFileSync(join(home, "agreement.json"), "utf8")).text,
     "范围：头像预览\n验收项：显示头像\n待验项：真机",
@@ -5264,16 +5265,12 @@ test("confirmation of the complete agreement starts an independent development s
   await owner.answer(developmentCard.id, { choice: 0 });
   for (let i = 0; i < 150; i++) {
     await worker.tick();
-    const lines = readFileSync(piLog, "utf8").trim().split("\n");
-    if (lines.length >= 5 && worker.entries().length === 0) break;
+    if (calls().length >= 3 && worker.entries().length === 0) break;
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
-  const resumed = readFileSync(piLog, "utf8")
-    .trim()
-    .split("\n")
-    .map((line: string) => JSON.parse(line));
-  assert.equal(resumed.length, 5);
-  assert.equal(resumed[3][resumed[3].indexOf("--session-id") + 1], resumed[4][resumed[4].indexOf("--session-id") + 1]);
+  const resumed = calls();
+  assert.equal(resumed.length, 3);
+  assert.equal(session(development), session(resumed[2]));
   writeFileSync(
     alignmentOutput,
     `继续对齐\n\n\`\`\`agent-autoloop\n${JSON.stringify({
@@ -5297,10 +5294,10 @@ test("confirmation of the complete agreement starts an independent development s
   await owner.answer(ordinary.id, { choice: 0 });
   for (let i = 0; i < 150; i++) {
     await worker.tick();
-    if (readFileSync(piLog, "utf8").trim().split("\n").length >= 7 && worker.entries().length === 0) break;
+    if (calls().length >= 5 && worker.entries().length === 0) break;
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
-  assert.deepEqual(readFileSync(launchLog, "utf8").trim().split("\n").slice(-2), ["alignment", "alignment"]);
+  assert.deepEqual(calls().slice(3).map(session), [session(alignment), session(alignment)]);
   rmSync(alignmentOutput);
 });
 
