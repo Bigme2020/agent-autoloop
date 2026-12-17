@@ -28,15 +28,13 @@ const child = recovery
 const gate = child?.stdio.at(5);
 if (gate && "end" in gate) {
   gate.on("error", () => {});
-  control.once("data", (data: Buffer) => {
-    gate.end(data.toString() === "start\n" ? "start\n" : "");
-  });
   control.once("end", () => gate.end());
   control.once("error", () => gate.end());
   control.write(`${JSON.stringify({ ready: process.pid, group: child?.pid })}\n`);
 }
 let stop: "SIGTERM" | "SIGKILL" | undefined = recovery ? "SIGKILL" : undefined;
 let pending = "";
+let awaitingStart = !recovery;
 control.setEncoding("utf8");
 control.on("data", (data: string) => {
   pending += data;
@@ -45,6 +43,11 @@ control.on("data", (data: string) => {
     if (newline < 0) break;
     const signal = pending.slice(0, newline);
     pending = pending.slice(newline + 1);
+    if (awaitingStart) {
+      awaitingStart = false;
+      if (gate && "end" in gate) gate.end(signal === "start" ? "start\n" : "");
+      continue;
+    }
     if (signal === "SIGKILL" || (signal === "SIGTERM" && !stop)) stop = signal;
   }
 });
