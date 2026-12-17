@@ -1,4 +1,4 @@
-import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import {
   closeSync,
   existsSync,
@@ -10,6 +10,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 
 const path = process.argv[2];
@@ -36,14 +37,22 @@ if (external && existsSync(`${external}.stop`)) {
 } else {
   const input = openSync(launch.material, "r");
   unlinkSync(launch.material);
-  const child = spawn(launch.launcher, launch.args, {
-    cwd: launch.cwd,
-    detached: true,
-    stdio: ["inherit", "inherit", "inherit", input, "pipe"],
-    env: { PATH: process.env.PATH, SHELL: "/bin/sh", PI_MCP_CONFIG_MODE: "exclusive" },
-  });
+  const child = spawn(
+    launch.launcher,
+    [
+      launch.args[0],
+      process.execPath,
+      fileURLToPath(new URL("./alignment-supervisor.ts", import.meta.url)),
+      ...launch.args.slice(1),
+    ],
+    {
+      cwd: launch.cwd,
+      detached: true,
+      stdio: ["inherit", "inherit", "inherit", input, "pipe"],
+      env: { PATH: process.env.PATH, SHELL: "/bin/sh", PI_MCP_CONFIG_MODE: "exclusive" },
+    },
+  );
   closeSync(input);
-  const pid = child.pid;
   let closed = false;
   let status: number | null = null;
   let transcript = "";
@@ -60,29 +69,22 @@ if (external && existsSync(`${external}.stop`)) {
       transcript = "";
     }
   });
-  const groupAlive = () =>
-    pid !== undefined &&
-    execFileSync("/bin/ps", ["-ax", "-o", "pgid=", "-o", "stat="], { encoding: "utf8" })
-      .split("\n")
-      .some((row) => {
-        const [group, state] = row.trim().split(/\s+/);
-        return Number(group) === pid && !state.startsWith("Z");
-      });
   let sent: string | undefined;
-  while (!closed || groupAlive()) {
-    if (external && pid !== undefined && existsSync(`${external}.stop`) && groupAlive()) {
+  const control = child.stdio[4];
+  control?.on("error", () => {});
+  while (!closed) {
+    if (external && existsSync(`${external}.stop`)) {
       const stoppedAt = Number(readFileSync(`${external}.stop`, "utf8"));
       const signal = Date.now() - stoppedAt >= 10_000 ? "SIGKILL" : "SIGTERM";
-      if (sent !== signal) {
+      if (sent !== signal && control && "write" in control && control.writable) {
         sent = signal;
-        try {
-          process.kill(-pid, signal);
-        } catch (error) {
-          if (!(error instanceof Error && "code" in error && error.code === "ESRCH")) throw error;
-        }
+        control.write(`${signal}\n`);
       }
     }
     await delay(50);
   }
-  publish(status, transcript);
+  const proof = JSON.parse(transcript);
+  if (typeof proof.transcript !== "string" || proof.status !== status)
+    throw new Error("Missing restricted supervisor exit confirmation");
+  publish(sent && status !== 0 ? null : status, proof.transcript);
 }
