@@ -132,6 +132,14 @@ function scanProcesses() {
       if (candidate === process.pid) return [];
       const environment = processEnvironment(candidate);
       if (environment?.includes(marker)) return [candidate];
+      if (!environment) {
+        // A short-lived process can disappear between ps and the environment lookup.
+        try {
+          process.kill(candidate, 0);
+        } catch (error) {
+          if (error instanceof Error && "code" in error && error.code === "ESRCH") return [];
+        }
+      }
       if (!environment || Number(group) === (child?.pid ?? Number(args[0]))) unresolved = true;
       return [];
     });
