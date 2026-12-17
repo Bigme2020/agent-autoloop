@@ -109,7 +109,7 @@ writeFileSync(
 );
 writeFileSync(
   launcher,
-  `#!${process.execPath}\nimport {spawnSync} from 'node:child_process'; import {existsSync,readFileSync,writeFileSync,appendFileSync} from 'node:fs'; if(process.env.ISSUE_TRACKER_RECEIVER_CONFIG || process.env.ISSUE_TRACKER_SOURCE_KEY_FILE) process.exit(9); const phase=process.argv[2]; if(phase==='preflight') {console.log(JSON.stringify({uid:process.getuid()+1,writable:[]})); process.exit(0);} appendFileSync(process.env.FAKE_LAUNCH_LOG ?? ${JSON.stringify(launchLog)},phase+'\\n'); appendFileSync(${JSON.stringify(itemLaunchLog)},JSON.stringify({phase,cwd:process.cwd()})+'\\n'); if(phase==='development') {writeFileSync(${JSON.stringify(join(home, "agreement.json"))},readFileSync(3)); writeFileSync(${JSON.stringify(developmentContext)},readFileSync(4)); if(existsSync(${JSON.stringify(developmentEdit)})) writeFileSync('file',readFileSync(${JSON.stringify(developmentEdit)})); if(existsSync(${JSON.stringify(developmentRefAction)})) {const a=JSON.parse(readFileSync(${JSON.stringify(developmentRefAction)},'utf8')); const r=spawnSync('git',['update-ref',a.ref,a.next,a.old]); if(r.status!==0) process.exit(10);}} const terminal=process.argv.some(a=>a.endsWith('/alignment-lifecycle.ts')); const output=${JSON.stringify(alignmentOutput)}; const r=spawnSync(process.argv[3],process.argv.slice(4),{stdio:phase==='development'?['inherit','inherit','inherit',3,4]:phase==='alignment'?['inherit','inherit','inherit',3,...(terminal?[4]:[])]:['inherit','inherit','inherit',3],env:{...process.env,FAKE_PI_LOG:${JSON.stringify(piLog)},...(existsSync(output)?{FAKE_PI_OUTPUT:readFileSync(output,'utf8')}:{}),...(existsSync(${JSON.stringify(developmentOutput)})?{FAKE_DEVELOPMENT_OUTPUT:readFileSync(${JSON.stringify(developmentOutput)},'utf8')}:{})}}); process.exit(r.status ?? 1);`,
+  `#!${process.execPath}\nimport {spawnSync} from 'node:child_process'; import {existsSync,readFileSync,writeFileSync,appendFileSync} from 'node:fs'; if(process.env.ISSUE_TRACKER_RECEIVER_CONFIG || process.env.ISSUE_TRACKER_SOURCE_KEY_FILE) process.exit(9); const phase=process.argv[2]; if(phase==='preflight') {console.log(JSON.stringify({uid:process.getuid()+1,writable:[]})); process.exit(0);} appendFileSync(process.env.FAKE_LAUNCH_LOG ?? ${JSON.stringify(launchLog)},phase+'\\n'); appendFileSync(${JSON.stringify(itemLaunchLog)},JSON.stringify({phase,cwd:process.cwd()})+'\\n'); if(phase==='development') {writeFileSync(${JSON.stringify(join(home, "agreement.json"))},readFileSync(3)); writeFileSync(${JSON.stringify(developmentContext)},readFileSync(4)); if(existsSync(${JSON.stringify(developmentEdit)})) writeFileSync('file',readFileSync(${JSON.stringify(developmentEdit)})); if(existsSync(${JSON.stringify(developmentRefAction)})) {const a=JSON.parse(readFileSync(${JSON.stringify(developmentRefAction)},'utf8')); const r=spawnSync('git',['update-ref',a.ref,a.next,a.old]); if(r.status!==0) process.exit(10);}} const terminal=process.argv.some(a=>a.endsWith('/alignment-lifecycle.ts')); const output=${JSON.stringify(alignmentOutput)}; const r=spawnSync(process.argv[3],process.argv.slice(4),{stdio:phase==='development'?['inherit','inherit','inherit',3,4]:phase==='alignment'?['inherit','inherit','inherit',process.argv[6]==='--recover'?'ignore':3,...(terminal?[4]:[])]:['inherit','inherit','inherit',3],env:{...process.env,FAKE_PI_LOG:${JSON.stringify(piLog)},...(existsSync(output)?{FAKE_PI_OUTPUT:readFileSync(output,'utf8')}:{}),...(existsSync(${JSON.stringify(developmentOutput)})?{FAKE_DEVELOPMENT_OUTPUT:readFileSync(${JSON.stringify(developmentOutput)},'utf8')}:{})}}); process.exit(r.status ?? 1);`,
   { mode: 0o700 },
 );
 writeFileSync(
@@ -158,7 +158,7 @@ try {
     const cancellation = path + '.cancel-fixture';
     if (fs.existsSync(cancellation + '.defer')) fs.writeFileSync(cancellation + '.command', cmd);
     else if (fs.existsSync(cancellation)) {
-      const child = spawn('/bin/sh', ['-c', cmd], {detached:true,stdio:'ignore'});
+      const child = spawn('/bin/sh', ['-c', 'exec '+cmd], {detached:true,stdio:'ignore'});
       child.unref();
       fs.writeFileSync(cancellation + '.pid', String(child.pid));
     } else {
@@ -2917,7 +2917,7 @@ test("hub dispatch, answer and revalidation resume the same alignment session", 
   assert.ok(cmuxCalls.some((args: string[]) => args.includes("notify") && args.includes("surface-1")));
 });
 
-test("conditional stop waits for the A terminal and non-cooperative tool", async (t) => {
+test("conditional stop recovers after A runner SIGKILL and worker restart", async (t) => {
   const originalConfig = readFileSync(configPath, "utf8");
   const marker = `${cmuxState}.cancel-fixture`;
   const live = (pid: number) => {
@@ -2965,6 +2965,7 @@ test("conditional stop waits for the A terminal and non-cooperative tool", async
   assert.ok(run?.cancelCondition);
   await owner.cancel(run.id, run.cancelCondition);
   await worker.tick();
+  process.kill(Number(readFileSync(`${marker}.pid`, "utf8")), "SIGKILL");
   const restarted = createWorker({ hub: hubClient(url, workerKey), name: "receiver", wait: 0 });
   const deadline = Date.now() + 25_000;
   do {

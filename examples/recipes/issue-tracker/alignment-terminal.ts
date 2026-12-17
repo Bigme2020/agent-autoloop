@@ -1,3 +1,4 @@
+import { once } from "node:events";
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
@@ -22,9 +23,111 @@ process.on("SIGHUP", () => {
 const path = process.argv[2];
 const launch = JSON.parse(readFileSync(path, "utf8"));
 const external = typeof launch.external === "string" ? launch.external : undefined;
-if (external) {
+const publish = (status: number | null, transcript: string) => {
+  writeFileSync(`${path}.${process.pid}.tmp`, JSON.stringify({ status, transcript, hungUp }), {
+    mode: 0o600,
+    flag: "wx",
+  });
+  // Both observers see completion at the result rename, even if this process dies immediately afterward.
+  if (external) {
+    try {
+      symlinkSync(`${path}.result`, `${external}.done`);
+    } catch (error) {
+      if (
+        !(error instanceof Error && "code" in error && error.code === "EEXIST") ||
+        readlinkSync(`${external}.done`) !== `${path}.result`
+      )
+        throw error;
+    }
+  }
+  renameSync(`${path}.${process.pid}.tmp`, `${path}.result`);
+};
+const script = fileURLToPath(import.meta.url);
+const supervisorScript = fileURLToPath(new URL("./alignment-supervisor.ts", import.meta.url));
+function recover(token: string, group: number | undefined) {
+  const recovery = spawnSync(
+    launch.launcher,
+    [
+      launch.args[0],
+      process.execPath,
+      supervisorScript,
+      token,
+      "--recover",
+      String(group ?? 0),
+      ...launch.args.slice(1),
+    ],
+    {
+      stdio: ["ignore", "ignore", "inherit", "ignore", "pipe"],
+      env: { PATH: process.env.PATH, SHELL: "/bin/sh", PI_MCP_CONFIG_MODE: "exclusive" },
+      encoding: "utf8",
+      timeout: 15000,
+    },
+  );
+  if (recovery.error || recovery.status !== 1 || recovery.output[4]?.trim() !== '{"status":1}')
+    throw new Error(
+      `Missing restricted supervisor recovery confirmation (${recovery.error?.message ?? recovery.status}, ${JSON.stringify(recovery.output[4])})`,
+    );
+}
+const watcherClaim = process.argv[3];
+if (watcherClaim && external) {
+  const disconnected = once(process.stdin, "end");
+  process.stdin.resume();
+  process.stdout.write("ready\n");
+  await disconnected;
+  let owner: string;
   try {
-    symlinkSync("started", `${external}.claim`);
+    owner = readlinkSync(`${external}.claim`);
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") process.exit(0);
+    throw error;
+  }
+  if (owner !== watcherClaim || existsSync(`${path}.result`)) process.exit(0);
+  // The runner sends authorization only after both identity files exist.
+  if (existsSync(`${path}.group`)) {
+    const pid = Number(readFileSync(`${path}.supervisor`, "utf8"));
+    const group = Number(readFileSync(`${path}.group`, "utf8"));
+    const token = readFileSync(`${path}.owner`, "utf8");
+    if (![pid, group].every((n) => Number.isSafeInteger(n) && n > 1) || !/^[a-f0-9-]{36}$/.test(token))
+      throw new Error("Invalid alignment owner");
+    const deadline = Date.now() + 15000;
+    for (;;) {
+      const snapshot = spawnSync("/bin/ps", ["-p", String(pid), "-o", "stat="], { encoding: "utf8", timeout: 1000 });
+      if (
+        !snapshot.error &&
+        !snapshot.stderr &&
+        (snapshot.status === 1 || (snapshot.status === 0 && snapshot.stdout.trim().startsWith("Z")))
+      )
+        break;
+      if (Date.now() >= deadline) throw new Error("Cannot prove alignment supervisor exited after runner loss");
+      await delay(100);
+    }
+    recover(token, group);
+  }
+  appendFileSync(
+    `${path}.history`,
+    `${JSON.stringify({ ...launch.identity, kind: "failed", at: new Date().toISOString() })}\n`,
+    { mode: 0o600 },
+  );
+  publish(null, "");
+  process.exit(0);
+}
+if (external) {
+  const claim = `started:${randomUUID()}`;
+  const diagnostic = openSync(`${path}.watcher.log`, "a", 0o600);
+  const watcher = spawn(process.execPath, [script, path, claim], {
+    detached: true,
+    stdio: ["pipe", "pipe", diagnostic],
+  });
+  closeSync(diagnostic);
+  if (!watcher.stdin || !watcher.stdout) throw new Error("Missing alignment recovery watcher pipes");
+  watcher.stdin.on("error", () => {});
+  const [ready] = await once(watcher.stdout, "data");
+  if (String(ready) !== "ready\n") throw new Error("Alignment recovery watcher is unavailable");
+  watcher.stdout.destroy();
+  if ("unref" in watcher.stdin && typeof watcher.stdin.unref === "function") watcher.stdin.unref();
+  watcher.unref();
+  try {
+    symlinkSync(claim, `${external}.claim`);
   } catch (error) {
     if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error;
     if (readlinkSync(`${external}.claim`) === "aborted") unlinkSync(launch.material);
@@ -32,12 +135,6 @@ if (external) {
   }
 }
 closeSync(openSync(`${path}.started`, "wx", 0o600));
-const publish = (status: number | null, transcript: string) => {
-  writeFileSync(`${path}.tmp`, JSON.stringify({ status, transcript, hungUp }), { mode: 0o600, flag: "wx" });
-  // Both observers see completion at the result rename, even if this process dies immediately afterward.
-  if (external) symlinkSync(`${path}.result`, `${external}.done`);
-  renameSync(`${path}.tmp`, `${path}.result`);
-};
 const stopPath = `${external ?? path}.stop`;
 if (existsSync(stopPath)) {
   unlinkSync(launch.material);
@@ -47,7 +144,6 @@ if (existsSync(stopPath)) {
   unlinkSync(launch.material);
   const token = randomUUID();
   writeFileSync(`${path}.owner`, token, { mode: 0o600, flag: "wx" });
-  const supervisorScript = fileURLToPath(new URL("./alignment-supervisor.ts", import.meta.url));
   let supervisorPid: number | undefined;
   let group: number | undefined;
   const child = spawn(
@@ -143,25 +239,7 @@ if (existsSync(stopPath)) {
       }
       if (group === undefined) throw new Error("Missing original alignment process group");
     }
-    const recovery = spawnSync(
-      launch.launcher,
-      [
-        launch.args[0],
-        process.execPath,
-        supervisorScript,
-        token,
-        "--recover",
-        String(group ?? 0),
-        ...launch.args.slice(1),
-      ],
-      {
-        stdio: ["ignore", "ignore", "inherit", "ignore", "pipe"],
-        encoding: "utf8",
-        timeout: 15000,
-      },
-    );
-    if (recovery.error || recovery.status !== 1 || recovery.output[4]?.trim() !== '{"status":1}')
-      throw new Error("Missing restricted supervisor recovery confirmation");
+    recover(token, group);
     appendFileSync(
       `${path}.history`,
       `${JSON.stringify({ ...launch.identity, kind: "failed", at: new Date().toISOString() })}\n`,

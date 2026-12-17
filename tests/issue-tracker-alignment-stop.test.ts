@@ -7,10 +7,8 @@ import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 
 const launcher = process.env.ISSUE_TRACKER_TEST_LAUNCHER;
-test(
-  "installed launcher recovers after the restricted supervisor is killed",
-  { skip: !launcher, timeout: 8000 },
-  async () => {
+for (const killed of ["supervisor", "runner"] as const)
+  test(`installed launcher recovers after the ${killed} is killed`, { skip: !launcher, timeout: 8000 }, async () => {
     if (!launcher) return;
     const dir = mkdtempSync("/private/tmp/alignment-stop-");
     const launch = join(dir, "launch");
@@ -49,7 +47,8 @@ test(
       assert.ok(unrelated > 1);
       const supervisor = Number(/supervisor:(\d+)/.exec(output)?.[1]);
       assert.ok(supervisor > 1);
-      assert.equal(spawnSync(launcher, ["alignment", "/bin/kill", "-KILL", String(supervisor)]).status, 0);
+      if (killed === "runner") assert.ok(runner.kill("SIGKILL"));
+      else assert.equal(spawnSync(launcher, ["alignment", "/bin/kill", "-KILL", String(supervisor)]).status, 0);
       for (let i = 0; i < 100 && !existsSync(`${external}.done`); i++) await delay(25);
       assert.ok(existsSync(`${external}.done`));
       assert.equal(readlinkSync(`${external}.done`), `${launch}.result`);
@@ -70,8 +69,7 @@ test(
       runner.kill();
       rmSync(dir, { recursive: true, force: true });
     }
-  },
-);
+  });
 
 test("supervisor death before authorization leaves no launched Pi", { skip: !launcher, timeout: 8000 }, async () => {
   if (!launcher) return;
