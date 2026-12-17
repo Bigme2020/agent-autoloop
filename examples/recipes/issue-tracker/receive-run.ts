@@ -3265,7 +3265,7 @@ try {
         ];
         if (!existsSync(launchPath)) {
           const external = process.env.AGENT_AUTOLOOP_EXTERNAL;
-          if (external) writeFileSync(external, "", { mode: 0o600, flag: "wx" });
+          if (external) writeFileSync(external, "claim-v1", { mode: 0o600, flag: "wx" });
           const stagedMaterial = `${launchPath}.materials`;
           writeFileSync(stagedMaterial, readFileSync(materialPath), { mode: 0o600 });
           writeFileSync(

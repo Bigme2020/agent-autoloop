@@ -454,6 +454,7 @@ export function createWorker({
   function externalStillRunning(external: string) {
     if (!existsSync(external) || existsSync(`${external}.done`)) return false;
     try {
+      if (readFileSync(external, "utf8") !== "claim-v1") return true;
       symlinkSync("aborted", `${external}.claim`);
       return false;
     } catch (error) {
