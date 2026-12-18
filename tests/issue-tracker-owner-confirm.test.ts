@@ -205,7 +205,7 @@ for (const scenario of ["answer", "stop", "long", "full", "changed"])
       const reference = `issue-tracker-dispatch:${"c".repeat(64)}`;
       const about =
         scenario === "full" || scenario === "changed" ? `${reference}\nissue-route:${routeId}` : "unique owner card";
-      const agreement = { text: "完整约定".repeat(1100) };
+      const agreement = { text: `${"完整约定".repeat(1100)}�` };
       const agreementHash = createHash("sha256").update(JSON.stringify(agreement)).digest("hex");
       mkdirSync(join(privateDir, "agreement-routes"));
       mkdirSync(join(privateDir, "agreements"));
@@ -273,7 +273,8 @@ for (const scenario of ["answer", "stop", "long", "full", "changed"])
       const card = state.cards.find((entry: { title: string }) => entry.title === "Review");
       assert.ok(card, "pre-review input must not decide the card");
       if (scenario === "stop") writeFileSync(stopMarker, "stopped");
-      if (scenario === "changed") writeFileSync(display, "changed");
+      if (scenario === "changed")
+        writeFileSync(display, Buffer.concat([Buffer.from(agreement.text.slice(0, -1)), Buffer.from([0xff, 10])]));
       child.stdin.write("go\n");
       const [status] = await once(child, "close");
       assert.equal(status, 0);

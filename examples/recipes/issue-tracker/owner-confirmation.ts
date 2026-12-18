@@ -133,7 +133,7 @@ export function ownerAgreementText(state: string, item: string, about: string, c
     if (
       cardText !==
         `请在接单机上读完整份约定，再回答本卡。\n完整约定文件：${base}.txt\n查看命令：less -- ${quote(`${base}.txt`)}` ||
-      readFileSync(`${base}.txt`, "utf8") !== `${text}\n` ||
+      !readFileSync(`${base}.txt`).equals(Buffer.from(`${text}\n`, "utf8")) ||
       /[^\P{C}\n]/u.test(text)
     )
       return;
