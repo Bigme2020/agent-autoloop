@@ -17,7 +17,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { setup } from "./helpers.ts";
 
 const home = setup("worker");
@@ -355,17 +355,41 @@ test("cancellation waits for a child ignoring SIGTERM, including after worker re
   }
 });
 
-test("a run over its time is stopped and comes back failed", async () => {
+test("a run over its time is stopped and comes back failed", async (t) => {
   const hub = fakeHub();
   let clock = Date.now();
-  hub.jobs.push(job({ command: ["/bin/sh", "-c", "sleep 30"], timeout: 5 }));
+  const ready = join(folder, "timeout-ready");
+  const given = job({ command: ["/bin/sh", "-c", `touch "${ready}"; sleep 30`], timeout: 5 });
+  hub.jobs.push(given);
   const w = worker(hub, { now: () => clock });
-  await w.tick();
+  cleanUpRun(t, w, given.run);
+  await until(w, () => existsSync(ready));
   clock += 6 * 60_000;
-  await until(w, () => hub.results.length === 1);
-  assert.equal(hub.results[0].outcome, "failed");
-  assert.match(hub.results[0].error, /超过 5 分钟/);
+  await until(w, () => w.entries().some((entry) => entry.run === given.run && entry.stopping !== undefined));
+  clock += 11_000;
+  const result = await resultFor(w, hub, given.run);
+  assert.equal(result.outcome, "failed");
+  assert.match(result.error, /超过 5 分钟/);
 });
+
+function cleanUpRun(t: TestContext, w: ReturnType<typeof worker>, run: number) {
+  t.after(() => {
+    const entry = w.entries().find((entry) => entry.run === run);
+    if (!entry) return;
+    try {
+      if (entry.pid !== undefined) process.kill(-entry.pid, "SIGKILL");
+    } catch (error) {
+      if (!(error instanceof Error) || !("code" in error) || error.code !== "ESRCH") throw error;
+    } finally {
+      rmSync(entry.dir, { recursive: true, force: true });
+    }
+  });
+}
+
+async function resultFor(w: ReturnType<typeof worker>, hub: ReturnType<typeof fakeHub>, run: number) {
+  await until(w, () => hub.results.some((result) => result.run === run));
+  return hub.results.find((result) => result.run === run);
+}
 
 test("no more than capacity at once; a claim stays until its job has arrived", async () => {
   const hub = fakeHub();
@@ -416,34 +440,38 @@ test("a receipt that can't be read is asked for again in the same session, doing
   assert.deepEqual(hub.results[0].usage, { input: 2, output: 2 }, "both turns count; no turn reported a price");
 });
 
-test("timeout requests external stop after the receiver exits", async () => {
+test("timeout requests external stop after the receiver exits", async (t) => {
   const hub = fakeHub();
   let clock = Date.now();
-  hub.jobs.push(
-    job({
-      timeout: 1,
-      command: [
-        "/bin/sh",
-        "-c",
-        'printf claim-v1 > "$AGENT_AUTOLOOP_EXTERNAL"; ln -s started "$AGENT_AUTOLOOP_EXTERNAL.claim"',
-      ],
-    }),
-  );
+  const given = job({
+    timeout: 1,
+    command: [
+      "/bin/sh",
+      "-c",
+      'printf claim-v1 > "$AGENT_AUTOLOOP_EXTERNAL"; ln -s started "$AGENT_AUTOLOOP_EXTERNAL.claim"',
+    ],
+  });
+  hub.jobs.push(given);
   const w = worker(hub, { now: () => clock });
-  await until(w, () => w.entries().some((entry) => existsSync(join(entry.dir, `exit-${entry.turn}`))));
-  const [entry] = w.entries();
+  cleanUpRun(t, w, given.run);
+  const ownEntry = () => w.entries().find((entry) => entry.run === given.run);
+  await until(w, () => {
+    const entry = ownEntry();
+    return entry !== undefined && existsSync(join(entry.dir, `exit-${entry.turn}`));
+  });
+  const entry = ownEntry();
+  assert.ok(entry);
   const external = join(entry.dir, `external-${entry.turn}`);
   clock += 61_000;
   await w.tick();
   assert.ok(existsSync(`${external}.stop`));
-  assert.equal(hub.results.length, 0);
+  assert.ok(!hub.results.some((result) => result.run === given.run));
   writeFileSync(`${external}.done`, "");
-  await until(w, () => hub.results.length === 1);
-  assert.equal(hub.results[0].outcome, "failed");
+  assert.equal((await resultFor(w, hub, given.run)).outcome, "failed");
 });
 
 for (const failure of ["exit", "timeout", "unreadable", "empty", "failed-message"] as const) {
-  test(`a ${failure} receipt repair keeps the original completed business result`, async () => {
+  test(`a ${failure} receipt repair keeps the original completed business result`, async (t) => {
     const hub = fakeHub();
     let clock = Date.now();
     const wrong = said(
@@ -451,33 +479,38 @@ for (const failure of ["exit", "timeout", "unreadable", "empty", "failed-message
       `session=original\n业务已经完成\n${FENCE}agent-autoloop\n{ bad\n${FENCE}\n`,
     );
     const marker = join(folder, `business-${failure}`);
+    const ready = join(folder, "repair-timeout-ready");
     const repair =
       failure === "exit"
         ? "echo repair-failed >&2; exit 1"
         : failure === "timeout"
-          ? "sleep 30"
+          ? `touch "${ready}"; sleep 30`
           : failure === "empty"
             ? "true"
             : failure === "failed-message"
               ? "echo 没跑成：补回执失败"
               : `printf 'session=original\\n没跑成：补回执失败\\n${FENCE}agent-autoloop\\n{ bad\\n${FENCE}\\n'`;
-    hub.jobs.push(
-      job({
-        use: "scripted",
-        timeout: 1,
-        command: [`if [ -n "$1" ]; then ${repair}; else echo once >> "${marker}"; cat "${wrong}"; fi`],
-      }),
-    );
+    const given = job({
+      use: "scripted",
+      timeout: 1,
+      command: [`if [ -n "$1" ]; then ${repair}; else echo once >> "${marker}"; cat "${wrong}"; fi`],
+    });
+    hub.jobs.push(given);
     const w = worker(hub, { now: () => clock });
-    await until(w, () => w.entries().some((e) => e.repairs > 0));
-    if (failure === "timeout") clock += 61_000;
-    await until(w, () => hub.results.length === 1);
+    cleanUpRun(t, w, given.run);
+    if (failure === "timeout") {
+      await until(w, () => existsSync(ready));
+      clock += 61_000;
+      await until(w, () => w.entries().some((entry) => entry.run === given.run && entry.stopping !== undefined));
+      clock += 11_000;
+    }
+    const result = await resultFor(w, hub, given.run);
     assert.equal(readFileSync(marker, "utf8"), "once\n");
-    assert.equal(hub.results[0].outcome, "done");
-    assert.equal(hub.results[0].summary, "业务已经完成");
-    assert.match(hub.results[0].notice[0].text, /stdout-1\.log/);
+    assert.equal(result.outcome, "done");
+    assert.equal(result.summary, "业务已经完成");
+    assert.match(result.notice[0].text, /stdout-1\.log/);
     assert.equal(
-      hub.results[0].usage.input,
+      result.usage.input,
       failure === "unreadable" ? 3 : ["empty", "failed-message"].includes(failure) ? 2 : 1,
     );
   });
@@ -532,18 +565,20 @@ test("the session is told to the hub while it runs, with its link", async () => 
   assert.ok(hub.starts.some((s) => s.session === "s-9" && s.link === "app://s-9"));
 });
 
-test("a turn that is over but doesn't exit is ended after a while, and its answer counts", async () => {
+test("a turn that is over but doesn't exit is ended after a while, and its answer counts", async (t) => {
   const hub = fakeHub();
   let clock = Date.now();
-  hub.jobs.push(job({ use: "scripted", command: ["printf 'session=s-h\\nTURN-OVER\\n挂住之前说的\\n'; sleep 30"] }));
+  const given = job({ use: "scripted", command: ["printf 'session=s-h\\nTURN-OVER\\n挂住之前说的\\n'; sleep 30"] });
+  hub.jobs.push(given);
   const w = worker(hub, { now: () => clock });
+  cleanUpRun(t, w, given.run);
+  await until(w, () => w.entries().some((entry) => entry.run === given.run && entry.finishedAt !== undefined));
   await w.tick();
-  await until(w, () => Boolean(w.entries()[0]?.finishedAt));
-  await w.tick();
-  assert.equal(hub.results.length, 0, "it gets a while to exit by itself");
+  assert.ok(!hub.results.some((result) => result.run === given.run), "it gets a while to exit by itself");
   clock += 31_000;
-  await until(w, () => hub.results.length === 1);
-  assert.equal(hub.results[0].summary, "挂住之前说的");
+  await until(w, () => w.entries().some((entry) => entry.run === given.run && entry.stopping !== undefined));
+  clock += 11_000;
+  assert.equal((await resultFor(w, hub, given.run)).summary, "挂住之前说的");
 });
 
 test("the hub gone for ten minutes is told once, tried a few times if telling fails, and told again after it came back and went again", async () => {
