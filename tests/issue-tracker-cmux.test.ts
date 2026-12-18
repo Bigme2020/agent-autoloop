@@ -1,4 +1,4 @@
-// Failure modes: cmux creates a workspace but acknowledges it in plain text, retry steals focus or duplicates entries, reopening loses its Pi session, or a naturally exited B leaves a stale surface.
+// Failure modes: cmux creates a workspace but acknowledges it in plain text, retry steals focus or duplicates entries, reopening loses its Pi session, a naturally exited B leaves a stale surface, or an uncertain B creation is duplicated.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
@@ -6,6 +6,64 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { alignmentEntry, developmentEntry } from "../examples/recipes/issue-tracker/cmux.ts";
+
+test("an uncertain development creation is recovered without creating a second tab", () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-cmux-pending-"));
+  try {
+    const command = join(dir, "cmux"),
+      state = join(dir, "fake.json");
+    writeFileSync(state, JSON.stringify({ surfaces: ["a"], calls: [], failSpawn: true }));
+    writeFileSync(
+      command,
+      `#!${process.execPath}
+const fs=require('node:fs'); const p=${JSON.stringify(state)}; const s=JSON.parse(fs.readFileSync(p)); const a=process.argv.slice(2); s.calls.push(a); let out={};
+if(a.includes('list-windows')) out=[{id:'w'}];
+else if(a.includes('list-workspaces')) out={workspaces:[{id:'ws'}]};
+else if(a.includes('list-panes')) out={panes:[{id:'p'}]};
+else if(a.includes('list-pane-surfaces')) out={surfaces:s.surfaces.map(id=>({id}))};
+else if(a.includes('new-surface')) {s.surfaces.push('b'); s.text=a[a.indexOf('--command')+1]; if(s.failSpawn){s.failSpawn=false;fs.writeFileSync(p,JSON.stringify(s));process.exit(1)} out={surface_id:'b'}}
+else if(a.includes('read-screen')) out={text:a.includes('b')?(s.text.match(/agent-autoloop:[0-9a-f-]+/)||[])[0]:''};
+else if(a.includes('rename-tab') && s.failRename){s.failRename=false;fs.writeFileSync(p,JSON.stringify(s));process.exit(1)}
+fs.writeFileSync(p,JSON.stringify(s)); console.log(JSON.stringify(out));`,
+      { mode: 0o700 },
+    );
+    const entry = { window: "w", workspace: "ws", surface: "a", session: "a-session" };
+    const open = () => developmentEntry(command, dir, "ABC-1", entry, dir, "b-session", "reopen-b");
+    assert.throws(open);
+    const recovered = open();
+    assert.equal(recovered.surface, "b");
+    assert.equal(open().surface, "b");
+    assert.equal(
+      JSON.parse(readFileSync(state, "utf8")).calls.filter((a: string[]) => a.includes("new-surface")).length,
+      1,
+    );
+    writeFileSync(state, JSON.stringify({ surfaces: ["a"], calls: [], failRename: true }));
+    const renameRetry = () => developmentEntry(command, dir, "ABC-2", entry, dir, "b-session", "reopen-b");
+    assert.throws(renameRetry);
+    assert.equal(renameRetry().surface, "b");
+    const savedPath = join(dir, `${createHash("sha256").update("ABC-2").digest("hex")}.development.json`);
+    writeFileSync(`${savedPath}.pending`, readFileSync(savedPath));
+    assert.equal(renameRetry().surface, "b");
+    assert.throws(() => readFileSync(`${savedPath}.pending`), { code: "ENOENT" });
+    assert.equal(
+      JSON.parse(readFileSync(state, "utf8")).calls.filter((a: string[]) => a.includes("new-surface")).length,
+      1,
+    );
+    writeFileSync(state, JSON.stringify({ surfaces: ["a"], calls: [], failSpawn: true }));
+    const unknown = () => developmentEntry(command, dir, "ABC-3", entry, dir, "b-session", "reopen-b");
+    assert.throws(unknown);
+    const fake = JSON.parse(readFileSync(state, "utf8"));
+    fake.text = "";
+    writeFileSync(state, JSON.stringify(fake));
+    assert.throws(unknown, /creation pending/);
+    assert.equal(
+      JSON.parse(readFileSync(state, "utf8")).calls.filter((a: string[]) => a.includes("new-surface")).length,
+      1,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test("a closed development surface is replaced only after its original workspace is verified", () => {
   const dir = mkdtempSync(join(tmpdir(), "issue-cmux-resume-"));
@@ -89,7 +147,7 @@ test("background entry is reused and a closed workspace resumes the same session
       state = join(dir, "fake.json");
     writeFileSync(
       cmd,
-      `#!${process.execPath}\nimport fs from 'node:fs'; const p=process.env.FAKE_CMUX_STATE; const s=fs.existsSync(p)?JSON.parse(fs.readFileSync(p)): {workspaces:[],calls:[],count:0}; const a=process.argv.slice(2); s.calls.push(a); let out={}; if(a.includes('workspace-group')) out={group:{id:'group-1'}}; else if(a.includes('list-windows')) out=[{id:'window-1',key:true}]; else if(a.includes('list-workspaces')) {out={workspaces:s.publishDelay>0?s.workspaces.slice(0,-1):s.workspaces}; s.publishDelay--;} else if(a.includes('new-workspace')) {const id='workspace-'+(++s.count); s.workspaces.push({id,description:a[a.indexOf('--description')+1]}); s.publishDelay=7; out='OK workspace:'+s.count;} else if(a.includes('list-panes')) out={panes:[{id:'pane-1'},{id:'pane-2'}]}; else if(a.includes('list-pane-surfaces')) out={surfaces:s.closed?[{id:'unrelated',title:'other'}]:a[a.indexOf('--pane')+1]==='pane-1'?[{id:'other',title:'other'}]:[{id:'surface-1',title:'A · 需求对齐'}]}; else if(a.includes('new-surface')) out={surface_id:'replacement'}; else if(a.includes('read-screen')) out={text:a[a.indexOf('--surface')+1]==='other'?'resume-session':'unrelated'}; else if(a.includes('ping')) out={}; fs.writeFileSync(p,JSON.stringify(s)); console.log(typeof out==='string'?out:JSON.stringify(out));`,
+      `#!${process.execPath}\nimport fs from 'node:fs'; const p=process.env.FAKE_CMUX_STATE; const s=fs.existsSync(p)?JSON.parse(fs.readFileSync(p)): {workspaces:[],calls:[],count:0}; const a=process.argv.slice(2); s.calls.push(a); let out={}; if(a.includes('workspace-group')) out={group:{id:'group-1'}}; else if(a.includes('list-windows')) out=[{id:'window-1',key:true}]; else if(a.includes('list-workspaces')) {out={workspaces:s.publishDelay>0?s.workspaces.slice(0,-1):s.workspaces}; s.publishDelay--;} else if(a.includes('new-workspace')) {const id='workspace-'+(++s.count); s.workspaces.push({id,description:a[a.indexOf('--description')+1]}); s.publishDelay=7; out='OK workspace:'+s.count;} else if(a.includes('list-panes')) {if(!s.workspaces.some(w=>w.id===a[a.indexOf('--workspace')+1])) {fs.writeFileSync(p,JSON.stringify(s));process.exit(1)} out={panes:[{id:'pane-1'},{id:'pane-2'}]};} else if(a.includes('list-pane-surfaces')) out={surfaces:s.closed?(a[a.indexOf('--pane')+1]==='pane-1'?[{id:'unrelated',title:'other'}]:[]):a[a.indexOf('--pane')+1]==='pane-1'?[{id:'other',title:'other'}]:[{id:'surface-1',title:'A · 需求对齐'}]}; else if(a.includes('new-surface')) out={surface_id:'replacement'}; else if(a.includes('read-screen')) out={text:a[a.indexOf('--surface')+1]==='other'?'resume-session':'unrelated'}; else if(a.includes('ping')) out={}; fs.writeFileSync(p,JSON.stringify(s)); console.log(typeof out==='string'?out:JSON.stringify(out));`,
       { mode: 0o700 },
     );
     const before = process.env.FAKE_CMUX_STATE;
