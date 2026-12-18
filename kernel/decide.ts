@@ -356,6 +356,18 @@ function applyReceipt(draft: Draft, run: Row, result: Result) {
       card.created_at <= run.claimed_at &&
       (card.state === "open" ||
         (card.state === "decided" && card.decided_at >= run.claimed_at && !eventIds.includes(card.answer_event)));
+    const dispatched = [...new Set(ask.replaces ?? [])].filter((cardId) => {
+      const card = draft.view.get("cards", cardId);
+      if (!eligible(card) || card!.state !== "decided" || card!.answer_event === null) return false;
+      return rows(draft.view, "run_events", { event_id: card!.answer_event }).some((link) => {
+        const receiver = draft.view.get("runs", link.run_id);
+        return receiver && receiver.id !== id && (receiver.claimed_at !== null || receiver.attempts > 0);
+      });
+    });
+    if (dispatched.length) {
+      for (const card of dispatched) rejected.push({ card, reason: "回答已派出，不能替换" });
+      continue;
+    }
     let created = cardFromReceipt(draft, run, "ask", ask);
     const duplicate = draft.view.get("cards", created.card);
     if (

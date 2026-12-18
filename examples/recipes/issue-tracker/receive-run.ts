@@ -3290,7 +3290,7 @@ receiver: try {
           const asks = Array.isArray(receipt.ask)
             ? receipt.ask.map((ask: unknown, index: number) => {
                 if (!ask || typeof ask !== "object") throw new Error("Invalid development question");
-                const question = ask as Record<string, unknown>;
+                const { replaces: _replaces, ...question } = ask as Record<string, unknown>;
                 let screenshot:
                   { source: string; image: string; tree: string; head: string; nonce: string } | undefined;
                 if (selected.mode === "frontend" && question.key === "issue-screenshot") {
@@ -3740,7 +3740,7 @@ receiver: try {
             )
             .map((ask: unknown, index: number) => {
               if (!ask || typeof ask !== "object") throw new Error("Invalid alignment question");
-              const entry = ask as Record<string, unknown>;
+              const { replaces: _replaces, ...entry } = ask as Record<string, unknown>;
               if (entry.key === "issue-confirm") {
                 const text = entry.text;
                 if (

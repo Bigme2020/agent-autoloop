@@ -8779,6 +8779,13 @@ test("replacement final agreement closes only the bound old final card", async (
     writeFileSync(alignmentOutput, proposal("旧约定 19"));
     await send("replacement-old-19");
     const old = await chooseDesign(await waitCard("旧约定 19"));
+    writeFileSync(
+      alignmentOutput,
+      `待你处理：普通问题\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ title: "普通问题 19", text: "请选择", options: ["是", "否"], replaces: [old.id] }] })}\n\`\`\``,
+    );
+    await send("replacement-model-19");
+    await waitCard("普通问题 19");
+    assert.equal((await owner.state()).cards.find((card: { id: number }) => card.id === old.id)?.state, "open");
     await source.event({ id: "replacement-unrelated-19", type: "issue.ready", subject: "OTHER-19", summary: "ready" });
     const other = hub.claimNext("receiver", "replacement-unrelated-19", Date.now() + 5000);
     assert.ok(other);
