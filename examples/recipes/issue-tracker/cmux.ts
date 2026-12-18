@@ -288,10 +288,11 @@ export function developmentEntry(
       return list.map((value: unknown) => {
         const surface = object(value);
         if (typeof surface.id !== "string" || !surface.id) throw new Error("Invalid cmux surface");
-        return surface.id;
+        return { id: surface.id, type: surface.type };
       });
     });
-    if (new Set(surfaces).size !== surfaces.length) throw new Error("Duplicate cmux surface identity");
+    if (new Set(surfaces.map((surface) => surface.id)).size !== surfaces.length)
+      throw new Error("Duplicate cmux surface identity");
     return surfaces;
   };
   const workspaceExists = (workspace: string) => {
@@ -308,23 +309,31 @@ export function developmentEntry(
       if (typeof window.id !== "string") throw new Error("Invalid cmux window");
       const workspaces = call("list-workspaces", "--window", window.id).workspaces;
       if (!Array.isArray(workspaces)) throw new Error("Invalid cmux workspaces");
-      if (workspaces.some((value: unknown) => object(value).id === workspace)) exists = true;
+      for (const value of workspaces) {
+        const row = object(value);
+        if (typeof row.id !== "string" || !row.id) throw new Error("Invalid cmux workspace");
+        if (row.id === workspace) exists = true;
+      }
     }
     return exists;
   };
+  let absentSavedWorkspace = false;
   if (existsSync(path)) {
     const saved = object(JSON.parse(readFileSync(path, "utf8")));
     if (
       saved.session !== session ||
       typeof saved.window !== "string" ||
+      !saved.window ||
       typeof saved.workspace !== "string" ||
+      !saved.workspace ||
       typeof saved.surface !== "string" ||
       !saved.surface
     )
       throw new Error("Invalid development entry");
     const exists =
       (saved.window === entry.window && saved.workspace === entry.workspace) || workspaceExists(saved.workspace);
-    if (exists && inventory(saved.window, saved.workspace).includes(saved.surface)) {
+    absentSavedWorkspace = !exists;
+    if (exists && inventory(saved.window, saved.workspace).some((surface) => surface.id === saved.surface)) {
       if (saved.window !== entry.window || saved.workspace !== entry.workspace || saved.openCommand !== openCommand)
         throw new Error("Cannot identify development surface safely");
       if (existsSync(pendingPath)) {
@@ -346,6 +355,9 @@ export function developmentEntry(
       }
       return { window: saved.window, workspace: saved.workspace, surface: saved.surface, session };
     }
+  }
+  if (existsSync(pendingPath)) {
+    if (absentSavedWorkspace && readFileSync(pendingPath, "utf8") === "creating") rmSync(pendingPath);
   }
   if (existsSync(pendingPath)) {
     try {
@@ -382,9 +394,9 @@ export function developmentEntry(
     if (typeof pending.surface === "string") surface = pending.surface;
     else {
       const candidates = inventory(entry.window, entry.workspace).filter(
-        (id) => !(pending.before as string[]).includes(id),
+        (surface) => !(pending.before as string[]).includes(surface.id) && surface.type !== "browser",
       );
-      const matches = candidates.filter((id) => {
+      const matches = candidates.filter(({ id }) => {
         try {
           const text = call(
             "read-screen",
@@ -403,10 +415,10 @@ export function developmentEntry(
         }
       });
       if (matches.length !== 1) throw new Error(`Development surface creation pending: ${pendingPath}`);
-      surface = matches[0];
+      surface = matches[0].id;
     }
   } else {
-    const before = inventory(entry.window, entry.workspace);
+    const before = inventory(entry.window, entry.workspace).map((surface) => surface.id);
     const pending = {
       window: entry.window,
       workspace: entry.workspace,
