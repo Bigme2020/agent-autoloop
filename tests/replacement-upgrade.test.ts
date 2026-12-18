@@ -14,6 +14,47 @@ const env = { secret: "secret", publicUrl: "https://hub.test" };
 const rules = parseRules(readFileSync(new URL("./rules.fixture.json", import.meta.url), "utf8"), 0, "UTC");
 const ask = { title: "问题", text: "内容", options: ["是", "否"] };
 
+for (const mode of ["old-claim", "fresh-claim", "ordinary-receipt"] as const)
+  test(`${mode} handles cards and claims without ordering sequences`, () => {
+    let view = empty();
+    let now = 1000;
+    let legacy = true;
+    const act = (type: string, ...args: unknown[]) => {
+      const result = decide(view, { type, args }, now++, env);
+      const recorded = structuredClone(result.facts);
+      if (legacy)
+        for (const fact of recorded)
+          for (const change of fact.changes) {
+            if (change.row && change.table === "runs") delete change.row.claimed_seq;
+            if (change.row && change.table === "cards") {
+              delete change.row.created_seq;
+              delete change.row.decided_seq;
+            }
+          }
+      view = evolve(view, recorded);
+      return result.value;
+    };
+    act("rules", rules);
+    act("ingest", "app", { id: "first", type: "feedback.new", subject: "a" });
+    const first = act("claimNext", "w1", "first");
+    act("finish", first.run, first.token, { outcome: "done", ask: [ask] });
+    const old = rows(view, "cards")[0].id;
+    act("ingest", "app", { id: "publisher", type: "feedback.new", subject: "a" });
+    if (mode === "fresh-claim") legacy = false;
+    const publisher = act("claimNext", "w1", "publisher");
+    legacy = false;
+    const receipt = mode === "ordinary-receipt" ? ask : { ...ask, title: "新问题", replaces: [old] };
+    const result = act("finish", publisher.run, publisher.token, { outcome: "done", ask: [receipt] });
+    if (mode === "old-claim") {
+      assert.deepEqual(result.rejected, [{ card: old, reason: "无法确认卡片先后顺序，不能替换" }]);
+      assert.equal(rows(view, "cards").length, 1);
+    } else {
+      assert.deepEqual(result.rejected, []);
+      assert.equal(view.get("cards", old)!.state, mode === "fresh-claim" ? "closed" : "open");
+    }
+    view.close();
+  });
+
 test("old claims cannot publish replacements when historical dispatch is unknown", () => {
   const directory = mkdtempSync(join(tmpdir(), "replacement-upgrade-"));
   let db = new DatabaseSync(join(directory, "hub.db"));

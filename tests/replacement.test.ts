@@ -8,6 +8,88 @@ import { parseRules } from "../protocol/rules.ts";
 
 const env = { secret: "secret", publicUrl: "https://hub.test" };
 const rules = parseRules(readFileSync(new URL("./rules.fixture.json", import.meta.url), "utf8"), 0, "UTC");
+test("an answer committed before a same-millisecond claim is not concurrent", () => {
+  let view = empty();
+  let now = 10000;
+  const act = (type: string, ...args: unknown[]) => {
+    const result = decide(view, { type, args }, now, env);
+    view = evolve(view, result.facts);
+    return result.value;
+  };
+  const ask = { title: "问题", text: "内容", options: ["是", "否"] };
+  act("rules", rules);
+  act("ingest", "app", { id: "a", type: "feedback.new", subject: "a" });
+  const first = act("claimNext", "w1", "first");
+  act("finish", first.run, first.token, { outcome: "done", ask: [ask] });
+  const old = rows(view, "cards")[0].id;
+  act("answer", old, { choice: 0 });
+  act("claimNext", "w1", "answer");
+  now += 302_000;
+  act("heartbeat", "w1", []);
+  act("sweep");
+  now = 10000;
+  act("ingest", "app", { id: "next", type: "feedback.new", subject: "a" });
+  const publisher = act("claimNext", "w1", "publisher");
+  const result = act("finish", publisher.run, publisher.token, { outcome: "done", ask: [{ ...ask, replaces: [old] }] });
+  assert.deepEqual(result.rejected, [{ card: old, reason: "不在本轮核对范围" }]);
+  assert.equal(rows(view, "cards").filter((card) => card.kind === "ask").length, 2);
+  view.close();
+});
+
+test("a card created after the claim is out of scope even when the clock goes backwards", () => {
+  let view = empty();
+  let now = 10000;
+  const act = (type: string, ...args: unknown[]) => {
+    const result = decide(view, { type, args }, now, env);
+    view = evolve(view, result.facts);
+    return result.value;
+  };
+  const ask = { title: "问题", text: "内容", options: ["是", "否"] };
+  act("rules", rules);
+  act("ingest", "app", { id: "publisher", type: "feedback.new", subject: "a" });
+  const publisher = act("claimNext", "w1", "publisher");
+  now += 302_000;
+  act("heartbeat", "w1", []);
+  act("sweep");
+  now = 9000;
+  act("ingest", "app", { id: "later", type: "feedback.new", subject: "a" });
+  const later = act("claimNext", "w1", "later");
+  act("finish", later.run, later.token, { outcome: "done", ask: [ask] });
+  const card = rows(view, "cards").find((item) => item.kind === "ask")!.id;
+  const result = act("finish", publisher.run, publisher.token, {
+    outcome: "done",
+    ask: [{ ...ask, title: "替代问题", replaces: [card] }],
+  });
+  assert.deepEqual(result.rejected, [{ card, reason: "不在本轮核对范围" }]);
+  assert.equal(view.get("cards", card)!.state, "open");
+  view.close();
+});
+
+test("a backwards clock does not hide an answer committed after the publisher claim", () => {
+  let view = empty();
+  let now = 10000;
+  const act = (type: string, ...args: unknown[]) => {
+    const result = decide(view, { type, args }, now, env);
+    view = evolve(view, result.facts);
+    return result.value;
+  };
+  const ask = { title: "问题", text: "内容", options: ["是", "否"] };
+  act("rules", rules);
+  act("ingest", "app", { id: "a", type: "feedback.new", subject: "a" });
+  const first = act("claimNext", "w1", "first");
+  act("finish", first.run, first.token, { outcome: "done", ask: [ask] });
+  const old = rows(view, "cards")[0].id;
+  act("ingest", "app", { id: "next", type: "feedback.new", subject: "a" });
+  now = 20000;
+  const publisher = act("claimNext", "w1", "publisher");
+  now = 15000;
+  act("answer", old, { choice: 0 });
+  const result = act("finish", publisher.run, publisher.token, { outcome: "done", ask: [{ ...ask, replaces: [old] }] });
+  assert.deepEqual(result.rejected, []);
+  assert.ok(view.get("cards", old)!.superseded_by);
+  view.close();
+});
+
 test("published replacement records a concurrent answer and rejects another lane", () => {
   let view = empty();
   let now = 1000;

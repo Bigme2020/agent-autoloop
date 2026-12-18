@@ -125,7 +125,13 @@ function createCard(draft: Draft, spec: Row) {
     fyi: fyi ? 1 : 0,
     quiet: quiet ? 1 : 0,
   };
-  const card = add(draft, "cards", { ...fields, ...stored, state: fyi ? "closed" : "open", created_at: draft.at });
+  const card = add(draft, "cards", {
+    ...fields,
+    ...stored,
+    state: fyi ? "closed" : "open",
+    created_at: draft.at,
+    created_seq: draft.seq,
+  });
   return { card: card.id, duplicate: false };
 }
 
@@ -261,7 +267,7 @@ function claimNext(draft: Draft, worker: string, claim: string) {
     seen_at: draft.at,
     rules_version,
     ...since,
-    ...(!held ? { answer_dispatch_tracking: 1 } : {}),
+    ...(!held ? { answer_dispatch_tracking: 1, claimed_seq: draft.seq } : {}),
   };
   put(draft, "runs", run.id, { ...claiming, ...nulls("last_issued", "last_result", "last_answer") });
   const eventIds = eventsOf(draft.view, run.id).map((event) => event.id);
@@ -357,16 +363,18 @@ function applyReceipt(draft: Draft, run: Row, result: Result) {
     else rejected.push({ card: item.card, reason: "不在本轮核对范围" });
   }
   for (const ask of result.ask ?? []) {
-    const inScope = (card: Row | undefined) =>
+    const sameLane = (card: Row | undefined) =>
       card &&
       card.kind === "ask" &&
       card.rule === run.rule &&
       card.lane === run.lane &&
       card.grp === run.grp &&
       card.source === sourceOf(draft.view, id) &&
-      card.source !== null &&
-      card.created_at <= run.claimed_at;
-    const concurrentAnswer = (card: Row) => card.decided_at >= run.claimed_at && !eventIds.includes(card.answer_event);
+      card.source !== null;
+    const inScope = (card: Row | undefined) =>
+      sameLane(card) && run.claimed_seq !== undefined && (card!.created_seq ?? 0) < run.claimed_seq;
+    const concurrentAnswer = (card: Row) =>
+      card.decided_seq !== undefined && card.decided_seq > run.claimed_seq && !eventIds.includes(card.answer_event);
     const eligible = (card: Row | undefined) =>
       inScope(card) && (card!.state === "open" || (card!.state === "decided" && concurrentAnswer(card!)));
     const dispatched = [...new Set(ask.replaces ?? [])].filter((cardId) => {
@@ -394,6 +402,14 @@ function applyReceipt(draft: Draft, run: Row, result: Result) {
     });
     if (uncertain.length) {
       for (const card of uncertain) rejected.push({ card, reason: "无法确认回答是否已派出，不能替换" });
+      continue;
+    }
+    const ambiguous = [...new Set(ask.replaces ?? [])].filter((cardId) => {
+      const card = draft.view.get("cards", cardId);
+      return sameLane(card) && run.claimed_seq === undefined;
+    });
+    if (ambiguous.length) {
+      for (const card of ambiguous) rejected.push({ card, reason: "无法确认卡片先后顺序，不能替换" });
       continue;
     }
     let created = cardFromReceipt(draft, run, "ask", ask);
@@ -492,7 +508,13 @@ function answer(draft: Draft, id: number, given: Row) {
   const { lane: subject, title: summary, hops = 0 } = card;
   const event = { id: `card:${id}`, type: "card.answered", subject, summary, hops };
   const eventId = recordEvent(draft, card.source ?? SCHEDULE, event, rule ? [rule.name] : []);
-  const decision = { choice: given.choice ?? null, answer: text, by: given.by ?? null, decided_at: draft.at };
+  const decision = {
+    choice: given.choice ?? null,
+    answer: text,
+    by: given.by ?? null,
+    decided_at: draft.at,
+    decided_seq: draft.seq,
+  };
   put(draft, "cards", id, { state: "decided", ...decision, answer_event: eventId, version: card.version + 1 });
   if (rule) enqueue(draft, rule, eventId, card.lane, card.agent === rule.to ? card.session : null);
   return { changed: true, state: "decided" };
