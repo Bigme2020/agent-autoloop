@@ -2,7 +2,7 @@ import { existsSync, linkSync, lstatSync, readFileSync, realpathSync, rmSync, wr
 import { spawnSync } from "node:child_process";
 import { dirname, isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline";
-import { HubError, hubClient } from "../../../protocol/client.ts";
+import { HubError } from "../../../protocol/client.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -109,7 +109,45 @@ export function publishOwnerCard(
   }
 }
 
-export async function confirmOwnerCard(target: { run: number; about: string }, stopped: () => boolean) {
+export function ownerAgreementText(state: string, item: string, about: string, cardText: string): string | undefined {
+  try {
+    if (!ownerCardCurrent(state, item, about)) return;
+    const match = /\nissue-route:([a-f0-9]{64})$/.exec(about);
+    if (!match) return;
+    const route = JSON.parse(readFileSync(join(state, "agreement-routes", `${match[1]}.json`), "utf8"));
+    const digest = createHash("sha256").update(item).digest("hex");
+    const base = join(state, "agreements", `${digest}.${route.hash}`);
+    const agreement = JSON.parse(readFileSync(`${base}.json`, "utf8"));
+    if (
+      createHash("sha256").update(JSON.stringify(agreement)).digest("hex") !== route.hash ||
+      typeof agreement.text !== "string"
+    )
+      return;
+    if (
+      agreement.design &&
+      (typeof agreement.design.reference !== "string" || typeof agreement.design.revision !== "string")
+    )
+      return;
+    const text = `${agreement.text}${agreement.design ? `\n设计资料：${agreement.design.reference}\n设计版本：${agreement.design.revision}` : ""}`;
+    const quote = (value: string) => `'${value.replace(/'/g, "'\\''")}'`;
+    if (
+      cardText !==
+        `请在接单机上读完整份约定，再回答本卡。\n完整约定文件：${base}.txt\n查看命令：less -- ${quote(`${base}.txt`)}` ||
+      readFileSync(`${base}.txt`, "utf8") !== `${text}\n` ||
+      /[^\P{C}\n]/u.test(text)
+    )
+      return;
+    return text;
+  } catch {
+    return;
+  }
+}
+
+export async function confirmOwnerCard(
+  target: { run: number; about: string },
+  stopped: () => boolean,
+  fullText?: (cardText: string) => string | undefined,
+) {
   const configPath = process.env.ISSUE_TRACKER_OWNER_CONFIRM_CONFIG;
   if (!configPath || !process.stdin.isTTY || !process.stdout.isTTY || !process.getuid) return;
   const uid = process.getuid();
@@ -128,6 +166,7 @@ export async function confirmOwnerCard(target: { run: number; about: string }, s
     }
     return readFileSync(path, "utf8");
   };
+  if (process.env.NODE_TLS_REJECT_UNAUTHORIZED === "0") throw new Error("Unsafe TLS configuration");
   const config = JSON.parse(privateFile(configPath));
   const url = new URL(config.hubUrl);
   if (url.protocol !== "https:" || url.username || url.password || url.href !== `${url.origin}/`)
@@ -135,7 +174,21 @@ export async function confirmOwnerCard(target: { run: number; about: string }, s
   if (typeof config.ownerKeyFile !== "string") throw new Error("Missing owner key");
   const key = privateFile(config.ownerKeyFile).trim();
   if (!key) throw new Error("Missing owner key");
-  const owner = hubClient(url.origin, key);
+  const call = async (path: string, body?: unknown) => {
+    const response = await fetch(`${url.origin}${path}`, {
+      method: body === undefined ? "GET" : "POST",
+      headers: { authorization: `Bearer ${key}`, ...(body !== undefined && { "content-type": "application/json" }) },
+      ...(body !== undefined && { body: JSON.stringify(body) }),
+      redirect: "error",
+      signal: AbortSignal.timeout(30_000),
+    });
+    if (!response.ok) throw new HubError(response.status, `Hub returned ${response.status}`);
+    return response.json();
+  };
+  const owner = {
+    why: (run: number) => call(`/v1/runs/${run}/why`),
+    answer: (id: number, body: { choice: number }) => call(`/v1/cards/${id}/answer`, body),
+  };
   const deadline = Date.now() + 15 * 60_000;
   const current = async () => {
     let facts;
@@ -165,7 +218,10 @@ export async function confirmOwnerCard(target: { run: number; about: string }, s
     await delay(200);
   }
   if (!card || card.state !== "open" || typeof card.id !== "number" || typeof card.text !== "string") return;
-  if (card.text.startsWith("请在接单机上读完整份约定，再回答本卡。\n完整约定文件：")) {
+  const displayText = card.text.startsWith("请在接单机上读完整份约定，再回答本卡。\n完整约定文件：")
+    ? fullText?.(card.text)
+    : card.text;
+  if (displayText === undefined) {
     process.stdout.write("完整约定需要另行查看，请使用需求确认卡。\n");
     return;
   }
@@ -179,7 +235,7 @@ export async function confirmOwnerCard(target: { run: number; about: string }, s
     return;
   const safe = (text: string) => text.replace(/\p{C}/gu, (char) => (char === "\n" ? char : ""));
   await new Promise<void>((resolve, reject) => {
-    process.stdout.write(`\n${safe(String(card?.title ?? ""))}\n${safe(String(card?.text))}\n`, (error) =>
+    process.stdout.write(`\n${safe(String(card?.title ?? ""))}\n${safe(displayText)}\n`, (error) =>
       error ? reject(error) : resolve(),
     );
   });
@@ -218,7 +274,8 @@ export async function confirmOwnerCard(target: { run: number; about: string }, s
         latest.version !== card.version ||
         latest.title !== card.title ||
         latest.text !== card.text ||
-        latest.options !== card.options
+        latest.options !== card.options ||
+        (displayText !== card.text && fullText?.(card.text) !== displayText)
       )
         return;
       await owner.answer(card.id, { choice: 0 });

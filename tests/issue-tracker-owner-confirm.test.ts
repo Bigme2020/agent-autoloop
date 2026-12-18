@@ -1,7 +1,8 @@
-// Failure modes: a queued terminal command confirms before review, or a different run/card is answered.
+// Failure modes: a queued terminal command confirms before review, a different run/card is answered, or TLS settings or redirects expose owner credentials.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { once } from "node:events";
 import { test } from "node:test";
@@ -24,55 +25,110 @@ writeFileSync(
 );
 process.env.AGENT_AUTOLOOP_RULES = rules;
 
-test("owner credentials are never sent to an unverified HTTP endpoint", { timeout: 10_000 }, async (t) => {
-  let requests = 0;
-  const server = createServer((_request, response) => {
-    requests++;
-    response.writeHead(500).end();
+for (const scenario of ["http", "unsafe-tls", "untrusted", "redirect"])
+  test(`owner credentials are protected from ${scenario}`, { timeout: 10_000 }, async (t) => {
+    let requests = 0;
+    const server = createServer((_request, response) => {
+      requests++;
+      response.writeHead(500).end();
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    const dir = mkdtempSync(join(process.cwd(), ".owner-confirm-test-"));
+    t.after(() => {
+      server.closeAllConnections();
+      server.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+    const cert = join(dir, "cert.pem");
+    const certKey = join(dir, "cert-key.pem");
+    assert.equal(
+      spawnSync(
+        "/usr/bin/openssl",
+        [
+          "req",
+          "-x509",
+          "-newkey",
+          "rsa:2048",
+          "-nodes",
+          "-keyout",
+          certKey,
+          "-out",
+          cert,
+          "-days",
+          "1",
+          "-subj",
+          "/CN=localhost",
+          "-addext",
+          "subjectAltName=IP:127.0.0.1",
+        ],
+        { stdio: "ignore" },
+      ).status,
+      0,
+    );
+    let httpsRequests = 0;
+    const secure = createHttpsServer({ key: readFileSync(certKey), cert: readFileSync(cert) }, (_request, response) => {
+      httpsRequests++;
+      response.writeHead(302, { location: `http://127.0.0.1:${address.port}/redirected` }).end();
+    });
+    secure.listen(0, "127.0.0.1");
+    await once(secure, "listening");
+    t.after(() => {
+      secure.closeAllConnections();
+      secure.close();
+    });
+    const secureAddress = secure.address();
+    assert.ok(secureAddress && typeof secureAddress !== "string");
+    const keyPath = join(dir, "key");
+    const configPath = join(dir, "config.json");
+    writeFileSync(keyPath, "synthetic-test-key", { mode: 0o600 });
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        hubUrl: scenario === "http" ? `http://127.0.0.1:${address.port}` : `https://127.0.0.1:${secureAddress.port}`,
+        ownerKeyFile: keyPath,
+      }),
+      {
+        mode: 0o600,
+      },
+    );
+    const entry = new URL("../examples/recipes/issue-tracker/owner-confirmation.ts", import.meta.url).href;
+    const runner = join(dir, "runner.mjs");
+    writeFileSync(
+      runner,
+      `import {confirmOwnerCard} from ${JSON.stringify(entry)}; await confirmOwnerCard({run:1,about:"test"},()=>false).catch(()=>{});`,
+    );
+    const driver = join(dir, "driver.py");
+    writeFileSync(
+      driver,
+      `import os,pty,sys,fcntl,termios\nm,s=pty.openpty()\npid=os.fork()\nif pid==0:\n os.setsid(); fcntl.ioctl(s,termios.TIOCSCTTY,0); os.dup2(s,0); os.dup2(s,1); os.dup2(s,2); os.close(m); os.close(s); os.execv(sys.argv[1],[sys.argv[1],sys.argv[2]])\nos.close(s)\nwhile True:\n try:\n  if not os.read(m,4096): break\n except OSError: break\n_,status=os.waitpid(pid,0); sys.exit(os.waitstatus_to_exitcode(status))\n`,
+    );
+    const child = spawn("/usr/bin/python3", [driver, process.execPath, runner], {
+      env: {
+        ...process.env,
+        ISSUE_TRACKER_OWNER_CONFIRM_CONFIG: configPath,
+        NODE_TLS_REJECT_UNAUTHORIZED: scenario === "unsafe-tls" ? "0" : "1",
+        NODE_EXTRA_CA_CERTS: scenario === "redirect" ? cert : "",
+      },
+      stdio: ["ignore", "ignore", "ignore"],
+    });
+    t.after(() => child.kill("SIGKILL"));
+    await once(child, "close");
+    assert.equal(requests, 0);
+    assert.equal(httpsRequests, scenario === "redirect" ? 1 : 0);
   });
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const address = server.address();
-  assert.ok(address && typeof address !== "string");
-  const dir = mkdtempSync(join(process.cwd(), ".owner-confirm-test-"));
-  t.after(() => {
-    server.closeAllConnections();
-    server.close();
-    rmSync(dir, { recursive: true, force: true });
-  });
-  const keyPath = join(dir, "key");
-  const configPath = join(dir, "config.json");
-  writeFileSync(keyPath, "secret", { mode: 0o600 });
-  writeFileSync(configPath, JSON.stringify({ hubUrl: `http://127.0.0.1:${address.port}`, ownerKeyFile: keyPath }), {
-    mode: 0o600,
-  });
-  const entry = new URL("../examples/recipes/issue-tracker/owner-confirmation.ts", import.meta.url).href;
-  const runner = join(dir, "runner.mjs");
-  writeFileSync(
-    runner,
-    `import {confirmOwnerCard} from ${JSON.stringify(entry)}; await confirmOwnerCard({run:1,about:"test"},()=>false).catch(()=>{});`,
-  );
-  const driver = join(dir, "driver.py");
-  writeFileSync(
-    driver,
-    `import os,pty,sys,fcntl,termios\nm,s=pty.openpty()\npid=os.fork()\nif pid==0:\n os.setsid(); fcntl.ioctl(s,termios.TIOCSCTTY,0); os.dup2(s,0); os.dup2(s,1); os.dup2(s,2); os.close(m); os.close(s); os.execv(sys.argv[1],[sys.argv[1],sys.argv[2]])\nos.close(s)\nwhile True:\n try:\n  if not os.read(m,4096): break\n except OSError: break\n_,status=os.waitpid(pid,0); sys.exit(os.waitstatus_to_exitcode(status))\n`,
-  );
-  const child = spawn("/usr/bin/python3", [driver, process.execPath, runner], {
-    env: { ...process.env, ISSUE_TRACKER_OWNER_CONFIRM_CONFIG: configPath },
-    stdio: ["ignore", "ignore", "ignore"],
-  });
-  t.after(() => child.kill("SIGKILL"));
-  await once(child, "close");
-  assert.equal(requests, 0);
-});
 
-for (const scenario of ["answer", "stop", "long"])
+for (const scenario of ["answer", "stop", "long", "full", "changed"])
   test(
     scenario === "stop"
       ? "owner confirmation does not answer after the stop fence appears"
       : scenario === "long"
         ? "file-only agreement falls back to the card without allowing terminal confirmation"
-        : "owner confirmation discards pre-review input and answers only the exact run card",
+        : scenario === "full" || scenario === "changed"
+          ? `terminal confirmation ${scenario === "full" ? "displays" : "rechecks"} the complete agreement`
+          : "owner confirmation discards pre-review input and answers only the exact run card",
     { skip: process.platform !== "darwin", timeout: 20_000 },
     async (t) => {
       const runtime = await import("../host/runtime.ts");
@@ -143,7 +199,24 @@ for (const scenario of ["answer", "stop", "long"])
       runtime.ingest("tracker", { id: scenario, type: "ready", subject: scenario.toUpperCase() }, Date.now());
       const job = runtime.claimNext("receiver", "owner-confirm", Date.now());
       assert.ok(job);
-      const about = "unique owner card";
+      const itemId = "fixture-item";
+      const itemDigest = createHash("sha256").update(itemId).digest("hex");
+      const routeId = "b".repeat(64);
+      const reference = `issue-tracker-dispatch:${"c".repeat(64)}`;
+      const about =
+        scenario === "full" || scenario === "changed" ? `${reference}\nissue-route:${routeId}` : "unique owner card";
+      const agreement = { text: "完整约定".repeat(1100) };
+      const agreementHash = createHash("sha256").update(JSON.stringify(agreement)).digest("hex");
+      mkdirSync(join(privateDir, "agreement-routes"));
+      mkdirSync(join(privateDir, "agreements"));
+      const display = join(privateDir, "agreements", `${itemDigest}.${agreementHash}.txt`);
+      writeFileSync(
+        join(privateDir, "agreement-routes", `${routeId}.json`),
+        JSON.stringify({ itemId, reference, kind: "agreement", hash: agreementHash, baseAgreement: null }),
+      );
+      writeFileSync(display.replace(/\.txt$/, ".json"), JSON.stringify(agreement));
+      writeFileSync(display, `${agreement.text}\n`);
+      const longText = `请在接单机上读完整份约定，再回答本卡。\n完整约定文件：${display}\n查看命令：less -- '${display}'`;
       runtime.finish(
         job.run,
         job.token,
@@ -156,7 +229,9 @@ for (const scenario of ["answer", "stop", "long"])
               text:
                 scenario === "long"
                   ? "请在接单机上读完整份约定，再回答本卡。\n完整约定文件：/tmp/agreement"
-                  : "Current review",
+                  : scenario === "full" || scenario === "changed"
+                    ? longText
+                    : "Current review",
               about,
               options: ["确认逻辑开发", "继续讨论"],
             },
@@ -169,12 +244,12 @@ for (const scenario of ["answer", "stop", "long"])
       const stopMarker = join(privateDir, "stopped");
       writeFileSync(
         runner,
-        `import {existsSync} from 'node:fs'; import {confirmOwnerCard} from ${JSON.stringify(entry)}; await confirmOwnerCard(${JSON.stringify({ run: job.run, about })}, () => existsSync(${JSON.stringify(stopMarker)}));`,
+        `import {existsSync} from 'node:fs'; import {confirmOwnerCard, ownerAgreementText} from ${JSON.stringify(entry)}; await confirmOwnerCard(${JSON.stringify({ run: job.run, about })}, () => existsSync(${JSON.stringify(stopMarker)}), text => ownerAgreementText(${JSON.stringify(privateDir)}, ${JSON.stringify(itemId)}, ${JSON.stringify(about)}, text));`,
       );
       const driver = join(privateDir, "driver.py");
       writeFileSync(
         driver,
-        `import os,pty,sys,fcntl,termios,select,time\nm,s=pty.openpty()\npid=os.fork()\nif pid==0:\n os.setsid(); fcntl.ioctl(s,termios.TIOCSCTTY,0); os.dup2(s,0); os.dup2(s,1); os.dup2(s,2); os.close(m); os.close(s); os.execv(sys.argv[1],[sys.argv[1],sys.argv[2]])\nos.close(s); os.write(m,b'/confirm\\n'); buf=b''\nwhile (('请使用需求确认卡'.encode() if sys.argv[3]=='long' else b'\\xe8\\xbe\\x93\\xe5\\x85\\xa5 /confirm') not in buf):\n r,_,_=select.select([m],[],[],10)\n if not r: print(repr(buf),flush=True); sys.exit(3)\n try: buf+=os.read(m,4096)\n except OSError: print(repr(buf),flush=True); sys.exit(4)\nprint('READY',flush=True); sys.stdin.readline(); os.write(m,b'/confirm\\n') if sys.argv[3]!='long' else None\nwhile True:\n try:\n  data=os.read(m,4096)\n  if not data: break\n except OSError: break\n_,status=os.waitpid(pid,0); sys.exit(os.waitstatus_to_exitcode(status))\n`,
+        `import os,pty,sys,fcntl,termios,select,time\nm,s=pty.openpty()\npid=os.fork()\nif pid==0:\n os.setsid(); fcntl.ioctl(s,termios.TIOCSCTTY,0); os.dup2(s,0); os.dup2(s,1); os.dup2(s,2); os.close(m); os.close(s); os.execv(sys.argv[1],[sys.argv[1],sys.argv[2]])\nos.close(s); os.write(m,b'/confirm\\n'); buf=b''\nwhile (('请使用需求确认卡'.encode() if sys.argv[3]=='long' else b'\\xe8\\xbe\\x93\\xe5\\x85\\xa5 /confirm') not in buf):\n r,_,_=select.select([m],[],[],10)\n if not r: print(repr(buf),flush=True); sys.exit(3)\n try: buf+=os.read(m,4096)\n except OSError: print(repr(buf),flush=True); sys.exit(4)\nprint('MISSING FULL AGREEMENT',flush=True) if sys.argv[3] in ('full','changed') and '完整约定'.encode() not in buf else None\nprint('READY',flush=True); sys.stdin.readline(); os.write(m,b'/confirm\\n') if sys.argv[3]!='long' else None\nwhile True:\n try:\n  data=os.read(m,4096)\n  if not data: break\n except OSError: break\n_,status=os.waitpid(pid,0); sys.exit(os.waitstatus_to_exitcode(status))\n`,
       );
       const child = spawn("/usr/bin/python3", [driver, process.execPath, runner, scenario], {
         env: { ...process.env, ISSUE_TRACKER_OWNER_CONFIRM_CONFIG: configPath, NODE_EXTRA_CA_CERTS: cert },
@@ -190,6 +265,7 @@ for (const scenario of ["answer", "stop", "long"])
         child.stderr.on("data", collect);
       });
       await ready;
+      assert.doesNotMatch(output, /MISSING FULL AGREEMENT/);
       const hubAddress = server.address();
       assert.ok(hubAddress && typeof hubAddress !== "string");
       const owner = hubClient(`http://127.0.0.1:${hubAddress.port}`, key);
@@ -197,6 +273,7 @@ for (const scenario of ["answer", "stop", "long"])
       const card = state.cards.find((entry: { title: string }) => entry.title === "Review");
       assert.ok(card, "pre-review input must not decide the card");
       if (scenario === "stop") writeFileSync(stopMarker, "stopped");
+      if (scenario === "changed") writeFileSync(display, "changed");
       child.stdin.write("go\n");
       const [status] = await once(child, "close");
       assert.equal(status, 0);
@@ -211,6 +288,6 @@ for (const scenario of ["answer", "stop", "long"])
               change.row.choice === 0,
           ),
       );
-      assert.equal(decided, scenario === "answer");
+      assert.equal(decided, scenario === "answer" || scenario === "full");
     },
   );

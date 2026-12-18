@@ -10,11 +10,42 @@ import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   ownerCardCurrent,
+  ownerAgreementText,
   publishOwnerCard,
   publishSavedOwnerCard,
 } from "../examples/recipes/issue-tracker/owner-confirmation.ts";
 import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
+
+test("terminal displays only the receiver's intact full agreement", () => {
+  const state = mkdtempSync(join(tmpdir(), "owner-full-"));
+  try {
+    const item = "ITEM-A";
+    const digest = createHash("sha256").update(item).digest("hex");
+    const routeId = "b".repeat(64);
+    const reference = `issue-tracker-dispatch:${"c".repeat(64)}`;
+    const about = `${reference}\nissue-route:${routeId}`;
+    const agreement = { text: "完整约定".repeat(1100), design: { reference: "design", revision: "v1" } };
+    const hash = createHash("sha256").update(JSON.stringify(agreement)).digest("hex");
+    const text = `${agreement.text}\n设计资料：design\n设计版本：v1`;
+    mkdirSync(join(state, "agreement-routes"));
+    mkdirSync(join(state, "agreements"));
+    writeFileSync(
+      join(state, "agreement-routes", `${routeId}.json`),
+      JSON.stringify({ itemId: item, reference, kind: "agreement", hash, baseAgreement: null }),
+    );
+    const base = join(state, "agreements", `${digest}.${hash}`);
+    writeFileSync(`${base}.json`, JSON.stringify(agreement));
+    writeFileSync(`${base}.txt`, `${text}\n`);
+    const card = `请在接单机上读完整份约定，再回答本卡。\n完整约定文件：${base}.txt\n查看命令：less -- '${base}.txt'`;
+    assert.equal(ownerAgreementText(state, item, about, card), text);
+    assert.equal(ownerAgreementText(state, item, about, `${card} altered`), undefined);
+    writeFileSync(`${base}.txt`, "changed");
+    assert.equal(ownerAgreementText(state, item, about, card), undefined);
+  } finally {
+    rmSync(state, { recursive: true, force: true });
+  }
+});
 
 test("terminal handoff becomes invalid when the item stops or its agreement changes", () => {
   const state = mkdtempSync(join(tmpdir(), "owner-route-"));

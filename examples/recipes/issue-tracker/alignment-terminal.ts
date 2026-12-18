@@ -15,7 +15,7 @@ import {
 } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
-import { confirmOwnerCard, ownerCardCurrent, waitForOwnerCard } from "./owner-confirmation.ts";
+import { confirmOwnerCard, ownerAgreementText, ownerCardCurrent, waitForOwnerCard } from "./owner-confirmation.ts";
 import { dirname } from "node:path";
 
 let hungUp = false;
@@ -307,6 +307,10 @@ if (existsSync(stopPath)) {
             existsSync(stopPath) ||
             typeof launch.identity?.itemId !== "string" ||
             !ownerCardCurrent(dirname(path), launch.identity.itemId, card.about),
+          (text) =>
+            typeof launch.identity?.itemId === "string"
+              ? ownerAgreementText(dirname(path), launch.identity.itemId, card.about, text)
+              : undefined,
         );
       } catch {
         process.stderr.write("终端确认不可用，请使用需求确认卡。\n");
