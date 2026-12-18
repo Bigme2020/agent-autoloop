@@ -4,9 +4,14 @@ import { InputError } from "../kernel/errors.ts";
 
 export const EVENT_TYPE = /^[a-z][a-z0-9_.-]{0,63}$/;
 export type Later = { key: string; at?: string; about?: string; cancel?: boolean; once?: boolean };
-export type Ask = { title: string; text: string; options: string[]; recommend?: number; about?: string } & (
-  { once: true; key: string } | { once?: false; key?: string }
-);
+export type Ask = {
+  title: string;
+  text: string;
+  options: string[];
+  recommend?: number;
+  about?: string;
+  replaces?: number[];
+} & ({ once: true; key: string } | { once?: false; key?: string });
 export type Notice = { title: string; text: string; key?: string };
 export type Usage = { input?: number; output?: number; cached?: number; cost?: number };
 
@@ -104,7 +109,11 @@ export function dateTime(value: unknown): boolean {
 }
 
 const validAsk = (ask: Item) =>
-  only(ask, ["title", "text", "options", "recommend", "about", "key", "once"]) &&
+  only(ask, ["title", "text", "options", "recommend", "about", "key", "once", "replaces"]) &&
+  (ask.replaces === undefined ||
+    (Array.isArray(ask.replaces) &&
+      ask.replaces.length <= 50 &&
+      ask.replaces.every((id) => Number.isSafeInteger(id) && id > 0))) &&
   (ask.once === undefined || ask.once === false || (ask.once === true && text(ask.key, 100))) &&
   text(ask.title, 200) &&
   text(ask.text, 4000) &&

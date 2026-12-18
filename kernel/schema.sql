@@ -71,6 +71,7 @@ CREATE TABLE cards (
   session TEXT,
   run_id INTEGER,
   answer_event INTEGER,
+  superseded_by INTEGER,
   token TEXT NOT NULL UNIQUE,
   version INTEGER NOT NULL DEFAULT 1,
   created_at TEXT NOT NULL,

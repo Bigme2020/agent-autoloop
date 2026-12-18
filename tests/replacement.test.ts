@@ -1,0 +1,75 @@
+// Failure mode: a replacement loses a concurrent answer, affects another lane, or invalidates a card without being published.
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+import { decide } from "../kernel/decide.ts";
+import { empty, evolve, rows } from "../kernel/evolve.ts";
+import { parseRules } from "../protocol/rules.ts";
+
+const env = { secret: "secret", publicUrl: "https://hub.test" };
+const rules = parseRules(readFileSync(new URL("./rules.fixture.json", import.meta.url), "utf8"), 0, "UTC");
+test("published replacement records a concurrent answer and rejects another lane", () => {
+  let view = empty();
+  let now = 1000;
+  const act = (type: string, ...args: unknown[]) => {
+    const result = decide(view, { type, args }, now++, env);
+    view = evolve(view, result.facts);
+    return result.value;
+  };
+  const ask = { title: "问题", text: "内容", options: ["是", "否"] };
+  act("rules", rules);
+  act("ingest", "app", { id: "a", type: "feedback.new", subject: "a" });
+  const first = act("claimNext", "w1", "first");
+  act("finish", first.run, first.token, { outcome: "done", ask: [ask] });
+  const old = rows(view, "cards")[0].id;
+  act("ingest", "app", { id: "b", type: "feedback.new", subject: "b" });
+  const other = act("claimNext", "w1", "other");
+  act("finish", other.run, other.token, { outcome: "done", ask: [ask] });
+  const foreign = rows(view, "cards").find((card) => card.id !== old)!.id;
+  act("ingest", "app", { id: "next", type: "feedback.new", subject: "a" });
+  const publisher = act("claimNext", "w1", "publisher");
+  act("answer", old, { choice: 0 });
+  const result = act("finish", publisher.run, publisher.token, {
+    outcome: "done",
+    ask: [{ ...ask, replaces: [old, foreign] }],
+  });
+  assert.equal(result.rejected[0].card, foreign);
+  const newer = rows(view, "cards").find((card) => card.id !== old && card.id !== foreign)!;
+  assert.equal(view.get("cards", foreign)!.state, "open");
+  act("resolve", newer.id, "已完成", "本人");
+  const followup = act("claimNext", "w1", "followup");
+  assert.equal(followup.context.answers[0].supersededBy, newer.id);
+  assert.equal(followup.context.answers[0].choice, 0);
+  view.close();
+});
+
+test("duplicate once publication leaves its predecessor open", () => {
+  let view = empty();
+  let now = 1000;
+  const act = (type: string, ...args: unknown[]) => {
+    const result = decide(view, { type, args }, now++, env);
+    view = evolve(view, result.facts);
+    return result.value;
+  };
+  act("rules", rules);
+  act("ingest", "app", { id: "a", type: "feedback.new", subject: "a" });
+  const first = act("claimNext", "w1", "first");
+  const ask = { title: "问题", text: "内容", options: ["是", "否"] };
+  act("finish", first.run, first.token, { outcome: "done", ask: [ask, { ...ask, key: "once", once: true }] });
+  const old = rows(view, "cards").find((card) => !card.key.startsWith("ask-once:"))!;
+  act("ingest", "app", { id: "next", type: "feedback.new", subject: "a" });
+  const next = act("claimNext", "w1", "next");
+  act("finish", next.run, next.token, {
+    outcome: "done",
+    ask: [{ ...ask, key: "once", once: true, replaces: [old.id] }],
+  });
+  assert.equal(view.get("cards", old.id)!.state, "open");
+  assert.equal(view.get("cards", old.id)!.superseded_by, undefined);
+  act("ingest", "app", { id: "replace", type: "feedback.new", subject: "a" });
+  const replace = act("claimNext", "w1", "replace");
+  act("finish", replace.run, replace.token, { outcome: "done", ask: [{ ...ask, replaces: [old.id] }] });
+  const closed = view.get("cards", old.id)!;
+  assert.equal(closed.state, "closed");
+  assert.equal(view.get("cards", closed.superseded_by)!.state, "open");
+  view.close();
+});

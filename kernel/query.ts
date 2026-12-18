@@ -97,9 +97,21 @@ export function jobOf(view: View, run: Row, env: Environment): Job {
         const sourceName = rules.sources[source]?.name ?? source;
         return { id, source, sourceName, type, subject, summary, detail, link, receivedAt, hops: hops ?? 0 };
       }),
-      answers: answers.map(({ id: card, title, options, choice, answer: text, about, by, decided_at: at }) => {
-        return { card, title, options: JSON.parse(options), choice, text, about, by, at };
-      }),
+      answers: answers.map(
+        ({ id: card, title, options, choice, answer: text, about, by, decided_at: at, superseded_by }) => {
+          return {
+            card,
+            title,
+            options: JSON.parse(options),
+            choice,
+            text,
+            about,
+            by,
+            at,
+            ...(superseded_by ? { supersededBy: superseded_by } : {}),
+          };
+        },
+      ),
       timers: timers.filter((timer) => eventIds.includes(timer.event_id)).map(timerView),
       waiting: waiting.sort((a, b) => a.at.localeCompare(b.at)).map(timerView),
       open: openInScope(view, run).map(({ id, title, text, about, created_at }) => ({

@@ -199,7 +199,8 @@ function cardFromReceipt(draft: Draft, run: Row, kind: string, card: Row) {
     kind === "ask" && card.once === true
       ? `ask-once:${JSON.stringify([run.rule, run.lane, name])}`
       : `thread:${run.rule}:${run.lane}:${name}`;
-  createCard(draft, { ...card, hops: hopsOf(draft, run), key, kind, quiet, ...threadOf(run), ...origin });
+  const { replaces: _replaces, ...fields } = card;
+  return createCard(draft, { ...fields, hops: hopsOf(draft, run), key, kind, quiet, ...threadOf(run), ...origin });
 }
 
 /** Notices what has gone quiet: a worker that stopped coming, a run its worker stopped mentioning. */
@@ -343,7 +344,48 @@ function applyReceipt(draft: Draft, run: Row, result: Result) {
     if (card) closeCard(draft, card, item.reason.trim(), `第 ${id} 轮`);
     else rejected.push({ card: item.card, reason: "不在本轮核对范围" });
   }
-  for (const ask of result.ask ?? []) cardFromReceipt(draft, run, "ask", ask);
+  for (const ask of result.ask ?? []) {
+    const eligible = (card: Row | undefined) =>
+      card &&
+      card.kind === "ask" &&
+      card.rule === run.rule &&
+      card.lane === run.lane &&
+      card.grp === run.grp &&
+      card.source === sourceOf(draft.view, id) &&
+      card.source !== null &&
+      card.created_at <= run.claimed_at &&
+      (card.state === "open" ||
+        (card.state === "decided" && card.decided_at >= run.claimed_at && !eventIds.includes(card.answer_event)));
+    let created = cardFromReceipt(draft, run, "ask", ask);
+    const duplicate = draft.view.get("cards", created.card);
+    if (
+      created.duplicate &&
+      !ask.once &&
+      ask.replaces?.includes(created.card) &&
+      eligible(duplicate) &&
+      duplicate?.state === "open"
+    ) {
+      closeCard(draft, duplicate, "已发布新的问题", `第 ${id} 轮`);
+      created = cardFromReceipt(draft, run, "ask", ask);
+      put(draft, "cards", duplicate.id, { superseded_by: created.card });
+    }
+    if (created.duplicate) continue;
+    for (const cardId of new Set(ask.replaces ?? [])) {
+      if (
+        cardId === duplicate?.id &&
+        duplicate.state === "open" &&
+        draft.view.get("cards", cardId)?.superseded_by === created.card
+      )
+        continue;
+      const card = draft.view.get("cards", cardId);
+      if (!card || !eligible(card)) {
+        rejected.push({ card: cardId, reason: "不在本轮核对范围" });
+        continue;
+      }
+      put(draft, "cards", card.id, { superseded_by: created.card });
+      if (card.state === "open") closeCard(draft, card, "已发布新的问题", `第 ${id} 轮`);
+    }
+  }
   for (const notice of result.notice ?? []) cardFromReceipt(draft, run, "notice", notice);
   if (rule?.tell === "always" && result.outcome === "done") {
     const once = { fyi: true, once: true, ...threadOf(run), source: sourceOf(draft.view, id), run: id };

@@ -1453,7 +1453,8 @@ receiver: try {
     const replay = restoredIntentKey || existsSync(join(stateDir, "commit-intents", `${turnKey}.json`));
     if (!replay) {
       const answers = recovered.context.answers.filter(
-        (answer: { about?: unknown; title?: unknown; options?: unknown; choice?: unknown }) => {
+        (answer: { about?: unknown; title?: unknown; options?: unknown; choice?: unknown; supersededBy?: unknown }) => {
+          if (Number.isSafeInteger(answer.supersededBy)) return false;
           if (typeof answer.about !== "string") return true;
           const match = /^(issue-tracker-dispatch:[a-f0-9]{64})\nissue-route:([a-f0-9]{64})$/.exec(answer.about);
           if (!match || !recovered.references.includes(match[1])) return true;
@@ -2111,7 +2112,7 @@ receiver: try {
       );
       if (superseded.length > 50) throw new Error("Too many superseded agreement cards");
       const outputText = withPendingTimer(
-        `待你处理：请确认需求范围\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [ask], ...(superseded.length ? { resolve: superseded } : {}) }).replace(/`/g, "\\u0060")}\n\`\`\`\n`,
+        `待你处理：请确认需求范围\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ ...ask, ...(superseded.length ? { replaces: superseded.map((entry: { card: number }) => entry.card) } : {}) }] }).replace(/`/g, "\\u0060")}\n\`\`\`\n`,
       );
       if (resultFrom(readMessage(outputText), {}).problem) throw new Error("Invalid confirmation receipt");
       saveInventory(!!resuming);

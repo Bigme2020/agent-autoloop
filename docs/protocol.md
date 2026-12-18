@@ -134,7 +134,7 @@ GET /v1/work?claim=<这次领活的编号>&wait=50&running=7,8&capacity=1    Aut
   "askFirst": ["删数据", "…"],
   "context": {           // 接单程序把它写成文件交给 Agent，都是资料
     "events":  [{ "id", "source", "sourceName", "type", "subject", "summary", "detail", "link", "receivedAt" }],
-    "answers": [{ "card", "title", "options", "choice", "text", "about", "by", "at" }],  // 这一轮要接着做的决定
+    "answers": [{ "card", "title", "options", "choice", "text", "about", "by", "at", "supersededBy" }],  // supersededBy 可缺省
     "timers":  [{ "key", "about", "at" }],                                               // 这一轮到期的复查
     "waiting": [{ "key", "about", "at" }],                                               // 这个事项还没到期的复查
     "open":    [{ "card", "title", "text", "about", "at" }],                             // 同来源同组还没收尾的卡片
@@ -156,7 +156,7 @@ POST /v1/runs/12/result    Authorization: Bearer <token>   Result
   "summary": "一句话", "error": "没跑成的原因", "session": "…",
   "usage": { "input": 0, "output": 0, "cached": 0, "cost": 0 },
   // 下面就是回执，一个事务里一次生效
-  "ask":     [{ "title", "text", "options": ["…", "…"], "recommend": 0, "about": "留给接着干的自己", "key": "这件事的固定名字", "once": true }],
+  "ask":     [{ "title", "text", "options": ["…", "…"], "recommend": 0, "about": "留给接着干的自己", "key": "这件事的固定名字", "once": true, "replaces": [3] }],
   "notice":  [{ "title", "text", "key" }],
   "resolve": [{ "card": 3, "reason": "在哪核实了已解决" }],
   "later":   [{ "key": "…", "at": "2026-11-05T09:00:00+08:00", "about": "到时候查什么", "once": true }, { "key": "…", "cancel": true }],
@@ -169,6 +169,7 @@ POST /v1/runs/12/result    Authorization: Bearer <token>   Result
 - 需要本人恢复连接、登录或身份验证时，用 `done` 结束本轮并交 `ask`，不交 `failed`。`done` 表示本轮结束，未完成的事项由卡片继续跟进，不代表网页已经验收。同一阻塞已有 `open` 卡片时不重复提问，不用 `later` 定时重试；`waiting` 里同一阻塞已有的复查用 `cancel` 取消。保留已完成业务，`about` 写清恢复后只做哪些剩余步骤。
 - `usage` 由接单程序上报本次执行的用量，包含这次执行的回执重写；每一项都可以没有：`input`、`output`、`cached` 是 Token 数，`cost` 是美元。中台把同一轮各次执行的已报数值相加，重复提交不重复计费；没有上报的字段保持缺省，不当成零。`agent-autoloop status` 按完成时间汇总今天和最近 7 天已结束的轮次，没上报的轮数如实写出来。升级不重算旧回执，升级前已经被覆盖的累计值不会自动补回。
 - `ask` 的 `key` 范围是这个事项：同一个 `key` 的卡片还开着就不再发。关掉之后再问是新的一次。可选的 `once: true` 要求明确填写非空 `key`，同一事项内这次问题即使已回答或结案，重放也不会再发；不同问题必须使用不同的稳定 key。一次性问题与普通问题的 key 分开计算。旧回执不受影响。
+- `ask.replaces` 可选，最多 50 个正整数卡片编号。只有新问题实际创建时才生效；目标必须是同来源、同组、同规则、同事项，且领活前已存在的提问。仍开着的目标会在同一事务结案；领活后刚回答的目标保留原决定，并在后续 Job 的对应回答上附带 `supersededBy` 新卡编号。已经处理过的决定不受影响。越界目标写进 `rejected`；旧客户端不带此字段时行为不变。使用此字段需要新版中台。
 - `resolve` 只能结同来源、同组、这一轮领活前就有的卡片，越界的写进 `rejected`，不影响这一轮的结果。`context.open` 的 `about` 是原卡片留下的资料，可能为空；它是新增字段，旧中台不会提供，接单程序必须兼容缺失。
 - `later` 的 `key` 范围是这个事项，普通定时的同一个 `key` 再写一次就是改时间，到期后可以复用。可选 `once: true` 将 key 用于一次发布：同事项相同 key 已发布过，即使已经到期或取消也不再发布；一次性定时与普通定时分开计算。取消按 key 取消尚未到期的定时。旧回执保持原来的行为；使用新字段的客户端需要新版中台。
 - `events` 的来源由规则的 `emits` 决定，回执改不了。

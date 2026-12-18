@@ -1,3 +1,4 @@
+// Failure mode: an old agreement answered during replacement publication starts development after the new agreement is published.
 // Failure mode: publishing a replacement final agreement leaves its predecessor answerable or closes an unrelated same-text question.
 // Failure modes: a ruled parent pauses over an unrelated child allocation, or a stale ruling strands an uninstalled intent after a scope split.
 // Failure modes: a retained rewind's old object ID is missed; a split found at the final eligibility check or during recovery strands an uninstalled intent; a confirmed out-of-scope child's document blocks the parent.
@@ -309,11 +310,13 @@ const source = hubClient(url, sourceKey),
   owner = hubClient(url, ownerKey),
   workerHub = hubClient(url, workerKey);
 let resultSubmissions = 0;
+let resultBarrier: (() => Promise<void>) | undefined;
 const worker = createWorker({
   hub: {
     ...workerHub,
-    result: (...args: Parameters<typeof workerHub.result>) => {
+    result: async (...args: Parameters<typeof workerHub.result>) => {
       resultSubmissions++;
+      if (resultBarrier) await resultBarrier();
       return workerHub.result(...args);
     },
   },
@@ -8795,6 +8798,112 @@ test("replacement final agreement closes only the bound old final card", async (
     const state = await owner.state();
     const cards = state.cards;
     assert.equal(state.recentCards.find((card: { id: number }) => card.id === old.id).state, "closed");
+    assert.equal(cards.find((card: { id: number }) => card.id === unrelated.id).state, "open");
+    assert.equal(cards.find((card: { id: number }) => card.id === replacement.id).state, "open");
+    assert.equal((await owner.answer(old.id, { choice: 0 })).changed, false);
+  } finally {
+    writeFileSync(itemPath, JSON.stringify(item));
+    for (const path of [alignmentOutput, developmentOutput, cmuxState, piLog, launchLog]) rmSync(path, { force: true });
+  }
+});
+
+test("old agreement answer cannot start development after replacement publication", async () => {
+  const id = "REPLACE-FINAL-RACE-19";
+  const next = { ...item, id, rootId: id };
+  const proposal = (title: string) =>
+    `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-confirm", title, text: "范围：头像\n验收项：显示头像\n待验项：无", options: ["确认整份约定", "继续讨论"] }] })}\n\`\`\``;
+  const waitCard = async (title: string) => {
+    for (let i = 0; i < 200; i++) {
+      await worker.tick();
+      const card = (await owner.state()).cards.find(
+        (entry: { title: string; state: string }) => entry.title === title && entry.state === "open",
+      );
+      if (card && worker.entries().length === 0) return card;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    throw new Error(`Missing card ${title}`);
+  };
+  const send = (event: string) =>
+    source.event({
+      id: event,
+      type: "issue.ready",
+      subject: id,
+      summary: "ready",
+      detail: JSON.stringify({ id, excluded: [], unassigned: [] }),
+    });
+  try {
+    writeFileSync(itemPath, JSON.stringify(next));
+    writeFileSync(alignmentOutput, proposal("旧约定 19"));
+    await send("replacement-race-old-19");
+    const old = await chooseDesign(await waitCard("旧约定 19"));
+    await source.event({
+      id: "replacement-race-unrelated-19",
+      type: "issue.ready",
+      subject: "RACE-OTHER-19",
+      summary: "ready",
+    });
+    const other = hub.claimNext("receiver", "replacement-race-unrelated-19", Date.now() + 5000);
+    assert.ok(other);
+    hub.finish(
+      other.run,
+      other.token,
+      { outcome: "done", ask: [{ title: old.title, text: old.text, options: old.options }] },
+      Date.now() + 5000,
+    );
+    const unrelated = (await owner.state()).cards.find(
+      (card: { id: number; title: string }) => card.id !== old.id && card.title === old.title,
+    );
+    assert.ok(unrelated);
+    writeFileSync(alignmentOutput, proposal("新约定 19"));
+    await send("replacement-race-new-19");
+    const design = await waitCard("新约定 19");
+    let release!: () => void;
+    let arrived!: () => void;
+    const atBarrier = new Promise<void>((resolve) => (arrived = resolve));
+    const barrier = new Promise<void>((resolve) => (release = resolve));
+    resultBarrier = async () => {
+      resultBarrier = undefined;
+      arrived();
+      await barrier;
+    };
+    await owner.answer(design.id, { choice: 1 });
+    let heldTick: Promise<unknown> | undefined;
+    for (let i = 0; i < 200; i++) {
+      const tick = worker.tick();
+      const held = await Promise.race([tick.then(() => false), atBarrier.then(() => true)]);
+      if (held) {
+        heldTick = tick;
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok(heldTick);
+    assert.equal((await owner.answer(old.id, { choice: 0 })).changed, true);
+    release();
+    await heldTick;
+    let replacement: { id: number } | undefined;
+    for (let i = 0; i < 200; i++) {
+      await worker.tick();
+      replacement = (await owner.state()).cards.find(
+        (card: { id: number; title: string; state: string }) =>
+          card.id !== design.id && card.title === design.title && card.state === "open",
+      );
+      if (replacement && answerRuns(old.id).some((run) => run.state === "done") && worker.entries().length === 0) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok(replacement);
+    assert.ok(answerRuns(old.id).some((run) => run.state === "done"));
+    assert.ok(
+      !existsSync(itemLaunchLog) ||
+        !readFileSync(itemLaunchLog, "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line))
+          .some((entry) => entry.phase === "development" && entry.cwd.endsWith(`/hasaki-worktree-${id}-avatar`)),
+    );
+    const state = await owner.state();
+    const cards = state.cards;
+    assert.equal(state.recentCards.find((card: { id: number }) => card.id === old.id).state, "done");
     assert.equal(cards.find((card: { id: number }) => card.id === unrelated.id).state, "open");
     assert.equal(cards.find((card: { id: number }) => card.id === replacement.id).state, "open");
     assert.equal((await owner.answer(old.id, { choice: 0 })).changed, false);

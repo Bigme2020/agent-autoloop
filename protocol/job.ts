@@ -38,6 +38,7 @@ export type Job = {
       about: string;
       by: string | null;
       at: string;
+      supersededBy?: number;
     }[];
     timers: { key: string; about: string; at: string }[];
     waiting: { key: string; about: string; at: string }[];
