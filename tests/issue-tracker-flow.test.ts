@@ -5,7 +5,7 @@
 // Failure modes: the parent answer is sampled while still queued, or stopped recovery answers another item's same-title card.
 // Failure mode for explicit recovery: a fired dispatch wake coalesced with final confirmation strands the dispatch, including when confirmation is replayed before submission.
 // Failure modes: a final agreement decision can be overwritten or replayed, an ordinary answer can consume it,
-// a hub restart can lose the winning wake, or interactive B can exit without a checked commit and progress writeback.
+// a hub restart can lose the winning wake, or interactive B can commit a wrong program result or repeat delivery on replay.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
@@ -63,6 +63,7 @@ const pi = join(home, "fake-pi.mjs"),
   developmentOutput = join(home, "development-output.txt"),
   check = join(home, "fake-check.mjs"),
   checkLog = join(home, "check.log"),
+  acceptanceOutput = join(home, "acceptance-output.log"),
   developmentEdit = join(home, "development-edit"),
   developmentRefAction = join(home, "development-ref-action.json"),
   checkAction = join(home, "check-action.json"),
@@ -128,7 +129,35 @@ const r=spawnSync(process.argv[3],process.argv.slice(4),{stdio:terminal || phase
 );
 writeFileSync(
   check,
-  `#!${process.execPath}\nimport {readFileSync,statSync,writeFileSync,existsSync} from 'node:fs'; import {spawnSync} from 'node:child_process'; const agreement=JSON.parse(readFileSync(3,'utf8')); if(existsSync('.git') || (statSync('file').mode & 0o222) !== 0 || readFileSync('file','utf8') !== readFileSync(${JSON.stringify(developmentEdit)},'utf8') || !agreement.text.includes('范围')) process.exit(2); if(agreement.title==='确认第三份需求') { const actual=spawnSync(process.execPath,['avatar.mjs'],{encoding:'utf8'}); if(actual.status!==0 || actual.stdout.trim()!=='verified edit' || !agreement.text.includes('验收项：程序显示 verified edit')) process.exit(4); } if(agreement.text.includes('待验项：核心功能需要真机')) { console.log(JSON.stringify({coreVerified:false})); process.exit(0); } if(agreement.text.includes('验收项：程序显示 accepted')) { const actual=spawnSync(process.execPath,['avatar.mjs'],{encoding:'utf8'}); if(actual.status!==0 || actual.stdout.trim()!=='accepted') { console.log(JSON.stringify({coreVerified:false})); process.exit(0); } } if(existsSync(${JSON.stringify(checkAction)})) { const a=JSON.parse(readFileSync(${JSON.stringify(checkAction)},'utf8')); if(a.path) writeFileSync(a.path,a.value); if(a.fail) process.exit(3); } writeFileSync(${JSON.stringify(checkLog)}, 'passed'); console.log(JSON.stringify({coreVerified:true}));\n`,
+  `#!${process.execPath}
+import {readFileSync,statSync,writeFileSync,existsSync} from 'node:fs';
+import {spawnSync} from 'node:child_process';
+const agreement = JSON.parse(readFileSync(3, 'utf8'));
+if (existsSync('.git') || (statSync('file').mode & 0o222) !== 0 || readFileSync('file', 'utf8') !== readFileSync(${JSON.stringify(developmentEdit)}, 'utf8') || !agreement.text.includes('范围')) process.exit(2);
+if (agreement.text.includes('验收项：程序显示 verified edit')) {
+  const actual = spawnSync(process.execPath, ['avatar.mjs'], {encoding: 'utf8'});
+  writeFileSync(${JSON.stringify(acceptanceOutput)}, actual.stdout ?? '');
+  if (actual.status !== 0 || actual.stdout.trim() !== 'verified edit') process.exit(4);
+}
+if (agreement.text.includes('待验项：核心功能需要真机')) {
+  console.log(JSON.stringify({coreVerified: false}));
+  process.exit(0);
+}
+if (agreement.text.includes('验收项：程序显示 accepted')) {
+  const actual = spawnSync(process.execPath, ['avatar.mjs'], {encoding: 'utf8'});
+  if (actual.status !== 0 || actual.stdout.trim() !== 'accepted') {
+    console.log(JSON.stringify({coreVerified: false}));
+    process.exit(0);
+  }
+}
+if (existsSync(${JSON.stringify(checkAction)})) {
+  const action = JSON.parse(readFileSync(${JSON.stringify(checkAction)}, 'utf8'));
+  if (action.path) writeFileSync(action.path, action.value);
+  if (action.fail) process.exit(3);
+}
+writeFileSync(${JSON.stringify(checkLog)}, 'passed');
+console.log(JSON.stringify({coreVerified: true}));
+`,
   { mode: 0o700 },
 );
 writeFileSync(
@@ -277,7 +306,19 @@ globalThis.fetch = async (input, init) => {
 };
 const source = hubClient(url, sourceKey),
   owner = hubClient(url, ownerKey),
-  worker = createWorker({ hub: hubClient(url, workerKey), name: "receiver", wait: 0 });
+  workerHub = hubClient(url, workerKey);
+let resultSubmissions = 0;
+const worker = createWorker({
+  hub: {
+    ...workerHub,
+    result: (...args: Parameters<typeof workerHub.result>) => {
+      resultSubmissions++;
+      return workerHub.result(...args);
+    },
+  },
+  name: "receiver",
+  wait: 0,
+});
 async function chooseDesign(
   card: { id: number; title: string; options: string[] },
   frontend = false,
@@ -5493,9 +5534,14 @@ test("a hub restart preserves the winning agreement decision and wakes it once",
   );
 });
 
-async function checkedLocalCommit(interactive: boolean, t: import("node:test").TestContext) {
-  const id = interactive ? "ABC-interactive-commit" : "ABC-3";
-  const title = interactive ? "确认终端开发需求" : "确认第三份需求";
+async function checkedLocalCommit(interactive: boolean, t: import("node:test").TestContext, wrongResult = false) {
+  const id = wrongResult ? "ABC-interactive-wrong-result" : interactive ? "ABC-interactive-commit" : "ABC-3";
+  const title = wrongResult ? "确认错误结果用例" : interactive ? "确认终端开发需求" : "确认第三份需求";
+  t.after(() => {
+    rmSync(alignmentOutput, { force: true });
+    rmSync(developmentOutput, { force: true });
+    rmSync(developmentEdit, { force: true });
+  });
   const next = { ...item, id, rootId: id };
   if (interactive) {
     const config = readFileSync(configPath, "utf8");
@@ -5508,6 +5554,7 @@ async function checkedLocalCommit(interactive: boolean, t: import("node:test").T
     });
   }
   rmSync(checkLog, { force: true });
+  rmSync(acceptanceOutput, { force: true });
   writeFileSync(itemPath, JSON.stringify(next));
   writeFileSync(
     alignmentOutput,
@@ -5524,13 +5571,14 @@ async function checkedLocalCommit(interactive: boolean, t: import("node:test").T
   );
   writeFileSync(developmentOutput, `${"长".repeat(600)}已完成开发`);
   const event = {
-    id: interactive ? "interactive-commit" : "three",
+    id: wrongResult ? "interactive-wrong-result" : interactive ? "interactive-commit" : "three",
     type: "issue.ready",
     subject: next.id,
     summary: "ready",
     detail: JSON.stringify({ id: next.id, title: next.title, excluded: [], unassigned: [] }),
   };
-  await source.event(event);
+  const original = await source.event(event);
+  assert.equal(original.duplicate, false);
   for (let i = 0; i < 150; i++) {
     await worker.tick();
     if ((await owner.state()).cards.some((c: { title: string }) => c.title === title)) break;
@@ -5538,50 +5586,53 @@ async function checkedLocalCommit(interactive: boolean, t: import("node:test").T
   }
   const card = (await owner.state()).cards.find((c: { title: string }) => c.title === title);
   assert.ok(card);
-  const writesBefore = existsSync(progressLog)
-    ? readFileSync(progressLog, "utf8")
-        .trim()
-        .split("\n")
-        .map((line) => JSON.parse(line))
-        .filter((entry) => entry.data.target.id === next.id)
-    : [];
-  assert.equal(writesBefore.length, 0);
+  const itemWrites = () =>
+    existsSync(progressLog)
+      ? readFileSync(progressLog, "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line))
+          .filter((entry) => entry.data.target.id === next.id)
+      : [];
+  assert.equal(itemWrites().length, 0);
   const worktree = join(home, `hasaki-worktree-${id}-avatar`);
   const before = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
-  writeFileSync(developmentEdit, "verified edit");
-  const launchesBefore = readFileSync(piLog, "utf8").trim().split("\n").length;
-  await approveAgreement(card);
+  writeFileSync(developmentEdit, wrongResult ? "wrong edit" : "verified edit");
+  const piLaunches = () => readFileSync(piLog, "utf8").trim().split("\n");
+  const launchesBefore = piLaunches().length;
+  const confirmation = await approveAgreement(card);
+  const submissionsBefore = resultSubmissions;
   for (let i = 0; i < 150; i++) {
     await worker.tick();
-    if (
-      execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim() !== before &&
-      worker.entries().length === 0
-    )
-      break;
+    if (resultSubmissions > submissionsBefore && worker.entries().length === 0) break;
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
+  assert.equal(resultSubmissions, submissionsBefore + 1);
+  assert.equal(worker.entries().length, 0);
   const after = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
   if (interactive) {
-    const development = readFileSync(piLog, "utf8")
-      .trim()
-      .split("\n")
+    const development = piLaunches()
       .slice(launchesBefore)
       .map((line) => JSON.parse(line))
       .filter((args: string[]) => args.includes("/ship-logic"));
     assert.equal(development.length, 1);
     assert.ok(development[0].some((arg: string) => arg.endsWith("/alignment-lifecycle.ts")));
   }
-  assert.ok(existsSync(checkLog), "the trusted check must run before committing");
   assert.ok(
     readFileSync(launchLog, "utf8").trim().split("\n").includes("check"),
     "the check must use the restricted launcher",
   );
+  assert.equal(readFileSync(acceptanceOutput, "utf8"), wrongResult ? "wrong edit\n" : "verified edit\n");
+  if (wrongResult) {
+    assert.equal(after, before, "wrong program output must prevent a local commit");
+    assert.equal(itemWrites().length, 1, "only confirmation should be written back");
+    assert.match(itemWrites()[0].data.activity.content, /需求已确认/);
+    assert.equal(existsSync(checkLog), false);
+    return;
+  }
+  assert.ok(existsSync(checkLog), "the trusted check must run before committing");
   assert.notEqual(after, before);
-  const writes = readFileSync(progressLog, "utf8")
-    .trim()
-    .split("\n")
-    .map((line) => JSON.parse(line))
-    .filter((entry) => entry.data.target.id === next.id);
+  const writes = itemWrites();
   assert.equal(writes.length, 2);
   assert.notEqual(writes[0].metadata.idempotencyKey, writes[1].metadata.idempotencyKey);
   assert.match(writes[0].data.activity.content, /需求已确认/);
@@ -5619,8 +5670,16 @@ async function checkedLocalCommit(interactive: boolean, t: import("node:test").T
   assert.ok(calls.some((args) => args.includes("rename-tab") && args.includes("B · 开发")));
   assert.ok(calls.some((args) => args.includes("rename-workspace") && args.some((arg) => arg.includes("已完成"))));
   assert.match(readFileSync(desktopLog, "utf8"), /本地提交完成/);
-  await source.event(event);
+  const launchesAfter = piLaunches().length;
+  const replay = await source.event(event);
+  assert.deepEqual(replay, { ...original, duplicate: true });
   await worker.tick();
+  assert.equal(worker.entries().length, 0);
+  assert.equal((await owner.state()).totals.queued, 0);
+  assert.equal(piLaunches().length, launchesAfter);
+  assert.equal(itemWrites().length, 2);
+  assert.equal(resultSubmissions, submissionsBefore + 1);
+  assert.equal(answerRuns(confirmation.id).length, 1);
   assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), after);
   assert.equal(
     execFileSync("git", ["branch", "--list", `feature/jy/${id}-avatar`], {
@@ -5629,14 +5688,12 @@ async function checkedLocalCommit(interactive: boolean, t: import("node:test").T
     }).trim(),
     "",
   );
-  rmSync(alignmentOutput);
-  rmSync(developmentOutput);
-  rmSync(developmentEdit);
 }
 
 test("approved agreement, passed checks and fresh eligibility produce one local commit", (t) =>
   checkedLocalCommit(false, t));
 test("interactive B delivers one checked local commit and progress writeback", (t) => checkedLocalCommit(true, t));
+test("interactive B rejects a wrong acceptance program result", (t) => checkedLocalCommit(true, t, true));
 
 test("an unverified development completion does not commit", async () => {
   const config = JSON.parse(readFileSync(configPath, "utf8"));
