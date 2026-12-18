@@ -261,10 +261,12 @@ export async function confirmOwnerCard(
   }, 1000);
   try {
     await new Promise<void>((resolve, reject) => {
-      process.stdout.write("输入 /confirm 确认。\n", (error) => (error ? reject(error) : resolve()));
+      process.stdout.write("输入 /confirm 确认，或输入 /realign 继续讨论。\n", (error) =>
+        error ? reject(error) : resolve(),
+      );
     });
     for await (const line of { [Symbol.asyncIterator]: () => lines }) {
-      if (line !== "/confirm") continue;
+      if (line !== "/confirm" && line !== "/realign") continue;
       const latest = await current();
       if (
         stopped() ||
@@ -278,7 +280,7 @@ export async function confirmOwnerCard(
         (displayText !== card.text && fullText?.(card.text) !== displayText)
       )
         return;
-      await owner.answer(card.id, { choice: 0 });
+      await owner.answer(card.id, { choice: line === "/confirm" ? 0 : 1 });
       return;
     }
   } finally {

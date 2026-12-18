@@ -5261,10 +5261,10 @@ test("distinct accepted agreements retry only their exact pending progress check
   assert.equal(readFileSync(checkpointPath("card:unrelated"), "utf8"), JSON.stringify(unrelatedBefore));
 });
 
-// Failure mode: the original A terminal loses the full agreement or workspace, answers a competing card, or starts B twice when terminal and card confirmations race.
-for (const cardFirst of [false, true])
+// Failure mode: the original A terminal loses the full agreement or workspace, answers a competing card, starts B twice, or fails to reopen A after the owner chooses further discussion.
+for (const cardFirst of [false, true, "realign"] as const)
   test(
-    `original A terminal and ${cardFirst ? "card-first" : "terminal-first"} confirmation start B once`,
+    `original A terminal and ${cardFirst === "realign" ? "reopen" : cardFirst ? "card-first" : "terminal-first"} confirmation`,
     { skip: process.platform !== "darwin", timeout: 60_000 },
     async (t) => {
       const dir = mkdtempSync(join(process.cwd(), ".owner-handoff-test-"));
@@ -5330,7 +5330,7 @@ for (const cardFirst of [false, true])
       const driver = join(dir, "driver.py");
       writeFileSync(
         driver,
-        `import os,pty,sys,fcntl,termios,select,time\nm,s=pty.openpty()\npid=os.fork()\nif pid==0:\n os.setsid(); fcntl.ioctl(s,termios.TIOCSCTTY,0); os.dup2(s,0); os.dup2(s,1); os.dup2(s,2); os.close(m); os.close(s); os.environ['ISSUE_TRACKER_OWNER_CONFIRM_CONFIG']=sys.argv[2]; os.environ['NODE_EXTRA_CA_CERTS']=sys.argv[3]; os.execl('/bin/sh','sh','-c','exec '+sys.argv[1])\nos.close(s); sent=False\nwhile True:\n r,_,_=select.select([m],[],[],0.05)\n if r:\n  try: data=os.read(m,4096)\n  except OSError: break\n  if not data: break\n  with open(sys.argv[4],'ab') as f: f.write(data)\n if not sent and os.path.exists(sys.argv[5]): os.write(m,b'/confirm\\n'); open(sys.argv[5]+'.sent','w').close(); sent=True\nos.waitpid(pid,0)\n`,
+        `import os,pty,sys,fcntl,termios,select,time\nm,s=pty.openpty()\npid=os.fork()\nif pid==0:\n os.setsid(); fcntl.ioctl(s,termios.TIOCSCTTY,0); os.dup2(s,0); os.dup2(s,1); os.dup2(s,2); os.close(m); os.close(s); os.environ['ISSUE_TRACKER_OWNER_CONFIRM_CONFIG']=sys.argv[2]; os.environ['NODE_EXTRA_CA_CERTS']=sys.argv[3]; os.execl('/bin/sh','sh','-c','exec '+sys.argv[1])\nos.close(s); sent=False\nwhile True:\n r,_,_=select.select([m],[],[],0.05)\n if r:\n  try: data=os.read(m,4096)\n  except OSError: break\n  if not data: break\n  with open(sys.argv[4],'ab') as f: f.write(data)\n if not sent and os.path.exists(sys.argv[5]): os.write(m,(b'/realign\\n' if os.path.exists(sys.argv[5]+'.realign') else b'/confirm\\n')); open(sys.argv[5]+'.sent','w').close(); sent=True\nos.waitpid(pid,0)\n`,
       );
       const previousConfig = readFileSync(configPath, "utf8");
       const previousItem = readFileSync(itemPath, "utf8");
@@ -5423,11 +5423,47 @@ for (const cardFirst of [false, true])
       writeFileSync(developmentOutput, "已完成开发");
       const worktree = join(home, `hasaki-worktree-${next.id}-avatar`);
       const before = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
-      if (cardFirst) assert.equal((await owner.answer(confirmation.id, { choice: 0 })).changed, true);
+      if (cardFirst === true) assert.equal((await owner.answer(confirmation.id, { choice: 0 })).changed, true);
+      if (cardFirst === "realign") writeFileSync(`${go}.realign`, "");
       writeFileSync(go, "");
       for (let i = 0; i < 300 && !existsSync(`${go}.sent`); i++)
         await new Promise((resolve) => setTimeout(resolve, 20));
       assert.ok(existsSync(`${go}.sent`), "the terminal must send /confirm");
+      if (cardFirst === "realign") {
+        for (let i = 0; i < 300; i++) {
+          if (
+            (await owner.state()).cards.find((card: { id: number }) => card.id === confirmation.id)?.state === "decided"
+          )
+            break;
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        assert.equal((await owner.answer(confirmation.id, { choice: 0 })).changed, false);
+        const beforeLaunches = readFileSync(itemLaunchLog, "utf8").trim().split("\n").length;
+        const beforeCalls = readFileSync(piLog, "utf8").trim().split("\n").length;
+        for (let i = 0; i < 300; i++) {
+          await worker.tick();
+          if (
+            readFileSync(itemLaunchLog, "utf8").trim().split("\n").length > beforeLaunches &&
+            worker.entries().length === 0
+          )
+            break;
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        const launches = readFileSync(itemLaunchLog, "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line));
+        assert.ok(launches.slice(beforeLaunches).some((entry) => entry.phase === "alignment"));
+        assert.ok(!launches.slice(beforeLaunches).some((entry) => entry.phase === "development"));
+        const resumedCalls: string[][] = readFileSync(piLog, "utf8")
+          .trim()
+          .split("\n")
+          .slice(beforeCalls)
+          .map((line) => JSON.parse(line));
+        assert.ok(resumedCalls.some((args) => args[args.indexOf("--session-id") + 1] === alignmentSession(next.id)));
+        assert.equal((await owner.answer(confirmation.id, { choice: 0 })).changed, false);
+        return;
+      }
       for (let i = 0; i < 400; i++) {
         await worker.tick();
         const calls = existsSync(piLog)
