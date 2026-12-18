@@ -254,7 +254,15 @@ function claimNext(draft: Draft, worker: string, claim: string) {
   if (!held) assignQueued(draft, run);
   const since = held ? { claimed_at: run.claimed_at, link: run.link } : { claimed_at: draft.at, link: null };
   const rules_version = held ? run.rules_version : draft.view.get("config", "rules")!.version;
-  const claiming = { state: "claimed", claim, issued: draft.seq, seen_at: draft.at, rules_version, ...since };
+  const claiming = {
+    state: "claimed",
+    claim,
+    issued: draft.seq,
+    seen_at: draft.at,
+    rules_version,
+    ...since,
+    ...(!held ? { answer_dispatch_tracking: 1 } : {}),
+  };
   put(draft, "runs", run.id, { ...claiming, ...nulls("last_issued", "last_result", "last_answer") });
   const eventIds = eventsOf(draft.view, run.id).map((event) => event.id);
   for (const card of rows(draft.view, "cards", { answer_event: eventIds })) {
@@ -372,6 +380,20 @@ function applyReceipt(draft: Draft, run: Row, result: Result) {
     });
     if (dispatched.length) {
       for (const card of dispatched) rejected.push({ card, reason: "回答已派出，不能替换" });
+      continue;
+    }
+    const uncertain = [...new Set(ask.replaces ?? [])].filter((cardId) => {
+      const card = draft.view.get("cards", cardId);
+      return (
+        !run.answer_dispatch_tracking &&
+        inScope(card) &&
+        (card!.state === "decided" || card!.state === "done") &&
+        concurrentAnswer(card!) &&
+        card!.answer_dispatched === undefined
+      );
+    });
+    if (uncertain.length) {
+      for (const card of uncertain) rejected.push({ card, reason: "无法确认回答是否已派出，不能替换" });
       continue;
     }
     let created = cardFromReceipt(draft, run, "ask", ask);

@@ -1,0 +1,106 @@
+// Failure mode: a pre-upgrade publisher replaces a decision already dispatched before tracking existed.
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { test } from "node:test";
+import { decide } from "../kernel/decide.ts";
+import { empty, evolve, rows, type Fact } from "../kernel/evolve.ts";
+import { commit, openView } from "../kernel/store.ts";
+import { parseRules } from "../protocol/rules.ts";
+
+const env = { secret: "secret", publicUrl: "https://hub.test" };
+const rules = parseRules(readFileSync(new URL("./rules.fixture.json", import.meta.url), "utf8"), 0, "UTC");
+const ask = { title: "问题", text: "内容", options: ["是", "否"] };
+
+test("old claims cannot publish replacements when historical dispatch is unknown", () => {
+  const directory = mkdtempSync(join(tmpdir(), "replacement-upgrade-"));
+  let db = new DatabaseSync(join(directory, "hub.db"));
+  let view = openView(db, "test");
+  let now = 1000;
+  let oldFormat = true;
+  const act = (type: string, ...args: unknown[]) => {
+    const result = decide(view, { type, args }, now++, env);
+    const recorded = structuredClone(result.facts);
+    if (oldFormat)
+      for (const fact of recorded)
+        for (const change of fact.changes) {
+          if (change.row && change.table === "runs") delete change.row.answer_dispatch_tracking;
+          if (change.row && change.table === "cards") delete change.row.answer_dispatched;
+        }
+    view = commit(db, view, () => recorded);
+    return result.value;
+  };
+  act("rules", rules);
+  act("ingest", "app", { id: "a", type: "feedback.new", subject: "a" });
+  const first = act("claimNext", "w1", "first");
+  act("finish", first.run, first.token, { outcome: "done", ask: [ask] });
+  const old = rows(view, "cards")[0].id;
+  act("ingest", "app", { id: "publisher", type: "feedback.new", subject: "a" });
+  const publisher = act("claimNext", "w1", "publisher");
+  act("answer", old, { choice: 0 });
+  now += 302_000;
+  act("heartbeat", "w1", []);
+  act("sweep");
+  const worker = act("claimNext", "w1", "answer");
+  assert.equal(worker.context.answers[0].card, old);
+  act("finish", worker.run, worker.token, { outcome: "done" });
+  oldFormat = false;
+  db.close();
+  db = new DatabaseSync(join(directory, "hub.db"));
+  view = openView(db, "test");
+  const count = rows(view, "cards").length;
+  const receipt = { outcome: "done", ask: [{ ...ask, replaces: [old] }] };
+  const result = act("finish", publisher.run, publisher.token, receipt);
+  assert.deepEqual(result.rejected, [{ card: old, reason: "无法确认回答是否已派出，不能替换" }]);
+  assert.equal(rows(view, "cards").length, count);
+  assert.deepEqual(act("finish", publisher.run, publisher.token, receipt).rejected, result.rejected);
+  db.close();
+  rmSync(directory, { recursive: true, force: true });
+});
+
+for (const mode of ["old-replay", "old-receipt", "fresh"] as const)
+  test(`${mode} preserves upgrade compatibility`, () => {
+    let view = empty();
+    let now = 1000;
+    const facts: Fact[] = [];
+    let oldFormat = true;
+    const act = (type: string, ...args: unknown[]) => {
+      const result = decide(view, { type, args }, now++, env);
+      const recorded = structuredClone(result.facts);
+      if (oldFormat)
+        for (const fact of recorded)
+          for (const change of fact.changes) {
+            if (change.row && change.table === "runs") delete change.row.answer_dispatch_tracking;
+            if (change.row && change.table === "cards") delete change.row.answer_dispatched;
+          }
+      facts.push(...recorded);
+      view = evolve(view, recorded);
+      return result.value;
+    };
+    act("rules", rules);
+    act("ingest", "app", { id: "first", type: "feedback.new", subject: "a" });
+    const first = act("claimNext", "w1", "first");
+    act("finish", first.run, first.token, { outcome: "done", ask: [ask] });
+    const old = rows(view, "cards")[0].id;
+    act("ingest", "app", { id: "publisher", type: "feedback.new", subject: "a" });
+    let publisher = mode === "fresh" ? null : act("claimNext", "w1", "publisher");
+    oldFormat = false;
+    const rebuilt = evolve(empty(), facts);
+    view.close();
+    view = rebuilt;
+    if (mode === "fresh" || mode === "old-replay") publisher = act("claimNext", "w1", "publisher");
+    act("answer", old, { choice: 0 });
+    const replacement = mode === "old-receipt" ? ask : { ...ask, replaces: [old] };
+    const result = act("finish", publisher.run, publisher.token, { outcome: "done", ask: [replacement] });
+    if (mode === "old-replay") {
+      assert.deepEqual(result.rejected, [{ card: old, reason: "无法确认回答是否已派出，不能替换" }]);
+      assert.equal(rows(view, "cards").length, 1);
+    } else {
+      assert.deepEqual(result.rejected, []);
+      assert.equal(rows(view, "cards").length, 2);
+      assert.equal(Boolean(view.get("cards", old)!.superseded_by), mode === "fresh");
+    }
+    view.close();
+  });
