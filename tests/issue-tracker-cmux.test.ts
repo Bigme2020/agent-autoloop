@@ -1,4 +1,4 @@
-// Failure modes: cmux creates a workspace but acknowledges it in plain text, retry steals focus or duplicates entries, or reopening loses its Pi session.
+// Failure modes: cmux creates a workspace but acknowledges it in plain text, retry steals focus or duplicates entries, reopening loses its Pi session, or a naturally exited B leaves a stale surface.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
@@ -7,6 +7,43 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { alignmentEntry, developmentEntry } from "../examples/recipes/issue-tracker/cmux.ts";
 
+test("a closed development surface is replaced only after its original workspace is verified", () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-cmux-resume-"));
+  try {
+    const command = join(dir, "cmux"),
+      state = join(dir, "state.json");
+    writeFileSync(state, JSON.stringify({ surfaces: ["b-old"], calls: [] }));
+    writeFileSync(
+      command,
+      `#!${process.execPath}\nconst fs=require('node:fs'); const p=${JSON.stringify(state)}; const s=JSON.parse(fs.readFileSync(p)); const a=process.argv.slice(2); s.calls.push(a); fs.writeFileSync(p,JSON.stringify(s)); if(s.fail && a.includes(s.fail)) process.exit(1); let out={}; if(a.includes('list-panes')) out={panes:[{id:'pane-1'}]}; if(a.includes('list-pane-surfaces')) out={surfaces:s.surfaces.map(id=>({id}))}; if(a.includes('new-surface')) out={surface_id:'b-new'}; console.log(JSON.stringify(out));`,
+      { mode: 0o700 },
+    );
+    const entry = { window: "window-1", workspace: "workspace-1", surface: "a", session: "a-session" };
+    const path = join(dir, `${createHash("sha256").update("ABC-1").digest("hex")}.development.json`);
+    writeFileSync(path, JSON.stringify({ ...entry, surface: "b-old", session: "b-session", openCommand: "resume" }));
+    const resume = () => developmentEntry(command, dir, "ABC-1", entry, dir, "b-session", "resume");
+    assert.equal(resume().surface, "b-old");
+    let fake = JSON.parse(readFileSync(state, "utf8"));
+    fake.surfaces = [];
+    fake.fail = "list-panes";
+    writeFileSync(state, JSON.stringify(fake));
+    assert.throws(resume, /cmux unavailable/);
+    fake = JSON.parse(readFileSync(state, "utf8"));
+    assert.equal(fake.calls.filter((a: string[]) => a.includes("new-surface")).length, 0);
+    delete fake.fail;
+    writeFileSync(state, JSON.stringify(fake));
+    const replaced = resume();
+    assert.equal(replaced.surface, "b-new");
+    assert.equal(replaced.session, "b-session");
+    fake = JSON.parse(readFileSync(state, "utf8"));
+    const created = fake.calls.filter((a: string[]) => a.includes("new-surface"));
+    assert.equal(created.length, 1);
+    assert.equal(created[0][created[0].indexOf("--cwd") + 1], dir);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("development tab displays its bound reopen command in the background", () => {
   const dir = mkdtempSync(join(tmpdir(), "issue-cmux-b-"));
   try {
@@ -14,7 +51,7 @@ test("development tab displays its bound reopen command in the background", () =
       log = join(dir, "calls.json");
     writeFileSync(
       command,
-      `#!${process.execPath}\nconst fs=require('node:fs'); const a=process.argv.slice(2); fs.appendFileSync(${JSON.stringify(log)},JSON.stringify(a)+'\\n'); console.log(JSON.stringify(a.includes('new-surface')?{surface_id:'b-surface'}:{}));`,
+      `#!${process.execPath}\nconst fs=require('node:fs'); const a=process.argv.slice(2); fs.appendFileSync(${JSON.stringify(log)},JSON.stringify(a)+'\\n'); console.log(JSON.stringify(a.includes('new-surface')?{surface_id:'b-surface'}:a.includes('list-panes')?{panes:[{id:'pane'}]}:a.includes('list-pane-surfaces')?{surfaces:[]}:{}));`,
       { mode: 0o700 },
     );
     const entry = { workspace: "workspace-1", window: "window-1", surface: "a-surface", session: "a-session" };

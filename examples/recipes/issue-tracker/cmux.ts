@@ -268,18 +268,6 @@ export function developmentEntry(
 ): Entry {
   const hash = createHash("sha256").update(itemId).digest("hex");
   const path = join(stateDir, `${hash}.development.json`);
-  if (existsSync(path)) {
-    const saved = JSON.parse(readFileSync(path, "utf8"));
-    if (
-      saved.workspace === entry.workspace &&
-      saved.window === entry.window &&
-      saved.session === session &&
-      typeof saved.surface === "string" &&
-      saved.openCommand === openCommand
-    )
-      return saved;
-    if (saved.session !== session) throw new Error("Invalid development entry");
-  }
   const call = (...args: string[]) => {
     const result = spawnSync(command, ["--json", "--id-format", "uuids", ...args], {
       encoding: "utf8",
@@ -288,6 +276,47 @@ export function developmentEntry(
     if (result.error || result.status !== 0) throw new Error("cmux unavailable");
     return object(JSON.parse(result.stdout));
   };
+  const pendingPath = `${path}.pending`;
+  if (existsSync(pendingPath)) throw new Error("Development surface creation pending");
+  if (existsSync(path)) {
+    const saved = object(JSON.parse(readFileSync(path, "utf8")));
+    if (
+      saved.session !== session ||
+      typeof saved.window !== "string" ||
+      typeof saved.workspace !== "string" ||
+      typeof saved.surface !== "string" ||
+      !saved.surface
+    )
+      throw new Error("Invalid development entry");
+    const panes = call("list-panes", "--window", saved.window, "--workspace", saved.workspace).panes;
+    if (!Array.isArray(panes) || panes.length === 0) throw new Error("Invalid cmux panes");
+    const surfaces = panes.flatMap((value: unknown) => {
+      const pane = object(value);
+      if (typeof pane.id !== "string" || !pane.id) throw new Error("Invalid cmux pane");
+      const list = call(
+        "list-pane-surfaces",
+        "--window",
+        saved.window as string,
+        "--workspace",
+        saved.workspace as string,
+        "--pane",
+        pane.id,
+      ).surfaces;
+      if (!Array.isArray(list)) throw new Error("Missing cmux surface");
+      return list.map((value: unknown) => {
+        const surface = object(value);
+        if (typeof surface.id !== "string" || !surface.id) throw new Error("Invalid cmux surface");
+        return surface.id;
+      });
+    });
+    if (new Set(surfaces).size !== surfaces.length) throw new Error("Duplicate cmux surface identity");
+    if (surfaces.includes(saved.surface)) {
+      if (saved.window !== entry.window || saved.workspace !== entry.workspace || saved.openCommand !== openCommand)
+        throw new Error("Cannot identify development surface safely");
+      return { window: saved.window, workspace: saved.workspace, surface: saved.surface, session };
+    }
+  }
+  writeFileSync(pendingPath, "creating", { mode: 0o600, flag: "wx" });
   const created = call(
     "new-surface",
     "--window",
@@ -324,6 +353,7 @@ export function developmentEntry(
   const temporary = `${path}.${process.pid}.tmp`;
   writeFileSync(temporary, JSON.stringify(result), { mode: 0o600 });
   renameSync(temporary, path);
+  rmSync(pendingPath);
   return result;
 }
 
