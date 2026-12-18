@@ -1,10 +1,73 @@
 import { existsSync, linkSync, lstatSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
-import { dirname, isAbsolute } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline";
 import { HubError, hubClient } from "../../../protocol/client.ts";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
+
+export function ownerCardCurrent(state: string, item: string, about: string): boolean {
+  try {
+    const match = /^(issue-tracker-dispatch:[a-f0-9]{64})\nissue-route:([a-f0-9]{64})$/.exec(about);
+    if (!match) return false;
+    const digest = createHash("sha256").update(item).digest("hex");
+    if (existsSync(join(state, `${digest}.stopped.json`))) return false;
+    const route = JSON.parse(readFileSync(join(state, "agreement-routes", `${match[2]}.json`), "utf8"));
+    const currentPath = join(state, `${digest}.agreement-current.json`);
+    const current = existsSync(currentPath) ? readFileSync(currentPath, "utf8") : null;
+    return (
+      route.itemId === item &&
+      route.reference === match[1] &&
+      route.kind === "agreement" &&
+      typeof route.hash === "string" &&
+      /^[a-f0-9]{64}$/.test(route.hash) &&
+      (route.baseAgreement === null ||
+        (typeof route.baseAgreement === "string" && /^[a-f0-9]{64}$/.test(route.baseAgreement))) &&
+      current === route.baseAgreement
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function publishSavedOwnerCard(state: string, itemId: string, run: number, ask: unknown): boolean {
+  try {
+    if (!ask || typeof ask !== "object" || !("about" in ask) || typeof ask.about !== "string") return false;
+    const match = /^(issue-tracker-dispatch:[a-f0-9]{64})\nissue-route:([a-f0-9]{64})$/.exec(ask.about);
+    if (!match) return false;
+    const route = JSON.parse(readFileSync(join(state, "agreement-routes", `${match[2]}.json`), "utf8"));
+    if (
+      route.kind !== "agreement" ||
+      route.itemId !== itemId ||
+      route.reference !== match[1] ||
+      !("title" in ask) ||
+      route.title !== ask.title ||
+      !("options" in ask) ||
+      JSON.stringify(route.options) !== JSON.stringify(ask.options)
+    )
+      return false;
+    const origin = route.alignmentOrigin;
+    if (
+      !origin ||
+      typeof origin.round !== "string" ||
+      !/^[a-f0-9]{64}$/.test(origin.round) ||
+      typeof origin.session !== "string" ||
+      typeof origin.surface?.window !== "string" ||
+      typeof origin.surface?.workspace !== "string" ||
+      typeof origin.surface?.id !== "string"
+    )
+      return false;
+    return publishOwnerCard(
+      join(state, `${origin.round}.alignment-launch.json`),
+      { itemId, stage: "alignment", round: origin.round, session: origin.session },
+      origin.surface,
+      run,
+      ask.about,
+    );
+  } catch {
+    return false;
+  }
+}
 
 export function publishOwnerCard(
   path: string,
@@ -102,6 +165,10 @@ export async function confirmOwnerCard(target: { run: number; about: string }, s
     await delay(200);
   }
   if (!card || card.state !== "open" || typeof card.id !== "number" || typeof card.text !== "string") return;
+  if (card.text.startsWith("请在接单机上读完整份约定，再回答本卡。\n完整约定文件：")) {
+    process.stdout.write("完整约定需要另行查看，请使用需求确认卡。\n");
+    return;
+  }
   const options = typeof card.options === "string" ? JSON.parse(card.options) : card.options;
   if (
     !Array.isArray(options) ||

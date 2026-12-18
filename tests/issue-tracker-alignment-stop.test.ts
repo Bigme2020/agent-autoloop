@@ -8,7 +8,83 @@ import { once } from "node:events";
 import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { publishOwnerCard } from "../examples/recipes/issue-tracker/owner-confirmation.ts";
+import {
+  ownerCardCurrent,
+  publishOwnerCard,
+  publishSavedOwnerCard,
+} from "../examples/recipes/issue-tracker/owner-confirmation.ts";
+import { createHash } from "node:crypto";
+import { mkdirSync } from "node:fs";
+
+test("terminal handoff becomes invalid when the item stops or its agreement changes", () => {
+  const state = mkdtempSync(join(tmpdir(), "owner-route-"));
+  const item = "ITEM-A";
+  const digest = createHash("sha256").update(item).digest("hex");
+  const routeId = "b".repeat(64);
+  const agreement = "a".repeat(64);
+  const reference = `issue-tracker-dispatch:${"c".repeat(64)}`;
+  const about = `${reference}\nissue-route:${routeId}`;
+  try {
+    mkdirSync(join(state, "agreement-routes"));
+    writeFileSync(
+      join(state, "agreement-routes", `${routeId}.json`),
+      JSON.stringify({ itemId: item, reference, kind: "agreement", hash: agreement, baseAgreement: null }),
+    );
+    assert.equal(ownerCardCurrent(state, item, about), true);
+    writeFileSync(join(state, `${digest}.agreement-current.json`), "d".repeat(64));
+    assert.equal(ownerCardCurrent(state, item, about), false);
+    writeFileSync(
+      join(state, "agreement-routes", `${routeId}.json`),
+      JSON.stringify({ itemId: item, reference, kind: "agreement", hash: agreement, baseAgreement: "d".repeat(64) }),
+    );
+    assert.equal(ownerCardCurrent(state, item, about), true);
+    rmSync(join(state, `${digest}.agreement-current.json`));
+    writeFileSync(join(state, `${digest}.stopped.json`), "{}");
+    assert.equal(ownerCardCurrent(state, item, about), false);
+  } finally {
+    rmSync(state, { recursive: true, force: true });
+  }
+});
+
+test("cached confirmation republishes its original handoff without replacing a competitor", () => {
+  const state = mkdtempSync(join(tmpdir(), "owner-replay-"));
+  const itemId = "ITEM-A";
+  const round = "a".repeat(64);
+  const routeId = "b".repeat(64);
+  const reference = `issue-tracker-dispatch:${"c".repeat(64)}`;
+  const about = `${reference}\nissue-route:${routeId}`;
+  const surface = { window: "window", workspace: "workspace", id: "surface" };
+  const origin = { round, session: "session", surface };
+  const launch = join(state, `${round}.alignment-launch.json`);
+  const ask = { title: "Confirm", text: "Full agreement", options: ["确认逻辑开发", "继续讨论"], about };
+  try {
+    mkdirSync(join(state, "agreement-routes"));
+    writeFileSync(
+      launch,
+      JSON.stringify({
+        identity: { itemId, stage: "alignment", round, session: origin.session },
+        surface,
+        ownerHandoff: true,
+      }),
+    );
+    writeFileSync(
+      join(state, "agreement-routes", `${routeId}.json`),
+      JSON.stringify({
+        kind: "agreement",
+        itemId,
+        reference,
+        title: ask.title,
+        options: ask.options,
+        alignmentOrigin: origin,
+      }),
+    );
+    assert.equal(publishSavedOwnerCard(state, itemId, 42, ask), true);
+    assert.equal(publishSavedOwnerCard(state, itemId, 42, ask), true);
+    assert.equal(publishSavedOwnerCard(state, itemId, 43, ask), false);
+  } finally {
+    rmSync(state, { recursive: true, force: true });
+  }
+});
 
 test("final card handoff checks the complete original terminal identity", () => {
   const directory = mkdtempSync(join(tmpdir(), "owner-card-"));

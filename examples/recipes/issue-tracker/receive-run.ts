@@ -1,5 +1,5 @@
 import { runInTerminal } from "./run-in-terminal.ts";
-import { publishOwnerCard } from "./owner-confirmation.ts";
+import { publishOwnerCard, publishSavedOwnerCard } from "./owner-confirmation.ts";
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
@@ -1250,6 +1250,10 @@ receiver: try {
         if (resuming && stoppedResume(stateDir, stoppedItem)?.challenge !== resuming.challenge)
           throw new Error("Stop fence changed during recovery");
         rejectDelivered();
+        if (Array.isArray(cached.receipt?.ask)) {
+          for (const ask of cached.receipt.ask)
+            publishSavedOwnerCard(stateDir, stoppedItem, Number(process.env.AGENT_AUTOLOOP_RUN), ask);
+        }
         process.stdout.write(cachedReceipt);
       },
       true,
@@ -1883,7 +1887,9 @@ receiver: try {
               },
             }
           : {}),
-        ...(kind === "agreement" ? { baseAgreement: route?.baseAgreement ?? null } : {}),
+        ...(kind === "agreement"
+          ? { baseAgreement: route?.baseAgreement ?? null, alignmentOrigin: route?.alignmentOrigin }
+          : {}),
         ...(kind === "agreement" && typeof config.frontendSkill === "string" && config.frontendSkill
           ? { frontendSkill: config.frontendSkill }
           : {}),
