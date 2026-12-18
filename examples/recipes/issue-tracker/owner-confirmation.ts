@@ -61,7 +61,7 @@ export async function confirmOwnerCard(target: { run: number; about: string }, s
   };
   const config = JSON.parse(privateFile(configPath));
   const url = new URL(config.hubUrl);
-  if (url.protocol !== "http:" || !["127.0.0.1", "[::1]"].includes(url.hostname) || url.href !== `${url.origin}/`)
+  if (url.protocol !== "https:" || url.username || url.password || url.href !== `${url.origin}/`)
     throw new Error("Invalid owner hub");
   if (typeof config.ownerKeyFile !== "string") throw new Error("Missing owner key");
   const key = privateFile(config.ownerKeyFile).trim();
@@ -106,9 +106,8 @@ export async function confirmOwnerCard(target: { run: number; about: string }, s
     return;
   const safe = (text: string) => text.replace(/\p{C}/gu, (char) => (char === "\n" ? char : ""));
   await new Promise<void>((resolve, reject) => {
-    process.stdout.write(
-      `\n${safe(String(card?.title ?? ""))}\n${safe(String(card?.text))}\n输入 /confirm 确认。\n`,
-      (error) => (error ? reject(error) : resolve()),
+    process.stdout.write(`\n${safe(String(card?.title ?? ""))}\n${safe(String(card?.text))}\n`, (error) =>
+      error ? reject(error) : resolve(),
     );
   });
   const flush = spawnSync(
@@ -122,6 +121,7 @@ export async function confirmOwnerCard(target: { run: number; about: string }, s
   );
   if (flush.status !== 0) return;
   const reader = createInterface({ input: process.stdin, terminal: false });
+  const lines = reader[Symbol.asyncIterator]();
   const poll = setInterval(() => {
     if (stopped() || Date.now() >= deadline) return reader.close();
     void current()
@@ -131,7 +131,10 @@ export async function confirmOwnerCard(target: { run: number; about: string }, s
       .catch(() => reader.close());
   }, 1000);
   try {
-    for await (const line of reader) {
+    await new Promise<void>((resolve, reject) => {
+      process.stdout.write("输入 /confirm 确认。\n", (error) => (error ? reject(error) : resolve()));
+    });
+    for await (const line of { [Symbol.asyncIterator]: () => lines }) {
       if (line !== "/confirm") continue;
       const latest = await current();
       if (

@@ -1,11 +1,12 @@
 // Failure modes: a queued terminal command confirms before review, or a different run/card is answered.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { once } from "node:events";
 import { test } from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
+import { createServer, request } from "node:http";
+import { createServer as createHttpsServer } from "node:https";
 import { setup } from "./helpers.ts";
 import { hubClient } from "../protocol/client.ts";
 
@@ -23,6 +24,48 @@ writeFileSync(
 );
 process.env.AGENT_AUTOLOOP_RULES = rules;
 
+test("owner credentials are never sent to an unverified HTTP endpoint", { timeout: 10_000 }, async (t) => {
+  let requests = 0;
+  const server = createServer((_request, response) => {
+    requests++;
+    response.writeHead(500).end();
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const dir = mkdtempSync(join(process.cwd(), ".owner-confirm-test-"));
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const keyPath = join(dir, "key");
+  const configPath = join(dir, "config.json");
+  writeFileSync(keyPath, "secret", { mode: 0o600 });
+  writeFileSync(configPath, JSON.stringify({ hubUrl: `http://127.0.0.1:${address.port}`, ownerKeyFile: keyPath }), {
+    mode: 0o600,
+  });
+  const entry = new URL("../examples/recipes/issue-tracker/owner-confirmation.ts", import.meta.url).href;
+  const runner = join(dir, "runner.mjs");
+  writeFileSync(
+    runner,
+    `import {confirmOwnerCard} from ${JSON.stringify(entry)}; await confirmOwnerCard({run:1,about:"test"},()=>false).catch(()=>{});`,
+  );
+  const driver = join(dir, "driver.py");
+  writeFileSync(
+    driver,
+    `import os,pty,sys,fcntl,termios\nm,s=pty.openpty()\npid=os.fork()\nif pid==0:\n os.setsid(); fcntl.ioctl(s,termios.TIOCSCTTY,0); os.dup2(s,0); os.dup2(s,1); os.dup2(s,2); os.close(m); os.close(s); os.execv(sys.argv[1],[sys.argv[1],sys.argv[2]])\nos.close(s)\nwhile True:\n try:\n  if not os.read(m,4096): break\n except OSError: break\n_,status=os.waitpid(pid,0); sys.exit(os.waitstatus_to_exitcode(status))\n`,
+  );
+  const child = spawn("/usr/bin/python3", [driver, process.execPath, runner], {
+    env: { ...process.env, ISSUE_TRACKER_OWNER_CONFIRM_CONFIG: configPath },
+    stdio: ["ignore", "ignore", "ignore"],
+  });
+  t.after(() => child.kill("SIGKILL"));
+  await once(child, "close");
+  assert.equal(requests, 0);
+});
+
 test(
   "owner confirmation discards pre-review input and answers only the exact run card",
   { skip: process.platform !== "darwin", timeout: 20_000 },
@@ -31,16 +74,60 @@ test(
     const { serve } = await import("../host/http.ts");
     const key = runtime.addKey("owner", "owner-confirm-test");
     const server = serve(0);
+    await once(server, "listening");
     const privateDir = mkdtempSync(join(process.cwd(), ".owner-confirm-test-"));
+    const cert = join(privateDir, "cert.pem");
+    const certKey = join(privateDir, "cert-key.pem");
+    const generated = spawnSync(
+      "/usr/bin/openssl",
+      [
+        "req",
+        "-x509",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-keyout",
+        certKey,
+        "-out",
+        cert,
+        "-days",
+        "1",
+        "-subj",
+        "/CN=localhost",
+        "-addext",
+        "subjectAltName=IP:127.0.0.1",
+      ],
+      { stdio: "ignore" },
+    );
+    assert.equal(generated.status, 0);
+    const proxy = createHttpsServer({ key: readFileSync(certKey), cert: readFileSync(cert) }, (incoming, outgoing) => {
+      const upstream = request(
+        {
+          hostname: "127.0.0.1",
+          port: (server.address() as { port: number }).port,
+          method: incoming.method,
+          path: incoming.url,
+          headers: incoming.headers,
+        },
+        (response) => {
+          outgoing.writeHead(response.statusCode ?? 500, response.headers);
+          response.pipe(outgoing);
+        },
+      );
+      incoming.pipe(upstream);
+    });
+    proxy.listen(0, "127.0.0.1");
+    await once(proxy, "listening");
     t.after(() => {
+      proxy.closeAllConnections();
+      proxy.close();
       server.closeAllConnections();
       server.close();
       rmSync(privateDir, { recursive: true, force: true });
     });
-    await once(server, "listening");
-    const address = server.address();
+    const address = proxy.address();
     assert.ok(address && typeof address !== "string");
-    const url = `http://127.0.0.1:${address.port}`;
+    const url = `https://127.0.0.1:${address.port}`;
     const keyPath = join(privateDir, "key");
     const configPath = join(privateDir, "config.json");
     writeFileSync(keyPath, key, { mode: 0o600 });
@@ -68,22 +155,25 @@ test(
     const driver = join(privateDir, "driver.py");
     writeFileSync(
       driver,
-      `import os,pty,sys,fcntl,termios,select,time\nm,s=pty.openpty()\npid=os.fork()\nif pid==0:\n os.setsid(); fcntl.ioctl(s,termios.TIOCSCTTY,0); os.dup2(s,0); os.dup2(s,1); os.dup2(s,2); os.close(m); os.close(s); os.execv(sys.argv[1],[sys.argv[1],sys.argv[2]])\nos.close(s); os.write(m,b'/confirm\\n'); buf=b''\nwhile b'\\xe8\\xbe\\x93\\xe5\\x85\\xa5 /confirm' not in buf:\n r,_,_=select.select([m],[],[],10)\n if not r: print(repr(buf),flush=True); sys.exit(3)\n try: buf+=os.read(m,4096)\n except OSError: print(repr(buf),flush=True); sys.exit(4)\ntime.sleep(0.5); print('READY',flush=True); sys.stdin.readline(); os.write(m,b'/confirm\\n')\nwhile True:\n try:\n  data=os.read(m,4096)\n  if not data: break\n except OSError: break\n_,status=os.waitpid(pid,0); sys.exit(os.waitstatus_to_exitcode(status))\n`,
+      `import os,pty,sys,fcntl,termios,select,time\nm,s=pty.openpty()\npid=os.fork()\nif pid==0:\n os.setsid(); fcntl.ioctl(s,termios.TIOCSCTTY,0); os.dup2(s,0); os.dup2(s,1); os.dup2(s,2); os.close(m); os.close(s); os.execv(sys.argv[1],[sys.argv[1],sys.argv[2]])\nos.close(s); os.write(m,b'/confirm\\n'); buf=b''\nwhile b'\\xe8\\xbe\\x93\\xe5\\x85\\xa5 /confirm' not in buf:\n r,_,_=select.select([m],[],[],10)\n if not r: print(repr(buf),flush=True); sys.exit(3)\n try: buf+=os.read(m,4096)\n except OSError: print(repr(buf),flush=True); sys.exit(4)\nprint('READY',flush=True); sys.stdin.readline(); os.write(m,b'/confirm\\n')\nwhile True:\n try:\n  data=os.read(m,4096)\n  if not data: break\n except OSError: break\n_,status=os.waitpid(pid,0); sys.exit(os.waitstatus_to_exitcode(status))\n`,
     );
     const child = spawn("/usr/bin/python3", [driver, process.execPath, runner], {
-      env: { ...process.env, ISSUE_TRACKER_OWNER_CONFIRM_CONFIG: configPath },
+      env: { ...process.env, ISSUE_TRACKER_OWNER_CONFIRM_CONFIG: configPath, NODE_EXTRA_CA_CERTS: cert },
     });
     t.after(() => child.kill("SIGKILL"));
     let output = "";
-    child.stdout.on("data", (chunk) => {
-      output += String(chunk);
+    const ready = new Promise<void>((resolve) => {
+      const collect = (chunk: Buffer) => {
+        output += String(chunk);
+        if (output.includes("READY")) resolve();
+      };
+      child.stdout.on("data", collect);
+      child.stderr.on("data", collect);
     });
-    child.stderr.on("data", (chunk) => {
-      output += String(chunk);
-    });
-    for (let i = 0; i < 240 && !output.includes("READY"); i++) await delay(50);
-    assert.match(output, /READY/);
-    const owner = hubClient(url, key);
+    await ready;
+    const hubAddress = server.address();
+    assert.ok(hubAddress && typeof hubAddress !== "string");
+    const owner = hubClient(`http://127.0.0.1:${hubAddress.port}`, key);
     const state = await owner.state();
     const card = state.cards.find((entry: { title: string }) => entry.title === "Review");
     assert.ok(card, "pre-review input must not decide the card");
