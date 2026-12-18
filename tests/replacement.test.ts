@@ -43,7 +43,49 @@ test("published replacement records a concurrent answer and rejects another lane
   view.close();
 });
 
-test("late unknown publisher cannot replace an answer already claimed", () => {
+for (const status of ["claimed", "completed", "failed"] as const)
+  test(`late unknown publisher cannot replace an answer already ${status}`, () => {
+    let view = empty();
+    const facts: Parameters<typeof evolve>[1] extends Iterable<infer F> ? F[] : never = [];
+    let now = 1000;
+    const act = (type: string, ...args: unknown[]) => {
+      const result = decide(view, { type, args }, now++, env);
+      facts.push(...result.facts);
+      view = evolve(view, result.facts);
+      return result.value;
+    };
+    const ask = { title: "问题", text: "内容", options: ["是", "否"] };
+    act("rules", rules);
+    act("ingest", "app", { id: "a", type: "feedback.new", subject: "a" });
+    const first = act("claimNext", "w1", "first");
+    act("finish", first.run, first.token, { outcome: "done", ask: [ask] });
+    const old = rows(view, "cards")[0].id;
+    act("ingest", "app", { id: "next", type: "feedback.new", subject: "a" });
+    const publisher = act("claimNext", "w1", "publisher");
+    act("answer", old, { choice: 0 });
+    now += 302_000;
+    act("heartbeat", "w1", []);
+    act("sweep");
+    const worker = act("claimNext", "w1", "answer");
+    assert.equal(worker.context.answers[0].card, old);
+    if (status !== "claimed")
+      act("finish", worker.run, worker.token, { outcome: status === "failed" ? "failed" : "done" });
+    const rebuilt = evolve(empty(), facts);
+    view.close();
+    view = rebuilt;
+    const receipt = { outcome: "done", ask: [{ ...ask, key: "replacement", replaces: [old] }] };
+    const result = act("finish", publisher.run, publisher.token, receipt);
+    assert.deepEqual(result.rejected, [{ card: old, reason: "回答已派出，不能替换" }]);
+    assert.equal(view.get("cards", old)!.superseded_by, undefined);
+    assert.equal(
+      rows(view, "cards").some((card) => card.key?.includes("replacement")),
+      false,
+    );
+    assert.deepEqual(act("finish", publisher.run, publisher.token, receipt).rejected, result.rejected);
+    view.close();
+  });
+
+test("fresh answer merged into a failed retry remains replaceable", () => {
   let view = empty();
   let now = 1000;
   const act = (type: string, ...args: unknown[]) => {
@@ -57,23 +99,25 @@ test("late unknown publisher cannot replace an answer already claimed", () => {
   const first = act("claimNext", "w1", "first");
   act("finish", first.run, first.token, { outcome: "done", ask: [ask] });
   const old = rows(view, "cards")[0].id;
-  act("ingest", "app", { id: "next", type: "feedback.new", subject: "a" });
+  act("ingest", "app", { id: "publisher", type: "feedback.new", subject: "a" });
   const publisher = act("claimNext", "w1", "publisher");
-  act("answer", old, { choice: 0 });
   now += 302_000;
   act("heartbeat", "w1", []);
   act("sweep");
-  const worker = act("claimNext", "w1", "answer");
-  assert.equal(worker.context.answers[0].card, old);
-  const receipt = { outcome: "done", ask: [{ ...ask, key: "replacement", replaces: [old] }] };
-  const result = act("finish", publisher.run, publisher.token, receipt);
-  assert.deepEqual(result.rejected, [{ card: old, reason: "回答已派出，不能替换" }]);
-  assert.equal(view.get("cards", old)!.superseded_by, undefined);
-  assert.equal(
-    rows(view, "cards").some((card) => card.key?.includes("replacement")),
-    false,
-  );
-  assert.deepEqual(act("finish", publisher.run, publisher.token, receipt).rejected, result.rejected);
+  act("ingest", "app", { id: "retry", type: "feedback.new", subject: "a" });
+  const retry = act("claimNext", "w1", "retry");
+  assert.equal(retry.context.answers.length, 0);
+  act("answer", old, { choice: 0 });
+  act("finish", retry.run, retry.token, { outcome: "failed" });
+  const result = act("finish", publisher.run, publisher.token, {
+    outcome: "done",
+    ask: [{ ...ask, key: "replacement", replaces: [old] }],
+  });
+  assert.deepEqual(result.rejected, []);
+  const replacement = rows(view, "cards").find((card) => card.key?.includes("replacement"))!;
+  now += 302_000;
+  const followup = act("claimNext", "w1", "followup");
+  assert.equal(followup.context.answers[0].supersededBy, replacement.id);
   view.close();
 });
 

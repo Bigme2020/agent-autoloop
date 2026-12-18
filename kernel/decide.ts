@@ -256,6 +256,10 @@ function claimNext(draft: Draft, worker: string, claim: string) {
   const rules_version = held ? run.rules_version : draft.view.get("config", "rules")!.version;
   const claiming = { state: "claimed", claim, issued: draft.seq, seen_at: draft.at, rules_version, ...since };
   put(draft, "runs", run.id, { ...claiming, ...nulls("last_issued", "last_result", "last_answer") });
+  const eventIds = eventsOf(draft.view, run.id).map((event) => event.id);
+  for (const card of rows(draft.view, "cards", { answer_event: eventIds })) {
+    if (card.answer_dispatched === undefined) put(draft, "cards", card.id, { answer_dispatched: draft.seq });
+  }
   return jobOf(draft.view, draft.view.get("runs", run.id)!, draft.env);
 }
 
@@ -345,7 +349,7 @@ function applyReceipt(draft: Draft, run: Row, result: Result) {
     else rejected.push({ card: item.card, reason: "不在本轮核对范围" });
   }
   for (const ask of result.ask ?? []) {
-    const eligible = (card: Row | undefined) =>
+    const inScope = (card: Row | undefined) =>
       card &&
       card.kind === "ask" &&
       card.rule === run.rule &&
@@ -353,16 +357,18 @@ function applyReceipt(draft: Draft, run: Row, result: Result) {
       card.grp === run.grp &&
       card.source === sourceOf(draft.view, id) &&
       card.source !== null &&
-      card.created_at <= run.claimed_at &&
-      (card.state === "open" ||
-        (card.state === "decided" && card.decided_at >= run.claimed_at && !eventIds.includes(card.answer_event)));
+      card.created_at <= run.claimed_at;
+    const concurrentAnswer = (card: Row) => card.decided_at >= run.claimed_at && !eventIds.includes(card.answer_event);
+    const eligible = (card: Row | undefined) =>
+      inScope(card) && (card!.state === "open" || (card!.state === "decided" && concurrentAnswer(card!)));
     const dispatched = [...new Set(ask.replaces ?? [])].filter((cardId) => {
       const card = draft.view.get("cards", cardId);
-      if (!eligible(card) || card!.state !== "decided" || card!.answer_event === null) return false;
-      return rows(draft.view, "run_events", { event_id: card!.answer_event }).some((link) => {
-        const receiver = draft.view.get("runs", link.run_id);
-        return receiver && receiver.id !== id && (receiver.claimed_at !== null || receiver.attempts > 0);
-      });
+      return (
+        inScope(card) &&
+        (card!.state === "decided" || card!.state === "done") &&
+        concurrentAnswer(card!) &&
+        card!.answer_dispatched !== undefined
+      );
     });
     if (dispatched.length) {
       for (const card of dispatched) rejected.push({ card, reason: "回答已派出，不能替换" });
