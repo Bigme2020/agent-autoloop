@@ -105,19 +105,20 @@ writeFileSync(
 );
 writeFileSync(
   pi,
-  `#!${process.execPath}\nimport {readFileSync,appendFileSync,existsSync,writeFileSync,rmSync} from 'node:fs'; import extension from ${JSON.stringify(new URL("../examples/recipes/issue-tracker/receive-extension.ts", import.meta.url).href)}; if(!process.argv.includes('rpc')) {if(!process.argv.includes('/ship-logic')) {const input=JSON.parse(readFileSync(3,'utf8')); if(input.tracker.item.description!=='requirements' && input.previousTracker?.item.description!=='requirements') process.exit(8);} appendFileSync(process.env.FAKE_PI_LOG,JSON.stringify(process.argv)+'\\n'); const output=process.argv.includes('/ship-logic') ? process.env.FAKE_DEVELOPMENT_OUTPUT ?? '需要确认开发细节\\n\\n\\x60\\x60\\x60agent-autoloop\\n{"ask":[{"title":"开发问题","text":"请选择","options":["继续","稍后"]}]}\\n\\x60\\x60\\x60' : process.env.FAKE_PI_OUTPUT ?? '范围已整理\\n\\n\\x60\\x60\\x60agent-autoloop\\n{"ask":[{"title":"请确认","text":"核对范围","options":["继续","稍后"]}]}\\n\\x60\\x60\\x60'; const lifecycle=process.argv.find(a=>a.endsWith('/alignment-lifecycle.ts')); if(lifecycle && existsSync(${JSON.stringify(cmuxState)}+'.cancel-fixture')) { const {spawn}=await import('node:child_process'); const child=spawn(process.execPath,['-e','process.on(\"SIGTERM\",()=>{});setInterval(()=>{},1000)'],{stdio:'ignore'}); writeFileSync(${JSON.stringify(cmuxState)}+'.cancel-fixture.active',JSON.stringify([process.pid,child.pid,process.ppid])); await new Promise(resolve=>child.once('exit',resolve)); } if(lifecycle) { const {default: install}=await import(lifecycle); install({registerCommand(name,command){if(name==='pause' && output==='fixture-pause') command.handler('',{abort(){},shutdown(){}})},on(name,handler){if(name==='agent_settled') handler({aborted:false},{sessionManager:{getEntries:()=>[{type:'message',message:{role:'assistant',stopReason:'stop',content:[{type:'text',text:output}]}}]},shutdown(){}});}}); } else console.log(output); } else {if(existsSync(${JSON.stringify(trackerDown)})) process.exit(7); const item=JSON.parse(readFileSync(process.env.FAKE_ITEM,'utf8')); let start; extension({events:{emit(_n,r){if(r.tool==='issue_tracker_publish_activity') { appendFileSync(process.env.FAKE_PROGRESS_LOG ?? ${JSON.stringify(progressLog)},JSON.stringify(r.args)+'\\n'); const ledger=process.env.FAKE_PROGRESS_LEDGER ?? ${JSON.stringify(join(home, "progress-ledger.json"))}; const entries=existsSync(ledger)?JSON.parse(readFileSync(ledger,'utf8')):{}; entries[r.args.metadata.idempotencyKey] ??= r.args; writeFileSync(ledger,JSON.stringify(entries)); const lost=${JSON.stringify(join(home, "lose-progress"))}; if(existsSync(lost) && ((readFileSync(lost,'utf8')==='commit' && r.args.data.activity.content.startsWith('本地提交：')) || (readFileSync(lost,'utf8')==='realignment' && r.args.data.activity.content.startsWith('需求已更新')))) { rmSync(lost); r.result=Promise.resolve({ok:false,error:new Error('response lost')}); return; }} const rows=item.children ? [item,...item.children] : [item]; const offset=r.args.metadata?.page?.offset; const body=r.tool==='issue_tracker_search'?{metadata:{page:{offset,total:1,nextOffset:null}},data:{items:[item],treeItems:rows}}:{data:rows.find(row=>row.id===r.args.data.target.id)}; r.result=Promise.resolve({ok:true,result:{details:{mcpResult:{structuredContent:body}}}})}},on(_n,fn){start=fn}}); await start({}, {shutdown(){}});}`,
+  `#!${process.execPath}\nimport {readFileSync,appendFileSync,existsSync,writeFileSync,rmSync} from 'node:fs'; import extension from ${JSON.stringify(new URL("../examples/recipes/issue-tracker/receive-extension.ts", import.meta.url).href)}; if(!process.argv.includes('rpc')) {if(!process.argv.includes('/ship-logic')) {const input=JSON.parse(readFileSync(3,'utf8')); if(input.tracker.item.description!=='requirements' && input.previousTracker?.item.description!=='requirements') process.exit(8);} appendFileSync(process.env.FAKE_PI_LOG,JSON.stringify(process.argv)+'\\n'); const output=process.argv.includes('/ship-logic') ? process.env.FAKE_DEVELOPMENT_OUTPUT ?? '需要确认开发细节\\n\\n\\x60\\x60\\x60agent-autoloop\\n{"ask":[{"title":"开发问题","text":"请选择","options":["继续","稍后"]}]}\\n\\x60\\x60\\x60' : process.env.FAKE_PI_OUTPUT ?? '范围已整理\\n\\n\\x60\\x60\\x60agent-autoloop\\n{"ask":[{"title":"请确认","text":"核对范围","options":["继续","稍后"]}]}\\n\\x60\\x60\\x60'; const lifecycle=process.argv.find(a=>a.endsWith('/alignment-lifecycle.ts')); if (lifecycle && process.argv.includes('/ship-logic')) { const data=JSON.parse(readFileSync(3,'utf8')); writeFileSync(${JSON.stringify(join(home, "agreement.json"))},JSON.stringify(data.agreement)); writeFileSync(${JSON.stringify(developmentContext)},JSON.stringify(data.answers)); } if(lifecycle && existsSync(${JSON.stringify(cmuxState)}+'.cancel-fixture')) { const {spawn}=await import('node:child_process'); const child=spawn(process.execPath,['-e','process.on(\"SIGTERM\",()=>{});setInterval(()=>{},1000)'],{stdio:'ignore'}); writeFileSync(${JSON.stringify(cmuxState)}+'.cancel-fixture.active',JSON.stringify([process.pid,child.pid,process.ppid])); await new Promise(resolve=>child.once('exit',resolve)); } if(lifecycle) { const {default: install}=await import(lifecycle); install({registerCommand(name,command){if(name==='pause' && output==='fixture-pause') command.handler('',{abort(){},shutdown(){}})},on(name,handler){if(name==='agent_settled') handler({aborted:false},{sessionManager:{getEntries:()=>[{type:'message',message:{role:'assistant',stopReason:'stop',content:[{type:'text',text:output}]}}]},shutdown(){}});}}); } else console.log(output); } else {if(existsSync(${JSON.stringify(trackerDown)})) process.exit(7); const item=JSON.parse(readFileSync(process.env.FAKE_ITEM,'utf8')); let start; extension({events:{emit(_n,r){if(r.tool==='issue_tracker_publish_activity') { appendFileSync(process.env.FAKE_PROGRESS_LOG ?? ${JSON.stringify(progressLog)},JSON.stringify(r.args)+'\\n'); const ledger=process.env.FAKE_PROGRESS_LEDGER ?? ${JSON.stringify(join(home, "progress-ledger.json"))}; const entries=existsSync(ledger)?JSON.parse(readFileSync(ledger,'utf8')):{}; entries[r.args.metadata.idempotencyKey] ??= r.args; writeFileSync(ledger,JSON.stringify(entries)); const lost=${JSON.stringify(join(home, "lose-progress"))}; if(existsSync(lost) && ((readFileSync(lost,'utf8')==='commit' && r.args.data.activity.content.startsWith('本地提交：')) || (readFileSync(lost,'utf8')==='realignment' && r.args.data.activity.content.startsWith('需求已更新')))) { rmSync(lost); r.result=Promise.resolve({ok:false,error:new Error('response lost')}); return; }} const rows=item.children ? [item,...item.children] : [item]; const offset=r.args.metadata?.page?.offset; const body=r.tool==='issue_tracker_search'?{metadata:{page:{offset,total:1,nextOffset:null}},data:{items:[item],treeItems:rows}}:{data:rows.find(row=>row.id===r.args.data.target.id)}; r.result=Promise.resolve({ok:true,result:{details:{mcpResult:{structuredContent:body}}}})}},on(_n,fn){start=fn}}); await start({}, {shutdown(){}});}`,
   { mode: 0o700 },
 );
 writeFileSync(
   launcher,
-  `#!${process.execPath}\nimport {spawn,spawnSync} from 'node:child_process'; import {existsSync,readFileSync,writeFileSync,appendFileSync} from 'node:fs'; if(process.env.ISSUE_TRACKER_RECEIVER_CONFIG || process.env.ISSUE_TRACKER_SOURCE_KEY_FILE) process.exit(9); const phase=process.argv[2]; if(phase==='preflight') {console.log(JSON.stringify({uid:process.getuid()+1,writable:[]})); process.exit(0);} appendFileSync(process.env.FAKE_LAUNCH_LOG ?? ${JSON.stringify(launchLog)},phase+'\\n'); appendFileSync(${JSON.stringify(itemLaunchLog)},JSON.stringify({phase,cwd:process.cwd()})+'\\n'); if(phase==='development') {writeFileSync(${JSON.stringify(join(home, "agreement.json"))},readFileSync(3)); writeFileSync(${JSON.stringify(developmentContext)},readFileSync(4)); if(existsSync(${JSON.stringify(developmentEdit)})) writeFileSync('file',readFileSync(${JSON.stringify(developmentEdit)})); if(existsSync(${JSON.stringify(developmentRefAction)})) {const a=JSON.parse(readFileSync(${JSON.stringify(developmentRefAction)},'utf8')); const r=spawnSync('git',['update-ref',a.ref,a.next,a.old]); if(r.status!==0) process.exit(10);}} const terminal=process.argv.some(a=>a.endsWith('/alignment-lifecycle.ts')); const output=${JSON.stringify(alignmentOutput)};
+  `#!${process.execPath}\nimport {spawn,spawnSync} from 'node:child_process'; import {existsSync,readFileSync,writeFileSync,appendFileSync} from 'node:fs'; if(process.env.ISSUE_TRACKER_RECEIVER_CONFIG || process.env.ISSUE_TRACKER_SOURCE_KEY_FILE) process.exit(9); const phase=process.argv[2]; if(phase==='preflight') {console.log(JSON.stringify({uid:process.getuid()+1,writable:[]})); process.exit(0);} appendFileSync(process.env.FAKE_LAUNCH_LOG ?? ${JSON.stringify(launchLog)},phase+'\\n'); appendFileSync(${JSON.stringify(itemLaunchLog)},JSON.stringify({phase,cwd:process.cwd()})+'\\n'); const terminal=process.argv.some(a=>a.endsWith('/alignment-lifecycle.ts')); if(phase==='development' && !terminal) {writeFileSync(${JSON.stringify(join(home, "agreement.json"))},readFileSync(3)); writeFileSync(${JSON.stringify(developmentContext)},readFileSync(4)); if(existsSync(${JSON.stringify(developmentEdit)})) writeFileSync('file',readFileSync(${JSON.stringify(developmentEdit)})); if(existsSync(${JSON.stringify(developmentRefAction)})) {const a=JSON.parse(readFileSync(${JSON.stringify(developmentRefAction)},'utf8')); const r=spawnSync('git',['update-ref',a.ref,a.next,a.old]); if(r.status!==0) process.exit(10);}} const output=${JSON.stringify(alignmentOutput)};
 // Match the installed launcher's lifetime when the caller times out.
-if (phase === 'alignment' && process.argv[6] === '--recover') {
+const recover = process.argv[6] === '--recover';
+if (recover) {
   const child = spawn(process.argv[3], process.argv.slice(4), { stdio: ['inherit','inherit','inherit','ignore',4] });
   process.on('SIGTERM', () => child.kill('SIGKILL'));
   child.once('exit', (code) => process.exit(code ?? 1));
 } else {
-const r=spawnSync(process.argv[3],process.argv.slice(4),{stdio:phase==='development'?['inherit','inherit','inherit',3,4]:phase==='alignment'?['inherit','inherit','inherit',process.argv[6]==='--recover'?'ignore':3,...(terminal?[4]:[])]:['inherit','inherit','inherit',3],env:{...process.env,FAKE_PI_LOG:${JSON.stringify(piLog)},...(existsSync(output)?{FAKE_PI_OUTPUT:readFileSync(output,'utf8')}:{}),...(existsSync(${JSON.stringify(developmentOutput)})?{FAKE_DEVELOPMENT_OUTPUT:readFileSync(${JSON.stringify(developmentOutput)},'utf8')}:{})}}); process.exit(r.status ?? 1); }`,
+const r=spawnSync(process.argv[3],process.argv.slice(4),{stdio:terminal || phase==='development'?['inherit','inherit','inherit',3,4]:['inherit','inherit','inherit',3],env:{...process.env,FAKE_PI_LOG:${JSON.stringify(piLog)},...(existsSync(output)?{FAKE_PI_OUTPUT:readFileSync(output,'utf8')}:{}),...(existsSync(${JSON.stringify(developmentOutput)})?{FAKE_DEVELOPMENT_OUTPUT:readFileSync(${JSON.stringify(developmentOutput)},'utf8')}:{})}}); process.exit(r.status ?? 1); }`,
   { mode: 0o700 },
 );
 writeFileSync(
@@ -5202,7 +5203,15 @@ test("distinct accepted agreements retry only their exact pending progress check
   assert.equal(readFileSync(checkpointPath("card:unrelated"), "utf8"), JSON.stringify(unrelatedBefore));
 });
 
-test("confirmation of the complete agreement starts an independent development session", async () => {
+test("confirmation of the complete agreement starts an independent development session", async (t) => {
+  const config = readFileSync(configPath, "utf8");
+  writeFileSync(configPath, JSON.stringify({ ...JSON.parse(config), interactiveDevelopment: true }));
+  const asynchronous = `${cmuxState}.async-fixture`;
+  writeFileSync(asynchronous, "");
+  t.after(() => {
+    writeFileSync(configPath, config);
+    rmSync(asynchronous, { force: true });
+  });
   const next = { ...item, id: "ABC-2", rootId: "ABC-2" };
   writeFileSync(itemPath, JSON.stringify(next));
   writeFileSync(
@@ -5249,6 +5258,11 @@ test("confirmation of the complete agreement starts an independent development s
   assert.ok(alignment && development);
   assert.notEqual(session(alignment), session(development));
   assert.ok(development.includes("/ship-logic"));
+  const cmuxCalls: string[][] = JSON.parse(readFileSync(cmuxState, "utf8")).calls;
+  assert.ok(
+    cmuxCalls.some((args) => args.includes("respawn-pane") && args.includes("surface-2")),
+    "B must run on its cmux surface",
+  );
   assert.equal(
     JSON.parse(readFileSync(join(home, "agreement.json"), "utf8")).text,
     "范围：头像预览\n验收项：显示头像\n待验项：真机",
@@ -5262,15 +5276,27 @@ test("confirmation of the complete agreement starts an independent development s
     .filter((entry) => entry.data.target.id === next.id);
   assert.equal(beforeCommit.length, 1);
   assert.match(beforeCommit[0].data.activity.content, /需求已确认/);
+  writeFileSync(developmentOutput, "fixture-pause");
+  t.after(() => rmSync(developmentOutput, { force: true }));
   await owner.answer(developmentCard.id, { choice: 0 });
   for (let i = 0; i < 150; i++) {
     await worker.tick();
-    if (calls().length >= 3 && worker.entries().length === 0) break;
+    if ((await owner.state()).cards.some((c: { title: string }) => c.title === "开发已暂停")) break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  const paused = (await owner.state()).cards.find((c: { title: string }) => c.title === "开发已暂停");
+  assert.ok(paused);
+  assert.equal(calls().length, 3);
+  rmSync(developmentOutput);
+  await owner.answer(paused.id, { choice: 0 });
+  for (let i = 0; i < 150; i++) {
+    await worker.tick();
+    if (calls().length >= 4 && worker.entries().length === 0) break;
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
   const resumed = calls();
-  assert.equal(resumed.length, 3);
-  assert.equal(session(development), session(resumed[2]));
+  assert.equal(resumed.length, 4);
+  assert.deepEqual(resumed.slice(1).map(session), Array(3).fill(session(development)));
   writeFileSync(
     alignmentOutput,
     `继续对齐\n\n\`\`\`agent-autoloop\n${JSON.stringify({
@@ -5294,10 +5320,10 @@ test("confirmation of the complete agreement starts an independent development s
   await owner.answer(ordinary.id, { choice: 0 });
   for (let i = 0; i < 150; i++) {
     await worker.tick();
-    if (calls().length >= 5 && worker.entries().length === 0) break;
+    if (calls().length >= 6 && worker.entries().length === 0) break;
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
-  assert.deepEqual(calls().slice(3).map(session), [session(alignment), session(alignment)]);
+  assert.deepEqual(calls().slice(4).map(session), [session(alignment), session(alignment)]);
   rmSync(alignmentOutput);
 });
 
