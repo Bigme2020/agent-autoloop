@@ -5261,213 +5261,243 @@ test("distinct accepted agreements retry only their exact pending progress check
   assert.equal(readFileSync(checkpointPath("card:unrelated"), "utf8"), JSON.stringify(unrelatedBefore));
 });
 
-// Failure mode: the original A terminal loses the later agreement handoff, answers a competing card, or starts B twice on replay.
-test(
-  "original A terminal confirms the later receiver agreement and starts B once",
-  { skip: process.platform !== "darwin", timeout: 60_000 },
-  async (t) => {
-    const dir = mkdtempSync(join(process.cwd(), ".owner-handoff-test-"));
-    const cert = join(dir, "cert.pem");
-    const certKey = join(dir, "cert-key.pem");
-    assert.equal(
-      spawnSync(
-        "/usr/bin/openssl",
-        [
-          "req",
-          "-x509",
-          "-newkey",
-          "rsa:2048",
-          "-nodes",
-          "-keyout",
-          certKey,
-          "-out",
-          cert,
-          "-days",
-          "1",
-          "-subj",
-          "/CN=localhost",
-          "-addext",
-          "subjectAltName=IP:127.0.0.1",
-        ],
-        { stdio: "ignore" },
-      ).status,
-      0,
-    );
-    const proxy = createHttpsServer({ key: readFileSync(certKey), cert: readFileSync(cert) }, (incoming, outgoing) => {
-      const upstream = request(
+// Failure mode: the original A terminal loses the full agreement or workspace, answers a competing card, or starts B twice when terminal and card confirmations race.
+for (const cardFirst of [false, true])
+  test(
+    `original A terminal and ${cardFirst ? "card-first" : "terminal-first"} confirmation start B once`,
+    { skip: process.platform !== "darwin", timeout: 60_000 },
+    async (t) => {
+      const dir = mkdtempSync(join(process.cwd(), ".owner-handoff-test-"));
+      const cert = join(dir, "cert.pem");
+      const certKey = join(dir, "cert-key.pem");
+      assert.equal(
+        spawnSync(
+          "/usr/bin/openssl",
+          [
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            certKey,
+            "-out",
+            cert,
+            "-days",
+            "1",
+            "-subj",
+            "/CN=localhost",
+            "-addext",
+            "subjectAltName=IP:127.0.0.1",
+          ],
+          { stdio: "ignore" },
+        ).status,
+        0,
+      );
+      const proxy = createHttpsServer(
+        { key: readFileSync(certKey), cert: readFileSync(cert) },
+        (incoming, outgoing) => {
+          const upstream = request(
+            {
+              hostname: "127.0.0.1",
+              port: address.port,
+              method: incoming.method,
+              path: incoming.url,
+              headers: incoming.headers,
+            },
+            (response) => {
+              outgoing.writeHead(response.statusCode ?? 500, response.headers);
+              response.pipe(outgoing);
+            },
+          );
+          incoming.pipe(upstream);
+        },
+      );
+      proxy.listen(0, "127.0.0.1");
+      await once(proxy, "listening");
+      const proxyAddress = proxy.address();
+      assert.ok(proxyAddress && typeof proxyAddress !== "string");
+      const keyPath = join(dir, "key");
+      const ownerConfig = join(dir, "config.json");
+      writeFileSync(keyPath, ownerKey, { mode: 0o600 });
+      writeFileSync(
+        ownerConfig,
+        JSON.stringify({ hubUrl: `https://127.0.0.1:${proxyAddress.port}`, ownerKeyFile: keyPath }),
+        { mode: 0o600 },
+      );
+      const output = join(dir, "terminal.log");
+      const go = join(dir, "go");
+      const driver = join(dir, "driver.py");
+      writeFileSync(
+        driver,
+        `import os,pty,sys,fcntl,termios,select,time\nm,s=pty.openpty()\npid=os.fork()\nif pid==0:\n os.setsid(); fcntl.ioctl(s,termios.TIOCSCTTY,0); os.dup2(s,0); os.dup2(s,1); os.dup2(s,2); os.close(m); os.close(s); os.environ['ISSUE_TRACKER_OWNER_CONFIRM_CONFIG']=sys.argv[2]; os.environ['NODE_EXTRA_CA_CERTS']=sys.argv[3]; os.execl('/bin/sh','sh','-c','exec '+sys.argv[1])\nos.close(s); sent=False\nwhile True:\n r,_,_=select.select([m],[],[],0.05)\n if r:\n  try: data=os.read(m,4096)\n  except OSError: break\n  if not data: break\n  with open(sys.argv[4],'ab') as f: f.write(data)\n if not sent and os.path.exists(sys.argv[5]): os.write(m,b'/confirm\\n'); open(sys.argv[5]+'.sent','w').close(); sent=True\nos.waitpid(pid,0)\n`,
+      );
+      const previousConfig = readFileSync(configPath, "utf8");
+      const previousItem = readFileSync(itemPath, "utf8");
+      const fixture = `${cmuxState}.pty-fixture`;
+      const asyncFixture = `${cmuxState}.async-fixture`;
+      writeFileSync(fixture, JSON.stringify({ driver, config: ownerConfig, cert, output, go }));
+      writeFileSync(asyncFixture, "");
+      writeFileSync(
+        configPath,
+        JSON.stringify({ ...JSON.parse(previousConfig), interactiveAlignment: true, interactiveDevelopment: true }),
+      );
+      t.after(() => {
+        if (existsSync(`${cmuxState}.pty-pid`)) {
+          try {
+            process.kill(-Number(readFileSync(`${cmuxState}.pty-pid`, "utf8")), "SIGKILL");
+          } catch {}
+        }
+        proxy.closeAllConnections();
+        proxy.close();
+        writeFileSync(configPath, previousConfig);
+        writeFileSync(itemPath, previousItem);
+        for (const path of [
+          fixture,
+          asyncFixture,
+          `${cmuxState}.pty-pid`,
+          alignmentOutput,
+          developmentOutput,
+          developmentEdit,
+        ])
+          rmSync(path, { force: true });
+        rmSync(dir, { recursive: true, force: true });
+      });
+      const competingTitle = `另一张卡 ${cardFirst}`;
+      const competingId = `owner-handoff-competing-${cardFirst}`;
+      hub.ingest("issue-tracker", { id: competingId, type: "issue.ready", subject: competingId }, Date.now());
+      const competingRun = hub.claimNext("receiver", "competing-fixture", Date.now());
+      assert.ok(competingRun);
+      hub.finish(
+        competingRun.run,
+        competingRun.token,
         {
-          hostname: "127.0.0.1",
-          port: address.port,
-          method: incoming.method,
-          path: incoming.url,
-          headers: incoming.headers,
+          outcome: "done",
+          summary: "competing",
+          ask: [{ title: competingTitle, text: "不应被确认", options: ["确认逻辑开发", "继续讨论"] }],
         },
-        (response) => {
-          outgoing.writeHead(response.statusCode ?? 500, response.headers);
-          response.pipe(outgoing);
-        },
+        Date.now(),
       );
-      incoming.pipe(upstream);
-    });
-    proxy.listen(0, "127.0.0.1");
-    await once(proxy, "listening");
-    const proxyAddress = proxy.address();
-    assert.ok(proxyAddress && typeof proxyAddress !== "string");
-    const keyPath = join(dir, "key");
-    const ownerConfig = join(dir, "config.json");
-    writeFileSync(keyPath, ownerKey, { mode: 0o600 });
-    writeFileSync(
-      ownerConfig,
-      JSON.stringify({ hubUrl: `https://127.0.0.1:${proxyAddress.port}`, ownerKeyFile: keyPath }),
-      { mode: 0o600 },
-    );
-    const output = join(dir, "terminal.log");
-    const go = join(dir, "go");
-    const driver = join(dir, "driver.py");
-    writeFileSync(
-      driver,
-      `import os,pty,sys,fcntl,termios,select,time\nm,s=pty.openpty()\npid=os.fork()\nif pid==0:\n os.setsid(); fcntl.ioctl(s,termios.TIOCSCTTY,0); os.dup2(s,0); os.dup2(s,1); os.dup2(s,2); os.close(m); os.close(s); os.environ['ISSUE_TRACKER_OWNER_CONFIRM_CONFIG']=sys.argv[2]; os.environ['NODE_EXTRA_CA_CERTS']=sys.argv[3]; os.execl('/bin/sh','sh','-c','exec '+sys.argv[1])\nos.close(s); sent=False\nwhile True:\n r,_,_=select.select([m],[],[],0.05)\n if r:\n  try: data=os.read(m,4096)\n  except OSError: break\n  if not data: break\n  with open(sys.argv[4],'ab') as f: f.write(data)\n if not sent and os.path.exists(sys.argv[5]): os.write(m,b'/confirm\\n'); sent=True\nos.waitpid(pid,0)\n`,
-    );
-    const previousConfig = readFileSync(configPath, "utf8");
-    const previousItem = readFileSync(itemPath, "utf8");
-    const fixture = `${cmuxState}.pty-fixture`;
-    const asyncFixture = `${cmuxState}.async-fixture`;
-    writeFileSync(fixture, JSON.stringify({ driver, config: ownerConfig, cert, output, go }));
-    writeFileSync(asyncFixture, "");
-    writeFileSync(
-      configPath,
-      JSON.stringify({ ...JSON.parse(previousConfig), interactiveAlignment: true, interactiveDevelopment: true }),
-    );
-    t.after(() => {
-      if (existsSync(`${cmuxState}.pty-pid`)) {
-        try {
-          process.kill(-Number(readFileSync(`${cmuxState}.pty-pid`, "utf8")), "SIGKILL");
-        } catch {}
-      }
-      proxy.closeAllConnections();
-      proxy.close();
-      writeFileSync(configPath, previousConfig);
-      writeFileSync(itemPath, previousItem);
-      for (const path of [
-        fixture,
-        asyncFixture,
-        `${cmuxState}.pty-pid`,
+      const competing = (await owner.state()).cards.find((card: { title: string }) => card.title === competingTitle);
+      assert.ok(competing);
+      const next = { ...item, id: `OWNER-HANDOFF-${cardFirst}`, rootId: `OWNER-HANDOFF-${cardFirst}` };
+      writeFileSync(itemPath, JSON.stringify(next));
+      const title = "终端确认原始约定";
+      writeFileSync(
         alignmentOutput,
-        developmentOutput,
-        developmentEdit,
-      ])
-        rmSync(path, { force: true });
-      rmSync(dir, { recursive: true, force: true });
-    });
-    const competingId = "owner-handoff-competing";
-    hub.ingest("issue-tracker", { id: competingId, type: "issue.ready", subject: competingId }, Date.now());
-    const competingRun = hub.claimNext("receiver", "competing-fixture", Date.now());
-    assert.ok(competingRun);
-    hub.finish(
-      competingRun.run,
-      competingRun.token,
-      {
-        outcome: "done",
-        summary: "competing",
-        ask: [{ title: "另一张卡", text: "不应被确认", options: ["确认逻辑开发", "继续讨论"] }],
-      },
-      Date.now(),
-    );
-    const competing = (await owner.state()).cards.find((card: { title: string }) => card.title === "另一张卡");
-    assert.ok(competing);
-    const next = { ...item, id: "OWNER-HANDOFF", rootId: "OWNER-HANDOFF" };
-    writeFileSync(itemPath, JSON.stringify(next));
-    const title = "终端确认原始约定";
-    writeFileSync(
-      alignmentOutput,
-      `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-confirm", title, text: "范围：头像预览\n验收项：程序显示 verified edit\n待验项：无", options: ["确认整份约定", "继续讨论"] }] })}\n\`\`\``,
-    );
-    await source.event({
-      id: "owner-handoff",
-      type: "issue.ready",
-      subject: next.id,
-      summary: "ready",
-      detail: JSON.stringify({ id: next.id, title: next.title, excluded: [], unassigned: [] }),
-    });
-    let design;
-    for (let i = 0; i < 300; i++) {
-      await worker.tick();
-      design = (await owner.state()).cards.find(
-        (card: { title: string; state: string }) => card.title === title && card.state === "open",
+        `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-confirm", title, text: "范围：头像预览\n验收项：程序显示 verified edit\n待验项：无", options: ["确认整份约定", "继续讨论"] }] })}\n\`\`\``,
       );
-      if (design && worker.entries().length === 0) break;
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    }
-    assert.ok(design, "first receiver run must publish the design choice");
-    const originalTerminal = readFileSync(`${cmuxState}.pty-pid`, "utf8");
-    const confirmation = await chooseDesign(design);
-    assert.equal(readFileSync(`${cmuxState}.pty-pid`, "utf8"), originalTerminal);
-    for (let i = 0; i < 300; i++) {
-      if (existsSync(output) && readFileSync(output, "utf8").includes("输入 /confirm")) break;
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    }
-    assert.match(
-      readFileSync(output, "utf8"),
-      /输入 \/confirm/,
-      "original A terminal must display the later agreement",
-    );
-    writeFileSync(developmentEdit, "verified edit");
-    writeFileSync(developmentOutput, "已完成开发");
-    const worktree = join(home, `hasaki-worktree-${next.id}-avatar`);
-    const before = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
-    writeFileSync(go, "");
-    for (let i = 0; i < 400; i++) {
-      await worker.tick();
-      const calls = existsSync(piLog)
-        ? readFileSync(piLog, "utf8")
-            .split("\n")
-            .filter((line) => line.includes(next.id) && line.includes("/ship-logic"))
-        : [];
-      if (calls.length && worker.entries().length === 0) break;
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    }
-    const confirmationRun = hub.all<{ run_id: number }>("SELECT run_id FROM cards WHERE id=?", [confirmation.id])[0];
-    assert.ok(confirmationRun);
-    const facts = await owner.why(confirmationRun.run_id);
-    assert.ok(
-      facts.some((fact: { changes: { table: string; row: { id?: number; state?: string; choice?: number } }[] }) =>
-        fact.changes.some(
-          (change) =>
-            change.table === "cards" &&
-            change.row?.id === confirmation.id &&
-            change.row.state === "decided" &&
-            change.row.choice === 0,
+      await source.event({
+        id: `owner-handoff-${cardFirst}`,
+        type: "issue.ready",
+        subject: next.id,
+        summary: "ready",
+        detail: JSON.stringify({ id: next.id, title: next.title, excluded: [], unassigned: [] }),
+      });
+      let design;
+      for (let i = 0; i < 300; i++) {
+        await worker.tick();
+        design = (await owner.state()).cards.find(
+          (card: { title: string; state: string }) => card.title === title && card.state === "open",
+        );
+        if (design && worker.entries().length === 0) break;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      assert.ok(design, "first receiver run must publish the design choice");
+      const originalTerminal = readFileSync(`${cmuxState}.pty-pid`, "utf8");
+      const originalWorkspace = JSON.parse(readFileSync(cmuxState, "utf8")).workspaces[0].id;
+      const callOffset = JSON.parse(readFileSync(cmuxState, "utf8")).calls.length;
+      const confirmation = await chooseDesign(design);
+      assert.equal(readFileSync(`${cmuxState}.pty-pid`, "utf8"), originalTerminal);
+      for (let i = 0; i < 300; i++) {
+        if (existsSync(output) && readFileSync(output, "utf8").includes("输入 /confirm")) break;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      const terminalText = readFileSync(output, "utf8").replace(/\r/g, "");
+      assert.ok(
+        terminalText.includes("范围：头像预览\n验收项：程序显示 verified edit\n待验项：无"),
+        "A must show the complete agreement before confirmation",
+      );
+      assert.match(terminalText, /输入 \/confirm/, "original A terminal must be ready for confirmation");
+      writeFileSync(developmentEdit, "verified edit");
+      writeFileSync(developmentOutput, "已完成开发");
+      const worktree = join(home, `hasaki-worktree-${next.id}-avatar`);
+      const before = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
+      if (cardFirst) assert.equal((await owner.answer(confirmation.id, { choice: 0 })).changed, true);
+      writeFileSync(go, "");
+      for (let i = 0; i < 300 && !existsSync(`${go}.sent`); i++)
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      assert.ok(existsSync(`${go}.sent`), "the terminal must send /confirm");
+      for (let i = 0; i < 400; i++) {
+        await worker.tick();
+        const calls = existsSync(piLog)
+          ? readFileSync(piLog, "utf8")
+              .split("\n")
+              .filter((line) => line.includes(next.id) && line.includes("/ship-logic"))
+          : [];
+        if (calls.length && worker.entries().length === 0) break;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      const confirmationRun = hub.all<{ run_id: number }>("SELECT run_id FROM cards WHERE id=?", [confirmation.id])[0];
+      assert.ok(confirmationRun);
+      const facts = await owner.why(confirmationRun.run_id);
+      assert.ok(
+        facts.some((fact: { changes: { table: string; row: { id?: number; state?: string; choice?: number } }[] }) =>
+          fact.changes.some(
+            (change) =>
+              change.table === "cards" &&
+              change.row?.id === confirmation.id &&
+              change.row.state === "decided" &&
+              change.row.choice === 0,
+          ),
         ),
-      ),
-    );
-    assert.equal((await owner.state()).cards.find((card: { id: number }) => card.id === competing.id)?.state, "open");
-    assert.equal((await owner.answer(confirmation.id, { choice: 0 })).changed, false);
-    for (let i = 0; i < 5; i++) await worker.tick();
-    const starts = readFileSync(piLog, "utf8")
-      .split("\n")
-      .filter((line) => line.includes(next.id) && line.includes("/ship-logic"));
-    assert.equal(starts.length, 1);
-    const writes = readFileSync(progressLog, "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line))
-      .filter((entry) => entry.data.target.id === next.id && entry.data.activity.content.includes("需求已确认"));
-    assert.equal(writes.length, 1);
-    const commitWrites = readFileSync(progressLog, "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line))
-      .filter((entry) => entry.data.target.id === next.id && entry.data.activity.content.startsWith("本地提交："));
-    assert.equal(commitWrites.length, 1);
-    const after = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
-    assert.notEqual(after, before);
-    assert.equal(
-      execFileSync("git", ["rev-list", "--count", `${before}..${after}`], { cwd: worktree, encoding: "utf8" }).trim(),
-      "1",
-    );
-    assert.equal(readFileSync(acceptanceOutput, "utf8").trim(), "verified edit");
-  },
-);
+      );
+      assert.equal((await owner.state()).cards.find((card: { id: number }) => card.id === competing.id)?.state, "open");
+      assert.equal((await owner.answer(confirmation.id, { choice: 0 })).changed, false);
+      for (let i = 0; i < 5; i++) await worker.tick();
+      const starts = readFileSync(piLog, "utf8")
+        .split("\n")
+        .filter((line) => line.includes(next.id) && line.includes("/ship-logic"));
+      assert.equal(starts.length, 1);
+      const calls: string[][] = JSON.parse(readFileSync(cmuxState, "utf8")).calls.slice(callOffset);
+      const bSurface = calls.find((args) => args.includes("new-surface") && args.includes("--focus"));
+      assert.ok(bSurface);
+      assert.equal(bSurface[bSurface.indexOf("--workspace") + 1], originalWorkspace);
+      assert.ok(
+        calls.some(
+          (args) => args.includes("rename-tab") && args.includes("B · 开发") && args.includes(originalWorkspace),
+        ),
+      );
+      const launches = readFileSync(itemLaunchLog, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+      const worktreeRoot = execFileSync("git", ["rev-parse", "--show-toplevel"], {
+        cwd: worktree,
+        encoding: "utf8",
+      }).trim();
+      assert.ok(launches.some((entry) => entry.phase === "development" && entry.cwd === worktreeRoot));
+      const writes = readFileSync(progressLog, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line))
+        .filter((entry) => entry.data.target.id === next.id && entry.data.activity.content.includes("需求已确认"));
+      assert.equal(writes.length, 1);
+      const commitWrites = readFileSync(progressLog, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line))
+        .filter((entry) => entry.data.target.id === next.id && entry.data.activity.content.startsWith("本地提交："));
+      assert.equal(commitWrites.length, 1);
+      const after = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
+      assert.notEqual(after, before);
+      assert.equal(
+        execFileSync("git", ["rev-list", "--count", `${before}..${after}`], { cwd: worktree, encoding: "utf8" }).trim(),
+        "1",
+      );
+      assert.equal(readFileSync(acceptanceOutput, "utf8").trim(), "verified edit");
+    },
+  );
 
 test("confirmation of the complete agreement starts an independent development session", async (t) => {
   const config = readFileSync(configPath, "utf8");
