@@ -4,7 +4,8 @@
 // Failure modes: a stale wrapped conflict answer reaches A after verified evidence changes, or a lone obsolete answer retries during a stop.
 // Failure modes: the parent answer is sampled while still queued, or stopped recovery answers another item's same-title card.
 // Failure mode for explicit recovery: a fired dispatch wake coalesced with final confirmation strands the dispatch, including when confirmation is replayed before submission.
-// Failure mode: a final agreement decision can be overwritten or replayed, or an ordinary answer can consume it.
+// Failure modes: a final agreement decision can be overwritten or replayed, an ordinary answer can consume it,
+// a hub restart can lose the winning wake, or interactive B can exit without a checked commit and progress writeback.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
@@ -119,6 +120,9 @@ if (recover) {
   process.on('SIGTERM', () => child.kill('SIGKILL'));
   child.once('exit', (code) => process.exit(code ?? 1));
 } else {
+if (phase === 'development' && terminal && existsSync(${JSON.stringify(developmentEdit)})) {
+  writeFileSync('file', readFileSync(${JSON.stringify(developmentEdit)}));
+}
 const r=spawnSync(process.argv[3],process.argv.slice(4),{stdio:terminal || phase==='development'?['inherit','inherit','inherit',3,4]:['inherit','inherit','inherit',3],env:{...process.env,FAKE_PI_LOG:${JSON.stringify(piLog)},...(existsSync(output)?{FAKE_PI_OUTPUT:readFileSync(output,'utf8')}:{}),...(existsSync(${JSON.stringify(developmentOutput)})?{FAKE_DEVELOPMENT_OUTPUT:readFileSync(${JSON.stringify(developmentOutput)},'utf8')}:{})}}); process.exit(r.status ?? 1); }`,
   { mode: 0o700 },
 );
@@ -3138,12 +3142,11 @@ async function materialConflictFlow(
     if (scenario === "valid-mixed" || scenario === "repair-drop") {
       writeFileSync(
         repairLauncher,
-        readFileSync(launcher, "utf8")
-          .replace(
-            "phase==='alignment'?",
-            "phase==='alignment' && !process.argv.includes('只修正回执，不执行其他工作。')?",
-          )
-          .replace("['inherit','inherit','inherit',3],env:", "['inherit','inherit','inherit'],env:"),
+        readFileSync(launcher, "utf8").replace(
+          "terminal || phase==='development'?['inherit','inherit','inherit',3,4]:['inherit','inherit','inherit',3]",
+          "process.argv.includes('只修正回执，不执行其他工作。')?['inherit','inherit','inherit']:" +
+            "terminal || phase==='development'?['inherit','inherit','inherit',3,4]:['inherit','inherit','inherit',3]",
+        ),
         { mode: 0o700 },
       );
     }
@@ -5329,8 +5332,12 @@ test("confirmation of the complete agreement starts an independent development s
 });
 
 test("final agreement card sequences confirmation and explicit reopening", async (t) => {
+  const defaultDevelopmentCards = async () =>
+    (await owner.state()).cards.filter((card: { title: string }) => card.title === "开发问题");
+  const existingDevelopmentCards = await defaultDevelopmentCards();
   t.after(() => {
     rmSync(alignmentOutput, { force: true });
+    rmSync(developmentOutput, { force: true });
     writeFileSync(itemPath, JSON.stringify(item));
   });
   const pause = () => new Promise((resolve) => setTimeout(resolve, 20));
@@ -5397,6 +5404,10 @@ test("final agreement card sequences confirmation and explicit reopening", async
     }
     const before = calls().length;
     draft("新范围");
+    writeFileSync(
+      developmentOutput,
+      `需要确认\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ title: `开发问题 ${id}`, text: "请选择", options: ["继续", "稍后"] }] })}\n\`\`\`\n`,
+    );
     assert.deepEqual(await owner.answer(card.id, { choice: first }), { changed: true, state: "decided" });
     assert.deepEqual(await owner.answer(card.id, { choice: 1 - first }), { changed: false, state: "decided" });
     assert.deepEqual(await owner.answer(card.id, { choice: first }), { changed: false, state: "decided" });
@@ -5426,10 +5437,77 @@ test("final agreement card sequences confirmation and explicit reopening", async
       first === 1 ? /新范围/ : /原范围/,
     );
   }
+  assert.deepEqual(await defaultDevelopmentCards(), existingDevelopmentCards);
 });
 
-test("approved agreement, passed checks and fresh eligibility produce one local commit", async () => {
-  const next = { ...item, id: "ABC-3", rootId: "ABC-3" };
+test("a hub restart preserves the winning agreement decision and wakes it once", () => {
+  const restartHome = join(home, "agreement-restart");
+  mkdirSync(restartHome);
+  const inHub = (script: string, card?: string) =>
+    execFileSync(
+      process.execPath,
+      [
+        "--disable-warning=ExperimentalWarning",
+        "--input-type=module",
+        "-e",
+        `
+        import assert from 'node:assert/strict';
+        import * as hub from ${JSON.stringify(new URL("../host/runtime.ts", import.meta.url).href)};
+        ${script}
+      `,
+        ...(card ? [card] : []),
+      ],
+      { env: { ...process.env, AGENT_AUTOLOOP_HOME: restartHome }, encoding: "utf8" },
+    ).trim();
+  const card = inHub(`
+    hub.ingest('issue-tracker', {id: 'restart', type: 'issue.ready', subject: 'restart', summary: 'ready'});
+    const job = hub.claimNext('receiver', 'alignment');
+    assert.ok(job);
+    hub.finish(job.run, job.token, {
+      outcome: 'done', session: 'original-alignment',
+      ask: [{title: '确认重启前的需求约定', text: '范围：头像', options: ['确认整份约定', '继续讨论']}],
+    });
+    const [card] = hub.stateOf().cards;
+    assert.deepEqual(hub.answer(card.id, {choice: 1}), {changed: true, state: 'decided'});
+    console.log(card.id);
+  `);
+  inHub(
+    `
+    const id = Number(process.argv[1]);
+    assert.deepEqual(hub.answer(id, {choice: 0}), {changed: false, state: 'decided'});
+    const job = hub.claimNext('receiver', 'reopened');
+    assert.ok(job);
+    assert.equal(job.session, 'original-alignment');
+    assert.deepEqual(job.context.answers.map(({card, choice}) => ({card, choice})), [{card: id, choice: 1}]);
+    hub.finish(job.run, job.token, {outcome: 'done'});
+  `,
+    card,
+  );
+  inHub(
+    `
+    const id = Number(process.argv[1]);
+    assert.equal(hub.answer(id, {choice: 1}).changed, false);
+    assert.equal(hub.claimNext('receiver', 'after-consumption'), null);
+  `,
+    card,
+  );
+});
+
+async function checkedLocalCommit(interactive: boolean, t: import("node:test").TestContext) {
+  const id = interactive ? "ABC-interactive-commit" : "ABC-3";
+  const title = interactive ? "确认终端开发需求" : "确认第三份需求";
+  const next = { ...item, id, rootId: id };
+  if (interactive) {
+    const config = readFileSync(configPath, "utf8");
+    writeFileSync(configPath, JSON.stringify({ ...JSON.parse(config), interactiveDevelopment: true }));
+    const asynchronous = `${cmuxState}.async-fixture`;
+    writeFileSync(asynchronous, "");
+    t.after(() => {
+      writeFileSync(configPath, config);
+      rmSync(asynchronous, { force: true });
+    });
+  }
+  rmSync(checkLog, { force: true });
   writeFileSync(itemPath, JSON.stringify(next));
   writeFileSync(
     alignmentOutput,
@@ -5437,7 +5515,7 @@ test("approved agreement, passed checks and fresh eligibility produce one local 
       ask: [
         {
           key: "issue-confirm",
-          title: "确认第三份需求",
+          title,
           text: "范围：头像\n验收项：程序显示 verified edit\n待验项：无",
           options: ["确认整份约定", "继续讨论"],
         },
@@ -5446,7 +5524,7 @@ test("approved agreement, passed checks and fresh eligibility produce one local 
   );
   writeFileSync(developmentOutput, `${"长".repeat(600)}已完成开发`);
   const event = {
-    id: "three",
+    id: interactive ? "interactive-commit" : "three",
     type: "issue.ready",
     subject: next.id,
     summary: "ready",
@@ -5455,10 +5533,10 @@ test("approved agreement, passed checks and fresh eligibility produce one local 
   await source.event(event);
   for (let i = 0; i < 150; i++) {
     await worker.tick();
-    if ((await owner.state()).cards.some((c: { title: string }) => c.title === "确认第三份需求")) break;
+    if ((await owner.state()).cards.some((c: { title: string }) => c.title === title)) break;
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
-  const card = (await owner.state()).cards.find((c: { title: string }) => c.title === "确认第三份需求");
+  const card = (await owner.state()).cards.find((c: { title: string }) => c.title === title);
   assert.ok(card);
   const writesBefore = existsSync(progressLog)
     ? readFileSync(progressLog, "utf8")
@@ -5468,9 +5546,10 @@ test("approved agreement, passed checks and fresh eligibility produce one local 
         .filter((entry) => entry.data.target.id === next.id)
     : [];
   assert.equal(writesBefore.length, 0);
-  const worktree = join(home, "hasaki-worktree-ABC-3-avatar");
+  const worktree = join(home, `hasaki-worktree-${id}-avatar`);
   const before = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
   writeFileSync(developmentEdit, "verified edit");
+  const launchesBefore = readFileSync(piLog, "utf8").trim().split("\n").length;
   await approveAgreement(card);
   for (let i = 0; i < 150; i++) {
     await worker.tick();
@@ -5482,6 +5561,16 @@ test("approved agreement, passed checks and fresh eligibility produce one local 
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
   const after = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
+  if (interactive) {
+    const development = readFileSync(piLog, "utf8")
+      .trim()
+      .split("\n")
+      .slice(launchesBefore)
+      .map((line) => JSON.parse(line))
+      .filter((args: string[]) => args.includes("/ship-logic"));
+    assert.equal(development.length, 1);
+    assert.ok(development[0].some((arg: string) => arg.endsWith("/alignment-lifecycle.ts")));
+  }
   assert.ok(existsSync(checkLog), "the trusted check must run before committing");
   assert.ok(
     readFileSync(launchLog, "utf8").trim().split("\n").includes("check"),
@@ -5534,7 +5623,7 @@ test("approved agreement, passed checks and fresh eligibility produce one local 
   await worker.tick();
   assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), after);
   assert.equal(
-    execFileSync("git", ["branch", "--list", "feature/jy/ABC-3-avatar"], {
+    execFileSync("git", ["branch", "--list", `feature/jy/${id}-avatar`], {
       cwd: join(home, "remote.git"),
       encoding: "utf8",
     }).trim(),
@@ -5543,7 +5632,11 @@ test("approved agreement, passed checks and fresh eligibility produce one local 
   rmSync(alignmentOutput);
   rmSync(developmentOutput);
   rmSync(developmentEdit);
-});
+}
+
+test("approved agreement, passed checks and fresh eligibility produce one local commit", (t) =>
+  checkedLocalCommit(false, t));
+test("interactive B delivers one checked local commit and progress writeback", (t) => checkedLocalCommit(true, t));
 
 test("an unverified development completion does not commit", async () => {
   const config = JSON.parse(readFileSync(configPath, "utf8"));
