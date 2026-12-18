@@ -8801,7 +8801,18 @@ test("replacement final agreement closes only the bound old final card", async (
     assert.ok(unrelated);
     writeFileSync(alignmentOutput, proposal("新约定 19"));
     await send("replacement-new-19");
-    const replacement = await chooseDesign(await waitCard("新约定 19"));
+    const replacementDesign = await waitCard("新约定 19");
+    assert.equal((await owner.state()).cards.find((card: { id: number }) => card.id === old.id)?.state, "open");
+    const replacement = await chooseDesign(replacementDesign);
+    const routes = join(repo, ".git", "issue-tracker-workspaces", "agreement-routes");
+    const savedRoutes = readdirSync(routes).map((name) => JSON.parse(readFileSync(join(routes, name), "utf8")));
+    for (const title of ["旧约定 19", "新约定 19"]) {
+      const agreement = savedRoutes.find(
+        (entry) => entry.itemId === id && entry.kind === "agreement" && entry.title === title,
+      );
+      assert.ok(agreement);
+      assert.equal(agreement.baseAgreement, null);
+    }
     const state = await owner.state();
     const cards = state.cards;
     assert.equal(state.recentCards.find((card: { id: number }) => card.id === old.id).state, "closed");

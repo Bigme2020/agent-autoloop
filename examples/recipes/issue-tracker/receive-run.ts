@@ -1,4 +1,5 @@
 import { runInTerminal } from "./run-in-terminal.ts";
+import { publishOwnerCard, publishSavedOwnerCard } from "./owner-confirmation.ts";
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
@@ -1249,6 +1250,10 @@ receiver: try {
         if (resuming && stoppedResume(stateDir, stoppedItem)?.challenge !== resuming.challenge)
           throw new Error("Stop fence changed during recovery");
         rejectDelivered();
+        if (Array.isArray(cached.receipt?.ask)) {
+          for (const ask of cached.receipt.ask)
+            publishSavedOwnerCard(stateDir, stoppedItem, Number(process.env.AGENT_AUTOLOOP_RUN), ask);
+        }
         process.stdout.write(cachedReceipt);
       },
       true,
@@ -1873,8 +1878,19 @@ receiver: try {
         title,
         options,
         materials: kind === "design" ? result.materials : (route?.materials ?? result.materials),
-        ...(kind === "design" ? { baseAgreement: currentAgreement ?? null } : {}),
-        ...(kind === "agreement" ? { baseAgreement: route?.baseAgreement ?? null } : {}),
+        ...(kind === "design"
+          ? {
+              baseAgreement: currentAgreement ?? null,
+              alignmentOrigin: {
+                round: turnKey,
+                session: entry.session,
+                surface: { window: entry.window, workspace: entry.workspace, id: entry.surface },
+              },
+            }
+          : {}),
+        ...(kind === "agreement"
+          ? { baseAgreement: route?.baseAgreement ?? null, alignmentOrigin: route?.alignmentOrigin }
+          : {}),
         ...(kind === "agreement" && typeof config.frontendSkill === "string" && config.frontendSkill
           ? { frontendSkill: config.frontendSkill }
           : {}),
@@ -2117,6 +2133,26 @@ receiver: try {
       if (resultFrom(readMessage(outputText), {}).problem) throw new Error("Invalid confirmation receipt");
       saveInventory(!!resuming);
       saveAlignmentReceipt(outputText);
+      const origin = route.alignmentOrigin;
+      const ownerRun = Number(process.env.AGENT_AUTOLOOP_RUN);
+      if (
+        ask.options === options &&
+        typeof ask.about === "string" &&
+        typeof origin?.round === "string" &&
+        /^[a-f0-9]{64}$/.test(origin.round) &&
+        typeof origin.session === "string" &&
+        typeof origin.surface?.window === "string" &&
+        typeof origin.surface?.workspace === "string" &&
+        typeof origin.surface?.id === "string"
+      ) {
+        publishOwnerCard(
+          join(stateDir, `${origin.round}.alignment-launch.json`),
+          { itemId, stage: "alignment", round: origin.round, session: origin.session },
+          origin.surface,
+          ownerRun,
+          ask.about,
+        );
+      }
       notifyAlignment(cmux, entry);
       process.stdout.write(outputText);
     } else if (route) {
@@ -3444,6 +3480,7 @@ receiver: try {
             material: readFileSync(materialPath),
             identity: { itemId, stage: "alignment", round: turnKey, session: entry.session },
             entry,
+            ownerHandoff: true,
           });
         })();
         if (alignmentText === null) {

@@ -1,0 +1,260 @@
+import { existsSync, linkSync, lstatSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { dirname, isAbsolute, join } from "node:path";
+import { createInterface } from "node:readline";
+import { HubError, hubClient } from "../../../protocol/client.ts";
+import { createHash, randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
+
+export function ownerCardCurrent(state: string, item: string, about: string): boolean {
+  try {
+    const match = /^(issue-tracker-dispatch:[a-f0-9]{64})\nissue-route:([a-f0-9]{64})$/.exec(about);
+    if (!match) return false;
+    const digest = createHash("sha256").update(item).digest("hex");
+    if (existsSync(join(state, `${digest}.stopped.json`))) return false;
+    const route = JSON.parse(readFileSync(join(state, "agreement-routes", `${match[2]}.json`), "utf8"));
+    const currentPath = join(state, `${digest}.agreement-current.json`);
+    const current = existsSync(currentPath) ? readFileSync(currentPath, "utf8") : null;
+    return (
+      route.itemId === item &&
+      route.reference === match[1] &&
+      route.kind === "agreement" &&
+      typeof route.hash === "string" &&
+      /^[a-f0-9]{64}$/.test(route.hash) &&
+      (route.baseAgreement === null ||
+        (typeof route.baseAgreement === "string" && /^[a-f0-9]{64}$/.test(route.baseAgreement))) &&
+      current === route.baseAgreement
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function publishSavedOwnerCard(state: string, itemId: string, run: number, ask: unknown): boolean {
+  try {
+    if (!ask || typeof ask !== "object" || !("about" in ask) || typeof ask.about !== "string") return false;
+    const match = /^(issue-tracker-dispatch:[a-f0-9]{64})\nissue-route:([a-f0-9]{64})$/.exec(ask.about);
+    if (!match) return false;
+    const route = JSON.parse(readFileSync(join(state, "agreement-routes", `${match[2]}.json`), "utf8"));
+    if (
+      route.kind !== "agreement" ||
+      route.itemId !== itemId ||
+      route.reference !== match[1] ||
+      !("title" in ask) ||
+      route.title !== ask.title ||
+      !("options" in ask) ||
+      JSON.stringify(route.options) !== JSON.stringify(ask.options)
+    )
+      return false;
+    const origin = route.alignmentOrigin;
+    if (
+      !origin ||
+      typeof origin.round !== "string" ||
+      !/^[a-f0-9]{64}$/.test(origin.round) ||
+      typeof origin.session !== "string" ||
+      typeof origin.surface?.window !== "string" ||
+      typeof origin.surface?.workspace !== "string" ||
+      typeof origin.surface?.id !== "string"
+    )
+      return false;
+    return publishOwnerCard(
+      join(state, `${origin.round}.alignment-launch.json`),
+      { itemId, stage: "alignment", round: origin.round, session: origin.session },
+      origin.surface,
+      run,
+      ask.about,
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function publishOwnerCard(
+  path: string,
+  identity: { itemId: string; stage: string; round: string; session: string },
+  surface: { window: string; workspace: string; id: string },
+  run: number,
+  about: string,
+): boolean {
+  if (!Number.isSafeInteger(run) || run <= 0 || !about) return false;
+  let launch;
+  try {
+    launch = JSON.parse(readFileSync(path, "utf8"));
+  } catch {
+    return false;
+  }
+  if (
+    identity.stage !== "alignment" ||
+    launch.ownerHandoff !== true ||
+    Object.entries(identity).some(([key, value]) => launch.identity?.[key] !== value) ||
+    Object.entries(surface).some(([key, value]) => launch.surface?.[key] !== value)
+  )
+    return false;
+  const temporary = `${path}.owner-card.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(temporary, JSON.stringify({ run, about }), { mode: 0o600, flag: "wx" });
+    linkSync(temporary, `${path}.owner-card`);
+    return true;
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "EEXIST") {
+      try {
+        return readFileSync(`${path}.owner-card`, "utf8") === JSON.stringify({ run, about });
+      } catch {
+        return false;
+      }
+    }
+    throw error;
+  } finally {
+    rmSync(temporary, { force: true });
+  }
+}
+
+export async function confirmOwnerCard(target: { run: number; about: string }, stopped: () => boolean) {
+  const configPath = process.env.ISSUE_TRACKER_OWNER_CONFIRM_CONFIG;
+  if (!configPath || !process.stdin.isTTY || !process.stdout.isTTY || !process.getuid) return;
+  const uid = process.getuid();
+  const privateFile = (path: string) => {
+    if (!isAbsolute(path) || realpathSync(path) !== path) throw new Error("Invalid owner configuration path");
+    const file = lstatSync(path);
+    if (!file.isFile() || file.uid !== uid || (file.mode & 0o077) !== 0) throw new Error("Unprotected owner file");
+    let parent = dirname(path);
+    while (true) {
+      const dir = lstatSync(parent);
+      if (!dir.isDirectory() || (dir.uid !== uid && dir.uid !== 0) || (dir.mode & 0o022) !== 0)
+        throw new Error("Unprotected owner directory");
+      const next = dirname(parent);
+      if (next === parent) break;
+      parent = next;
+    }
+    return readFileSync(path, "utf8");
+  };
+  const config = JSON.parse(privateFile(configPath));
+  const url = new URL(config.hubUrl);
+  if (url.protocol !== "https:" || url.username || url.password || url.href !== `${url.origin}/`)
+    throw new Error("Invalid owner hub");
+  if (typeof config.ownerKeyFile !== "string") throw new Error("Missing owner key");
+  const key = privateFile(config.ownerKeyFile).trim();
+  if (!key) throw new Error("Missing owner key");
+  const owner = hubClient(url.origin, key);
+  const deadline = Date.now() + 15 * 60_000;
+  const current = async () => {
+    let facts;
+    try {
+      facts = await owner.why(target.run);
+    } catch (error) {
+      if (error instanceof HubError && error.status === 404) return undefined;
+      throw error;
+    }
+    if (!Array.isArray(facts)) throw new Error("Invalid owner facts");
+    const cards = new Map<string, Record<string, unknown>>();
+    for (const fact of facts) {
+      if (!Array.isArray(fact?.changes)) throw new Error("Invalid owner facts");
+      for (const change of fact.changes) {
+        if (change.table === "cards" && typeof change.key === "string" && change.row && typeof change.row === "object")
+          cards.set(change.key, change.row);
+      }
+    }
+    const matches = [...cards.values()].filter((card) => card.run_id === target.run && card.about === target.about);
+    if (matches.length > 1) throw new Error("Ambiguous owner card");
+    return matches[0];
+  };
+  let card: Record<string, unknown> | undefined;
+  while (!stopped() && Date.now() < deadline) {
+    card = await current();
+    if (card) break;
+    await delay(200);
+  }
+  if (!card || card.state !== "open" || typeof card.id !== "number" || typeof card.text !== "string") return;
+  if (card.text.startsWith("请在接单机上读完整份约定，再回答本卡。\n完整约定文件：")) {
+    process.stdout.write("完整约定需要另行查看，请使用需求确认卡。\n");
+    return;
+  }
+  const options = typeof card.options === "string" ? JSON.parse(card.options) : card.options;
+  if (
+    !Array.isArray(options) ||
+    options.length !== 2 ||
+    !["确认前端设计开发", "确认逻辑开发"].includes(options[0]) ||
+    options[1] !== "继续讨论"
+  )
+    return;
+  const safe = (text: string) => text.replace(/\p{C}/gu, (char) => (char === "\n" ? char : ""));
+  await new Promise<void>((resolve, reject) => {
+    process.stdout.write(`\n${safe(String(card?.title ?? ""))}\n${safe(String(card?.text))}\n`, (error) =>
+      error ? reject(error) : resolve(),
+    );
+  });
+  const flush = spawnSync(
+    "/usr/bin/perl",
+    [
+      "-MPOSIX",
+      "-e",
+      "exit 1 unless POSIX::tcgetpgrp(0) == getpgrp(0); exit(POSIX::tcflush(0, POSIX::TCIFLUSH()) ? 0 : 1)",
+    ],
+    { stdio: [0, "ignore", "ignore"] },
+  );
+  if (flush.status !== 0) return;
+  const reader = createInterface({ input: process.stdin, terminal: false });
+  const lines = reader[Symbol.asyncIterator]();
+  const poll = setInterval(() => {
+    if (stopped() || Date.now() >= deadline) return reader.close();
+    void current()
+      .then((latest) => {
+        if (!latest || latest.id !== card?.id || latest.state !== "open") reader.close();
+      })
+      .catch(() => reader.close());
+  }, 1000);
+  try {
+    await new Promise<void>((resolve, reject) => {
+      process.stdout.write("输入 /confirm 确认。\n", (error) => (error ? reject(error) : resolve()));
+    });
+    for await (const line of { [Symbol.asyncIterator]: () => lines }) {
+      if (line !== "/confirm") continue;
+      const latest = await current();
+      if (
+        stopped() ||
+        Date.now() >= deadline ||
+        latest?.id !== card.id ||
+        latest.state !== "open" ||
+        latest.version !== card.version ||
+        latest.title !== card.title ||
+        latest.text !== card.text ||
+        latest.options !== card.options
+      )
+        return;
+      await owner.answer(card.id, { choice: 0 });
+      return;
+    }
+  } finally {
+    clearInterval(poll);
+    reader.close();
+  }
+}
+
+export async function waitForOwnerCard(path: string, stopped: () => boolean) {
+  const ready = `${path}.owner-ready`;
+  const pending = `${path}.owner-card`;
+  const deadline = Date.now() + 15 * 60_000;
+  writeFileSync(ready, "", { mode: 0o600, flag: "wx" });
+  try {
+    while (!stopped() && Date.now() < deadline) {
+      if (existsSync(pending)) {
+        const card: unknown = JSON.parse(readFileSync(pending, "utf8"));
+        if (
+          card &&
+          typeof card === "object" &&
+          "run" in card &&
+          typeof card.run === "number" &&
+          Number.isSafeInteger(card.run) &&
+          card.run > 0 &&
+          "about" in card &&
+          typeof card.about === "string"
+        )
+          return { run: card.run, about: card.about };
+        return undefined;
+      }
+      await delay(100);
+    }
+  } finally {
+    rmSync(ready, { force: true });
+  }
+}
