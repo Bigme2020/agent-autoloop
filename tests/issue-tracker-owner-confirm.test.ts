@@ -66,8 +66,10 @@ test("owner credentials are never sent to an unverified HTTP endpoint", { timeou
   assert.equal(requests, 0);
 });
 
-test(
-  "owner confirmation discards pre-review input and answers only the exact run card",
+for (const stoppedBeforeAnswer of [false, true]) test(
+  stoppedBeforeAnswer
+    ? "owner confirmation does not answer after the stop fence appears"
+    : "owner confirmation discards pre-review input and answers only the exact run card",
   { skip: process.platform !== "darwin", timeout: 20_000 },
   async (t) => {
     const runtime = await import("../host/runtime.ts");
@@ -148,9 +150,10 @@ test(
     );
     const runner = join(privateDir, "runner.mjs");
     const entry = new URL("../examples/recipes/issue-tracker/owner-confirmation.ts", import.meta.url).href;
+    const stopMarker = join(privateDir, "stopped");
     writeFileSync(
       runner,
-      `import {confirmOwnerCard} from ${JSON.stringify(entry)}; await confirmOwnerCard(${JSON.stringify({ run: job.run, about })}, () => false);`,
+      `import {existsSync} from 'node:fs'; import {confirmOwnerCard} from ${JSON.stringify(entry)}; await confirmOwnerCard(${JSON.stringify({ run: job.run, about })}, () => existsSync(${JSON.stringify(stopMarker)}));`,
     );
     const driver = join(privateDir, "driver.py");
     writeFileSync(
@@ -177,12 +180,13 @@ test(
     const state = await owner.state();
     const card = state.cards.find((entry: { title: string }) => entry.title === "Review");
     assert.ok(card, "pre-review input must not decide the card");
+    if (stoppedBeforeAnswer) writeFileSync(stopMarker, "stopped");
     child.stdin.write("go\n");
     const [status] = await once(child, "close");
     assert.equal(status, 0);
     const facts = await owner.why(job.run);
-    assert.ok(
-      facts.some((fact: { changes: { table: string; row: { id?: number; state?: string; choice?: number } }[] }) =>
+    const decided = facts.some(
+      (fact: { changes: { table: string; row: { id?: number; state?: string; choice?: number } }[] }) =>
         fact.changes.some(
           (change) =>
             change.table === "cards" &&
@@ -190,7 +194,7 @@ test(
             change.row.state === "decided" &&
             change.row.choice === 0,
         ),
-      ),
     );
+    assert.equal(decided, !stoppedBeforeAnswer);
   },
 );

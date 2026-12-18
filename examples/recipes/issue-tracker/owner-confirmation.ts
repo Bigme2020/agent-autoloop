@@ -138,6 +138,8 @@ export async function confirmOwnerCard(target: { run: number; about: string }, s
       if (line !== "/confirm") continue;
       const latest = await current();
       if (
+        stopped() ||
+        Date.now() >= deadline ||
         latest?.id !== card.id ||
         latest.state !== "open" ||
         latest.version !== card.version ||
