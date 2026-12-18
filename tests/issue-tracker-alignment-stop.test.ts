@@ -22,6 +22,8 @@ test("final card handoff checks the complete original terminal identity", () => 
     assert.equal(existsSync(`${path}.owner-card`), false);
     assert.equal(publishOwnerCard(path, identity, surface, 42, "about"), true);
     assert.deepEqual(JSON.parse(readFileSync(`${path}.owner-card`, "utf8")), { run: 42, about: "about" });
+    assert.equal(publishOwnerCard(path, identity, surface, 42, "about"), true);
+    assert.equal(publishOwnerCard(path, identity, surface, 43, "other"), false);
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

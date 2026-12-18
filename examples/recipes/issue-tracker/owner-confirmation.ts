@@ -33,7 +33,13 @@ export function publishOwnerCard(
     linkSync(temporary, `${path}.owner-card`);
     return true;
   } catch (error) {
-    if (error instanceof Error && "code" in error && error.code === "EEXIST") return false;
+    if (error instanceof Error && "code" in error && error.code === "EEXIST") {
+      try {
+        return readFileSync(`${path}.owner-card`, "utf8") === JSON.stringify({ run, about });
+      } catch {
+        return false;
+      }
+    }
     throw error;
   } finally {
     rmSync(temporary, { force: true });
