@@ -73,7 +73,7 @@ fs.writeFileSync(p,JSON.stringify(s)); console.log(JSON.stringify(out));`,
   }
 });
 
-test("legacy pending creation resumes only after the saved original workspace is absent", () => {
+test("legacy pending creation remains blocked when the saved original workspace is absent", () => {
   const dir = mkdtempSync(join(tmpdir(), "issue-cmux-legacy-"));
   try {
     const command = join(dir, "cmux"),
@@ -82,7 +82,7 @@ test("legacy pending creation resumes only after the saved original workspace is
     writeFileSync(
       command,
       `#!${process.execPath}
-const fs=require('node:fs'); const p=${JSON.stringify(state)}; const s=JSON.parse(fs.readFileSync(p)); const a=process.argv.slice(2); s.calls.push(a); fs.writeFileSync(p,JSON.stringify(s)); if(s.fail && a.includes(s.fail)) process.exit(1); let out={}; if(a.includes('list-windows')) out=[{id:'w'}]; else if(a.includes('list-workspaces')) out={workspaces:s.workspaces.map(id=>({id}))}; else if(a.includes('list-panes')) out={panes:[{id:'p'}]}; else if(a.includes('list-pane-surfaces')) out={surfaces:[]}; else if(a.includes('new-surface')) out={surface_id:'b-new'}; console.log(JSON.stringify(out));`,
+const fs=require('node:fs'); const p=${JSON.stringify(state)}; const s=JSON.parse(fs.readFileSync(p)); const a=process.argv.slice(2); s.calls.push(a); fs.writeFileSync(p,JSON.stringify(s)); if(s.fail && a.includes(s.fail)) process.exit(1); let out={}; if(a.includes('list-windows')) out=[{id:'w'}]; else if(a.includes('list-workspaces')) out={workspaces:s.workspaces.map(id=>({id}))}; else if(a.includes('list-panes')) out={panes:[{id:'p'}]}; else if(a.includes('list-pane-surfaces')) out={surfaces:[{id:'existing-b',type:'terminal'}]}; else if(a.includes('new-surface')) out={surface_id:'b-new'}; console.log(JSON.stringify(out));`,
       { mode: 0o700 },
     );
     const entry = { window: "w", workspace: "new", surface: "a", session: "a-session" };
@@ -102,12 +102,12 @@ const fs=require('node:fs'); const p=${JSON.stringify(state)}; const s=JSON.pars
     delete fake.fail;
     fake.workspaces = ["new"];
     writeFileSync(state, JSON.stringify(fake));
-    assert.equal(open().surface, "b-new");
+    assert.throws(open, /creation pending/);
+    assert.equal(readFileSync(`${path}.pending`, "utf8"), "creating");
     assert.equal(
       JSON.parse(readFileSync(state, "utf8")).calls.filter((a: string[]) => a.includes("new-surface")).length,
-      1,
+      0,
     );
-    writeFileSync(`${path}.pending`, "creating");
     rmSync(path);
     assert.throws(open, /creation pending/);
   } finally {

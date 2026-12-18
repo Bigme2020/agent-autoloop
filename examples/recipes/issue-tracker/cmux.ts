@@ -317,7 +317,6 @@ export function developmentEntry(
     }
     return exists;
   };
-  let absentSavedWorkspace = false;
   if (existsSync(path)) {
     const saved = object(JSON.parse(readFileSync(path, "utf8")));
     if (
@@ -332,7 +331,6 @@ export function developmentEntry(
       throw new Error("Invalid development entry");
     const exists =
       (saved.window === entry.window && saved.workspace === entry.workspace) || workspaceExists(saved.workspace);
-    absentSavedWorkspace = !exists;
     if (exists && inventory(saved.window, saved.workspace).some((surface) => surface.id === saved.surface)) {
       if (saved.window !== entry.window || saved.workspace !== entry.workspace || saved.openCommand !== openCommand)
         throw new Error("Cannot identify development surface safely");
@@ -355,9 +353,6 @@ export function developmentEntry(
       }
       return { window: saved.window, workspace: saved.workspace, surface: saved.surface, session };
     }
-  }
-  if (existsSync(pendingPath)) {
-    if (absentSavedWorkspace && readFileSync(pendingPath, "utf8") === "creating") rmSync(pendingPath);
   }
   if (existsSync(pendingPath)) {
     try {

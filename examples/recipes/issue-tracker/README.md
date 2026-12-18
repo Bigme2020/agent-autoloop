@@ -87,6 +87,8 @@ env -i PATH="$PATH" node reconcile.ts 事件编号 发送次数 unsent
 
 工作项停止后，要恢复的开发者先在原需求对齐工作区运行标签页里的续会命令，末尾加上 `--resume-challenge`，复制输出的恢复码。然后通过采集账号已有的 `ISSUE_TRACKER_HUB_URL` 和 `ISSUE_TRACKER_SOURCE_KEY_FILE` 配置，在采集端运行 `node run.ts --resume 工作项编号 恢复码`。把 `issue.resume` 和 `issue.ready` 配在同一条接收规则下。每次停止都有独立恢复码，同一个请求重复发送只登记一次。
 
+如果开发标签页创建状态待核对，且报错指向的 `.development.json.pending` 文件内容只有 `creating`，请先检查当前 cmux 工作区是否已有该事项的 B 标签页，以及其中会话是否仍在运行。这个旧标记没有记录创建目标，原工作区消失也不能证明新工作区里没有创建过标签页。确认不会重复启动后，再由本人移除该标记并重试；已有的 B 标签页需要先由本人妥善处理。
+
 如果停止检查列出某工作项为 `paused`，且原工作区无法生成恢复码，请让运维人员在停止控制器的私有状态目录核对该工作项的 `.stopped.json` 和对应的 `.stopped.json.resume`。恢复记录里的 `cancel.run` 和 `cancel.attempt` 标识待核对的取消请求。控制器会查中台的 `why` 记录。若尚无匹配事实，且同一轮领取序号、全部事件和当前恢复码仍能核对，工作项也仍不合格，控制器会用原尝试编号重发条件取消。
 
 如果仍无法核对原取消，等该轮进入 `done`、`nothing` 或 `cancelled`，然后用停止控制器的账号和原配置执行：
