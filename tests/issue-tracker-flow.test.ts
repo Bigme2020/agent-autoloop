@@ -1,3 +1,4 @@
+// Failure mode: publishing a replacement final agreement leaves its predecessor answerable or closes an unrelated same-text question.
 // Failure modes: a ruled parent pauses over an unrelated child allocation, or a stale ruling strands an uninstalled intent after a scope split.
 // Failure modes: a retained rewind's old object ID is missed; a split found at the final eligibility check or during recovery strands an uninstalled intent; a confirmed out-of-scope child's document blocks the parent.
 // Failure modes: rejected receipts and legacy conflicts can leave A permanently blocked or let a stale confirmation start B; operator reconciliation leaves a partial install permanently blocked or loses evidence; material conflicts prematurely start B before every ruling is included in an explicitly confirmed agreement; a design revision changes at the final pre-write check and leaves an intent that blocks realignment; a reopened unassigned terminal child allows partially installed commit recovery to alter the index or publish before scope is resolved; accepted parent scope changes are blocked before realignment or start duplicate child work; a snapshot-less frontend intent with stale screenshot evidence launches B, issues a new screenshot route, or completes a partially installed commit without approved material provenance; confirmed eligibility loss is mistaken for an access outage or replayed into new work; frontend selection can be forged or lost, or commit activity can bypass screenshot approval and actual installation; Git objects, refs or the real index are not hardened before the installed checkpoint; staged edits after an installed commit's lost writeback response are overwritten or block recovery; mixed and repeated wake-ups duplicate work or suppress unrelated questions; a completed claim loses wrapped pending timers; a pending bundle becomes unreachable after its claiming run expires while a late result remains valid; an old development answer restarts work after a newer agreement was accepted; distinct dispatches for one item lose recovery cards during an outage; a successful checked development result is rerun after a tracker outage; a failed development result is cached across hub retries; a cached receipt loses inputs merged into the same run; a claimed job loses its session or pending answers across separate outage turns and deferral; a fresh dispatch hides an agreement or development answer; batched dispatches are stranded or exceed the receipt timer limit; full receipts delay cancellation or moves of imminent timers; cached commit completions lack proof or use indirect HEAD refs.
@@ -8746,6 +8747,63 @@ test("identical agreement text after material change has a new identity and reje
   }
 });
 
+test("replacement final agreement closes only the bound old final card", async () => {
+  const id = "REPLACE-FINAL-19";
+  const next = { ...item, id, rootId: id };
+  const proposal = (title: string) =>
+    `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-confirm", title, text: "范围：头像\n验收项：显示头像\n待验项：无", options: ["确认整份约定", "继续讨论"] }] })}\n\`\`\``;
+  const waitCard = async (title: string) => {
+    for (let i = 0; i < 200; i++) {
+      await worker.tick();
+      const card = (await owner.state()).cards.find(
+        (entry: { title: string; state: string }) => entry.title === title && entry.state === "open",
+      );
+      if (card && worker.entries().length === 0) return card;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    throw new Error(`Missing card ${title}`);
+  };
+  const send = (event: string) =>
+    source.event({
+      id: event,
+      type: "issue.ready",
+      subject: id,
+      summary: "ready",
+      detail: JSON.stringify({ id, excluded: [], unassigned: [] }),
+    });
+  try {
+    writeFileSync(itemPath, JSON.stringify(next));
+    writeFileSync(alignmentOutput, proposal("旧约定 19"));
+    await send("replacement-old-19");
+    const old = await chooseDesign(await waitCard("旧约定 19"));
+    await source.event({ id: "replacement-unrelated-19", type: "issue.ready", subject: "OTHER-19", summary: "ready" });
+    const other = hub.claimNext("receiver", "replacement-unrelated-19", Date.now() + 5000);
+    assert.ok(other);
+    hub.finish(
+      other.run,
+      other.token,
+      { outcome: "done", ask: [{ title: old.title, text: old.text, options: old.options }] },
+      Date.now() + 5000,
+    );
+    const unrelated = (await owner.state()).cards.find(
+      (card: { id: number; title: string }) => card.id !== old.id && card.title === old.title,
+    );
+    assert.ok(unrelated);
+    writeFileSync(alignmentOutput, proposal("新约定 19"));
+    await send("replacement-new-19");
+    const replacement = await chooseDesign(await waitCard("新约定 19"));
+    const state = await owner.state();
+    const cards = state.cards;
+    assert.equal(state.recentCards.find((card: { id: number }) => card.id === old.id).state, "closed");
+    assert.equal(cards.find((card: { id: number }) => card.id === unrelated.id).state, "open");
+    assert.equal(cards.find((card: { id: number }) => card.id === replacement.id).state, "open");
+    assert.equal((await owner.answer(old.id, { choice: 0 })).changed, false);
+  } finally {
+    writeFileSync(itemPath, JSON.stringify(item));
+    for (const path of [alignmentOutput, developmentOutput, cmuxState, piLog, launchLog]) rmSync(path, { force: true });
+  }
+});
+
 for (const unbound of [false, true])
   test(`${unbound ? "an unbound" : "an older"} confirmation cannot replace a newer agreement with matching materials`, async () => {
     const next = { ...item, id: unbound ? "ABC-397" : "ABC-197", rootId: unbound ? "ABC-397" : "ABC-197" };
@@ -8806,43 +8864,14 @@ for (const unbound of [false, true])
       const materials = join(stateDir, `${digest}.materials.json`);
       const savedAlignment = readFileSync(alignment, "utf8");
       const savedMaterials = readFileSync(materials, "utf8");
-      const cmuxBefore = JSON.parse(readFileSync(cmuxState, "utf8"));
-      if (!unbound) {
-        cmuxBefore.closed = true;
-        writeFileSync(cmuxState, JSON.stringify(cmuxBefore));
-      } else {
-        writeFileSync(alignmentOutput, proposal("延迟回答后重新确认", "新"));
-      }
-      const oldAnswerRuns = (await owner.state()).runs.filter((run: { events: { summary: string }[] }) =>
-        run.events.some((event) => event.summary === "旧确认"),
-      ).length;
-      await owner.answer(oldConfirmation.id, { choice: 0 });
-      if (unbound) {
-        await waitCard("延迟回答后重新确认");
-      } else {
-        for (let i = 0; i < 150; i++) {
-          await worker.tick();
-          if (
-            worker.entries().length === 0 &&
-            (await owner.state()).runs.filter((run: { events: { summary: string }[] }) =>
-              run.events.some((event) => event.summary === "旧确认"),
-            ).length > oldAnswerRuns
-          )
-            break;
-          await new Promise((resolve) => setTimeout(resolve, 20));
-        }
-        assert.ok(
-          (await owner.state()).runs.filter((run: { events: { summary: string }[] }) =>
-            run.events.some((event) => event.summary === "旧确认"),
-          ).length > oldAnswerRuns,
-        );
-        assert.equal(readFileSync(alignment, "utf8"), savedAlignment);
-        assert.equal(readFileSync(materials, "utf8"), savedMaterials);
-        assert.deepEqual(JSON.parse(readFileSync(cmuxState, "utf8")), cmuxBefore);
-      }
+      const cmuxBefore = readFileSync(cmuxState, "utf8");
+      assert.equal((await owner.answer(oldConfirmation.id, { choice: 0 })).changed, false);
+      assert.equal(readFileSync(alignment, "utf8"), savedAlignment);
+      assert.equal(readFileSync(materials, "utf8"), savedMaterials);
+      assert.equal(readFileSync(cmuxState, "utf8"), cmuxBefore);
       assert.equal(readFileSync(agreement, "utf8"), currentAgreement);
       assert.equal(readFileSync(binding, "utf8"), currentBinding);
-      assert.equal(readFileSync(launchLog, "utf8"), unbound ? `${launches}alignment\n` : launches);
+      assert.equal(readFileSync(launchLog, "utf8"), launches);
     } finally {
       writeFileSync(itemPath, JSON.stringify(item));
       for (const path of [alignmentOutput, developmentOutput, cmuxState, piLog, launchLog])

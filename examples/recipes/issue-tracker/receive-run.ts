@@ -2074,8 +2074,44 @@ receiver: try {
               options,
               about: issueRoute("agreement", acceptedHash, agreement.title, options, selected),
             };
+      const superseded = (ask.options === options && Array.isArray(original.open) ? original.open : []).flatMap(
+        (card: { card?: unknown; title?: unknown; text?: unknown; about?: unknown }) => {
+          if (!Number.isSafeInteger(card.card) || typeof card.about !== "string") return [];
+          const match = /^(issue-tracker-dispatch:[a-f0-9]{64})\nissue-route:([a-f0-9]{64})$/.exec(card.about);
+          if (!match) return [];
+          const path = join(routesDir, `${match[2]}.json`);
+          if (!existsSync(path)) return [];
+          const candidate = JSON.parse(readFileSync(path, "utf8"));
+          if (
+            candidate.kind !== "agreement" ||
+            !routeFor({ ...card, options: candidate.options, choice: 0 }, itemId, true)
+          )
+            return [];
+          const savedPath = join(agreementDir, `${digest}.${candidate.hash}.json`);
+          if (!existsSync(savedPath)) return [];
+          const saved = JSON.parse(readFileSync(savedPath, "utf8"));
+          if (
+            createHash("sha256").update(JSON.stringify(saved)).digest("hex") !== candidate.hash ||
+            saved.title !== card.title ||
+            typeof saved.text !== "string"
+          )
+            return [];
+          const text = finalAgreementText(saved);
+          if ([...text].length > 4000) {
+            const display = agreementDisplayPath(candidate.hash);
+            if (!existsSync(display) || !readFileSync(display).equals(agreementDisplayBytes(text))) return [];
+            if (
+              card.text !==
+              `请在接单机上读完整份约定，再回答本卡。\n完整约定文件：${display}\n查看命令：less -- ${quote(display)}`
+            )
+              return [];
+          } else if (card.text !== text) return [];
+          return [{ card: card.card, reason: "已发布新的完整约定" }];
+        },
+      );
+      if (superseded.length > 50) throw new Error("Too many superseded agreement cards");
       const outputText = withPendingTimer(
-        `待你处理：请确认需求范围\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [ask] }).replace(/`/g, "\\u0060")}\n\`\`\`\n`,
+        `待你处理：请确认需求范围\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [ask], ...(superseded.length ? { resolve: superseded } : {}) }).replace(/`/g, "\\u0060")}\n\`\`\`\n`,
       );
       if (resultFrom(readMessage(outputText), {}).problem) throw new Error("Invalid confirmation receipt");
       saveInventory(!!resuming);
