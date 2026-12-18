@@ -13,6 +13,7 @@ export async function runInTerminal({
   material,
   identity,
   entry,
+  ownerHandoff,
 }: {
   command: string;
   path: string;
@@ -22,6 +23,7 @@ export async function runInTerminal({
   material: Buffer | string;
   identity: { itemId: string; stage: "alignment" | "development"; round: string; session: string };
   entry: { window: string; workspace: string; surface: string };
+  ownerHandoff?: boolean;
 }): Promise<string | null> {
   const external = process.env.AGENT_AUTOLOOP_EXTERNAL;
   if (!existsSync(path)) {
@@ -37,6 +39,7 @@ export async function runInTerminal({
         material: staged,
         surface: { window: entry.window, workspace: entry.workspace, id: entry.surface },
         identity,
+        ...(ownerHandoff && { ownerHandoff }),
         external,
       }),
       { flag: "wx", mode: 0o600 },

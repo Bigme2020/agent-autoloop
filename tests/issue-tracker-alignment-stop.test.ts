@@ -1,4 +1,4 @@
-// Failure modes: a restricted terminal acknowledges stop while its tool is alive, or large environments stall recovery.
+// Failure modes: a restricted terminal acknowledges stop while its tool is alive, large environments stall recovery, or a final card reaches the wrong original terminal.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -8,6 +8,24 @@ import { once } from "node:events";
 import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { publishOwnerCard } from "../examples/recipes/issue-tracker/owner-confirmation.ts";
+
+test("final card handoff checks the complete original terminal identity", () => {
+  const directory = mkdtempSync(join(tmpdir(), "owner-card-"));
+  const path = join(directory, "launch.json");
+  const identity = { itemId: "ITEM-A", stage: "alignment", round: "a".repeat(64), session: "session-a" };
+  const surface = { window: "window", workspace: "workspace", id: "surface" };
+  try {
+    writeFileSync(path, JSON.stringify({ identity, surface, ownerHandoff: true }));
+    assert.equal(publishOwnerCard(path, { ...identity, session: "other" }, surface, 42, "about"), false);
+    assert.equal(publishOwnerCard(path, identity, { ...surface, id: "other" }, 42, "about"), false);
+    assert.equal(existsSync(`${path}.owner-card`), false);
+    assert.equal(publishOwnerCard(path, identity, surface, 42, "about"), true);
+    assert.deepEqual(JSON.parse(readFileSync(`${path}.owner-card`, "utf8")), { run: 42, about: "about" });
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
 
 test(
   "Darwin recovery keeps ownership results small with a large tool environment",
@@ -58,6 +76,55 @@ syncBuiltinESMExports();`,
     }
   },
 );
+
+test("the original alignment terminal publishes completion before receiving the final card", async () => {
+  const fixture = mkdtempSync(join(tmpdir(), "alignment-owner-handoff-"));
+  const terminal = new URL("../examples/recipes/issue-tracker/alignment-terminal.ts", import.meta.url);
+  const launch = join(fixture, "launch.json");
+  const material = join(fixture, "material.json");
+  const transcript = JSON.stringify({ kind: "completed", text: "需求已整理" });
+  writeFileSync(material, "{}");
+  const launcher = join(fixture, "launcher");
+  writeFileSync(launcher, '#!/bin/sh\nshift\nexec "$@"\n', { mode: 0o700 });
+  writeFileSync(
+    launch,
+    JSON.stringify({
+      cwd: fixture,
+      material,
+      identity: { itemId: "ITEM-A", stage: "alignment", round: "round-a", session: "session-a" },
+      ownerHandoff: true,
+      launcher,
+      args: [
+        "alignment",
+        process.execPath,
+        "-e",
+        `require('node:fs').writeSync(4, ${JSON.stringify(transcript + "\n")})`,
+      ],
+    }),
+  );
+  const child = spawn(process.execPath, [terminal.pathname, launch], {
+    env: { ...process.env, ISSUE_TRACKER_OWNER_CONFIRM_CONFIG: "/fixture/owner.json" },
+  });
+  const closed = once(child, "close");
+  let output = "";
+  child.stdout.on("data", (chunk) => (output += String(chunk)));
+  try {
+    for (let i = 0; i < 100 && !existsSync(`${launch}.result`) && child.exitCode === null; i++) await delay(25);
+    assert.deepEqual(JSON.parse(readFileSync(`${launch}.result`, "utf8")), { status: 0, transcript, hungUp: false });
+    assert.equal(child.exitCode, null);
+    const ready = `${launch}.owner-ready`;
+    for (let i = 0; i < 100 && !existsSync(ready) && child.exitCode === null; i++) await delay(25);
+    assert.ok(existsSync(ready), "the same terminal accepts a handoff after the worker result");
+    writeFileSync(`${launch}.owner-card`, JSON.stringify({ run: 42, about: "item binding" }));
+    assert.deepEqual(await closed, [0, null]);
+    assert.match(output, /等待确认/);
+    assert.equal(existsSync(ready), false);
+  } finally {
+    child.kill();
+    await closed;
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
 
 const launcher = process.env.ISSUE_TRACKER_TEST_LAUNCHER;
 for (const killed of ["supervisor", "runner"] as const)
