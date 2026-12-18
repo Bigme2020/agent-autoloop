@@ -13,6 +13,7 @@
 // A shell replacing itself with the final move must not lose its identity before the exit file is published.
 // A failed or timed-out receipt repair must preserve the original business outcome; cancellation must reap a child
 // ignoring SIGTERM even after restart; adding usage must not turn a missing price into a reported zero.
+// Timeout fixture teardown must never signal a PID from a stale run record.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -355,11 +356,25 @@ test("cancellation waits for a child ignoring SIGTERM, including after worker re
   }
 });
 
+// The run's context file doubles as a lifetime sentinel for the hanging receiver.
+const hangUntilCleanup = said(
+  "hang-until-cleanup",
+  `const { existsSync, writeFileSync } = require('node:fs');
+const context = process.env.AGENT_AUTOLOOP_CONTEXT;
+if (process.argv[2]) writeFileSync(process.argv[2], '');
+const poll = setInterval(() => {
+  if (!existsSync(context)) clearInterval(poll);
+}, 20);
+setTimeout(() => clearInterval(poll), 30_000).unref();`,
+);
+
+const hang = `exec "${process.execPath}" "${hangUntilCleanup}"`;
+
 test("a run over its time is stopped and comes back failed", async (t) => {
   const hub = fakeHub();
   let clock = Date.now();
   const ready = join(folder, "timeout-ready");
-  const given = job({ command: ["/bin/sh", "-c", `touch "${ready}"; sleep 30`], timeout: 5 });
+  const given = job({ command: [process.execPath, hangUntilCleanup, ready], timeout: 5 });
   hub.jobs.push(given);
   const w = worker(hub, { now: () => clock });
   cleanUpRun(t, w, given.run);
@@ -372,17 +387,24 @@ test("a run over its time is stopped and comes back failed", async (t) => {
   assert.match(result.error, /超过 5 分钟/);
 });
 
+test("timeout teardown removes its stale record without signaling the recorded PID", async (t) => {
+  const w = worker(fakeHub());
+  const { run } = job();
+  const dir = join(home, "worker", "runs", `${run}-1`);
+  const signals = t.mock.method(process, "kill", () => true);
+  await t.test("teardown with a persisted PID and no receiver", (fixture) => {
+    mkdirSync(dir);
+    writeFileSync(join(dir, "entry.json"), JSON.stringify({ run, dir, pid: 4242 }));
+    cleanUpRun(fixture, w, run);
+  });
+  assert.equal(existsSync(dir), false);
+  assert.equal(signals.mock.callCount(), 0);
+});
+
 function cleanUpRun(t: TestContext, w: ReturnType<typeof worker>, run: number) {
   t.after(() => {
     const entry = w.entries().find((entry) => entry.run === run);
-    if (!entry) return;
-    try {
-      if (entry.pid !== undefined) process.kill(-entry.pid, "SIGKILL");
-    } catch (error) {
-      if (!(error instanceof Error) || !("code" in error) || error.code !== "ESRCH") throw error;
-    } finally {
-      rmSync(entry.dir, { recursive: true, force: true });
-    }
+    if (entry) rmSync(entry.dir, { recursive: true, force: true });
   });
 }
 
@@ -484,7 +506,7 @@ for (const failure of ["exit", "timeout", "unreadable", "empty", "failed-message
       failure === "exit"
         ? "echo repair-failed >&2; exit 1"
         : failure === "timeout"
-          ? `touch "${ready}"; sleep 30`
+          ? `${hang} "${ready}"`
           : failure === "empty"
             ? "true"
             : failure === "failed-message"
@@ -568,7 +590,7 @@ test("the session is told to the hub while it runs, with its link", async () => 
 test("a turn that is over but doesn't exit is ended after a while, and its answer counts", async (t) => {
   const hub = fakeHub();
   let clock = Date.now();
-  const given = job({ use: "scripted", command: ["printf 'session=s-h\\nTURN-OVER\\n挂住之前说的\\n'; sleep 30"] });
+  const given = job({ use: "scripted", command: [`printf 'session=s-h\nTURN-OVER\n挂住之前说的\n'; ${hang}`] });
   hub.jobs.push(given);
   const w = worker(hub, { now: () => clock });
   cleanUpRun(t, w, given.run);
