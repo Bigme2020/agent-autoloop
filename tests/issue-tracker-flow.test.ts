@@ -4,6 +4,7 @@
 // Failure modes: a stale wrapped conflict answer reaches A after verified evidence changes, or a lone obsolete answer retries during a stop.
 // Failure modes: the parent answer is sampled while still queued, or stopped recovery answers another item's same-title card.
 // Failure mode for explicit recovery: a fired dispatch wake coalesced with final confirmation strands the dispatch, including when confirmation is replayed before submission.
+// Failure mode: a final agreement decision can be overwritten or replayed, or an ordinary answer can consume it.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
@@ -5327,6 +5328,106 @@ test("confirmation of the complete agreement starts an independent development s
   rmSync(alignmentOutput);
 });
 
+test("final agreement card sequences confirmation and explicit reopening", async (t) => {
+  t.after(() => {
+    rmSync(alignmentOutput, { force: true });
+    writeFileSync(itemPath, JSON.stringify(item));
+  });
+  const pause = () => new Promise((resolve) => setTimeout(resolve, 20));
+  const until = async <T>(find: () => Promise<T | undefined>) => {
+    for (let i = 0; i < 250; i++) {
+      await worker.tick();
+      const value = await find();
+      if (value !== undefined && worker.entries().length === 0) return value;
+      await pause();
+    }
+    assert.fail(`receiver did not settle with the expected result: ${JSON.stringify(await owner.state())}`);
+  };
+  for (const first of [1, 0]) {
+    const id = `agreement-order-${first}`;
+    const title = `确认需求 ${id}`;
+    const ordinary = `核对细节 ${id}`;
+    const next = { ...item, id, rootId: id };
+    const draft = (scope: string, details = false) => {
+      const ask = [
+        {
+          key: "issue-confirm",
+          title,
+          text: `范围：${scope}\n验收项：显示头像\n待验项：无`,
+          options: ["确认整份约定", "继续讨论"],
+        },
+        ...(details ? [{ key: "details", title: ordinary, text: "查看历史？", options: ["查看", "稍后"] }] : []),
+      ];
+      writeFileSync(alignmentOutput, `待你处理\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask })}\n\`\`\`\n`);
+    };
+    const calls = (): string[][] =>
+      readFileSync(piLog, "utf8")
+        .trim()
+        .split("\n")
+        .map((line: string) => JSON.parse(line))
+        .filter((args: string[]) => args[args.indexOf("--name") + 1]?.startsWith(`${id} · `));
+    const session = (args: string[]) => args[args.indexOf("--session-id") + 1];
+    writeFileSync(itemPath, JSON.stringify(next));
+    draft("原范围", first === 1);
+    await source.event({
+      id,
+      type: "issue.ready",
+      subject: id,
+      summary: "ready",
+      detail: JSON.stringify({ id, title: next.title, excluded: [], unassigned: [] }),
+    });
+    const design = await until(async () =>
+      (await owner.state()).cards.find((c: { title: string }) => c.title === title),
+    );
+    const card = await chooseDesign(design);
+    const oldState = () =>
+      owner
+        .state()
+        .then((state) => [...state.cards, ...state.recentCards].find((c: { id: number }) => c.id === card.id));
+    const original = calls();
+    assert.equal(original.length, 1);
+    if (first === 1) {
+      const question = (await owner.state()).cards.find((c: { title: string }) => c.title === ordinary);
+      assert.ok(question);
+      writeFileSync(alignmentOutput, "完成：已查看历史\n");
+      await owner.answer(question.id, { choice: 0 });
+      await until(async () => (calls().length === 2 ? true : undefined));
+      assert.equal((await oldState()).state, "open");
+      assert.equal(session(calls()[1]), session(original[0]));
+    }
+    const before = calls().length;
+    draft("新范围");
+    assert.deepEqual(await owner.answer(card.id, { choice: first }), { changed: true, state: "decided" });
+    assert.deepEqual(await owner.answer(card.id, { choice: 1 - first }), { changed: false, state: "decided" });
+    assert.deepEqual(await owner.answer(card.id, { choice: first }), { changed: false, state: "decided" });
+    if (first === 1) {
+      const freshDesign = await until(async () =>
+        (await owner.state()).cards.find(
+          (c: { id: number; title: string; state: string }) =>
+            c.id !== card.id && c.title === title && c.state === "open",
+        ),
+      );
+      assert.equal(calls().length, before + 1);
+      assert.equal(session(calls().at(-1) ?? []), session(original[0]));
+      const fresh = await chooseDesign(freshDesign);
+      assert.notEqual(fresh.id, card.id);
+      assert.match(fresh.text, /新范围/);
+      assert.match((await oldState()).text, /原范围/);
+      assert.equal((await oldState()).choice, 1);
+      assert.deepEqual(await owner.answer(card.id, { choice: 0 }), { changed: false, state: "done" });
+      await owner.answer(fresh.id, { choice: 0 });
+    }
+    await until(async () => (calls().some((args) => args.includes("/ship-logic")) ? true : undefined));
+    assert.equal(calls().filter((args) => args.includes("/ship-logic")).length, 1);
+    assert.equal(calls().length, before + (first === 1 ? 2 : 1));
+    assert.equal((await oldState()).choice, first);
+    assert.match(
+      JSON.parse(readFileSync(join(home, "agreement.json"), "utf8")).text,
+      first === 1 ? /新范围/ : /原范围/,
+    );
+  }
+});
+
 test("approved agreement, passed checks and fresh eligibility produce one local commit", async () => {
   const next = { ...item, id: "ABC-3", rootId: "ABC-3" };
   writeFileSync(itemPath, JSON.stringify(next));
@@ -6148,6 +6249,7 @@ for (const scenario of [
   "conflict-coalesced",
   "stale-mixed",
   "stale-alone",
+  "reopen",
   "pause",
 ] as const) {
   const stale = scenario.startsWith("stale-");
@@ -6187,17 +6289,19 @@ for (const scenario of [
         (card: { title: string; state: string }) => card.title === title && card.state === "open",
       );
     let claim = 0;
-    const receive = (replayPause = false, expectedOutcome = "done") => {
+    const receive = (replayPause = false, expectedOutcome = "done", replayExact = false) => {
       const now = Date.now() + 5_000;
       const job = hub.claimNext("receiver", `${id}-${++claim}`, now);
       assert.ok(job);
       const input = join(home, `${id}-input.json`);
       writeFileSync(input, JSON.stringify(job.context));
-      const result = spawnSync(process.execPath, [receiver], {
-        cwd: repo,
-        env: { ...process.env, AGENT_AUTOLOOP_CONTEXT: input, AGENT_AUTOLOOP_RUN: String(job.run) },
-        encoding: "utf8",
-      });
+      const runReceiver = () =>
+        spawnSync(process.execPath, [receiver], {
+          cwd: repo,
+          env: { ...process.env, AGENT_AUTOLOOP_CONTEXT: input, AGENT_AUTOLOOP_RUN: String(job.run) },
+          encoding: "utf8",
+        });
+      const result = runReceiver();
       assert.equal(result.status, 0, result.stderr);
       const receipt = resultFrom(readMessage(result.stdout), {}).result;
       assert.ok(receipt, result.stderr);
@@ -6212,17 +6316,20 @@ for (const scenario of [
           detail: JSON.stringify({ id, title: next.title, excluded: [], unassigned: [] }),
         };
         writeFileSync(input, JSON.stringify({ ...job.context, events: [...job.context.events, extra] }));
-        const replay = spawnSync(process.execPath, [receiver], {
-          cwd: repo,
-          env: { ...process.env, AGENT_AUTOLOOP_CONTEXT: input, AGENT_AUTOLOOP_RUN: String(job.run) },
-          encoding: "utf8",
-        });
+        const replay = runReceiver();
         assert.equal(replay.status, 0, replay.stderr);
         assert.equal(replay.stdout, result.stdout, replay.stderr);
         const token = /issue-continuation:([a-f0-9]{64})/.exec(replay.stdout)?.[1];
         assert.ok(token);
         const continuation = JSON.parse(readFileSync(join(state, "continuations", `${token}.json`), "utf8"));
         assert.ok(continuation.pendingTimers?.length, "coalesced input must remain reachable from the pause card");
+      }
+      if (replayExact) {
+        const launches = readFileSync(piLog, "utf8");
+        const replay = runReceiver();
+        assert.equal(replay.status, 0, replay.stderr);
+        assert.equal(replay.stdout, result.stdout);
+        assert.equal(readFileSync(piLog, "utf8"), launches);
       }
       hub.finish(job.run, job.token, receipt, now);
       return result.stdout;
@@ -6325,6 +6432,7 @@ for (const scenario of [
       };
       const long = draft(`${id} draft`, scenario === "length" ? 3950 : 3970);
       if (scenario === "length") output(long);
+      else if (scenario === "reopen") output(draft(`${id} before reopen`));
       else output(conflict, question);
       const challenge = await postResume();
       if (scenario === "pause") {
@@ -6373,7 +6481,18 @@ for (const scenario of [
       }
       receive();
       const completed = draft(`${id} final`);
-      if (stale) {
+      if (scenario === "reopen") {
+        await answer(`${id} before reopen`, 1);
+        const [final] = await open(`${id} before reopen`);
+        assert.ok(final);
+        assert.deepEqual(final.options, ["确认逻辑开发", "继续讨论"]);
+        output(completed);
+        assert.equal((await owner.answer(final.id, { choice: 1 })).changed, true);
+        assert.equal((await owner.answer(final.id, { choice: 0 })).changed, false);
+        receive(false, "done", true);
+        assert.equal((await owner.answer(final.id, { choice: 1 })).changed, false);
+        assert.equal((await owner.state()).totals.queued, 0);
+      } else if (stale) {
         const obsolete = (await open(conflict.title))[0];
         const sibling = (await open(question.title))[0];
         assert.ok(obsolete);
