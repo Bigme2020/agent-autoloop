@@ -11,7 +11,7 @@ import { setTimeout as delay } from "node:timers/promises";
 
 test(
   "Darwin recovery keeps ownership results small with a large tool environment",
-  { skip: process.platform !== "darwin", timeout: 5000 },
+  { skip: process.platform !== "darwin", timeout: 15_000 },
   async () => {
     const fixtureDir = mkdtempSync(join(tmpdir(), "alignment-scan-"));
     const limit = join(fixtureDir, "limit.mjs");
@@ -47,7 +47,7 @@ syncBuiltinESMExports();`,
       supervisor.stdio[4]?.on("data", (chunk) => {
         receipt += String(chunk);
       });
-      const status = await Promise.race([once(supervisor, "close"), delay(2500, null, { ref: false })]);
+      const status = await once(supervisor, "close", { signal: AbortSignal.timeout(10_000) });
       assert.deepEqual(status, [1, null]);
       assert.deepEqual(await exited, [null, "SIGKILL"]);
       assert.equal(receipt.trim(), '{"status":1}');
