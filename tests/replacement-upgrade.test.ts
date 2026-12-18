@@ -1,4 +1,4 @@
-// Failure mode: a pre-upgrade publisher replaces a decision already dispatched before tracking existed.
+// Failure modes: pre-upgrade publishers replace already dispatched decisions, or lose timestamp-based card scope.
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -54,6 +54,40 @@ for (const mode of ["old-claim", "fresh-claim", "ordinary-receipt"] as const)
     }
     view.close();
   });
+
+test("a legacy claim keeps timestamp-based open and resolve scope", () => {
+  let view = empty();
+  let now = 1000;
+  let legacy = true;
+  const act = (type: string, ...args: unknown[]) => {
+    const result = decide(view, { type, args }, now++, env);
+    const facts = structuredClone(result.facts);
+    if (legacy)
+      for (const fact of facts)
+        for (const change of fact.changes) {
+          if (change.row && change.table === "runs") delete change.row.claimed_seq;
+          if (change.row && change.table === "cards") delete change.row.created_seq;
+        }
+    view = evolve(view, facts);
+    return result.value;
+  };
+  act("rules", rules);
+  act("ingest", "app", { id: "first", type: "feedback.new", subject: "a" });
+  const first = act("claimNext", "w1", "first");
+  act("finish", first.run, first.token, { outcome: "done", ask: [ask] });
+  act("ingest", "app", { id: "next", type: "feedback.new", subject: "a" });
+  act("claimNext", "w1", "next");
+  legacy = false;
+  const job = act("claimNext", "w1", "next");
+  assert.equal(job.context.open.length, 1);
+  const id = job.context.open[0].card;
+  assert.deepEqual(
+    act("finish", job.run, job.token, { outcome: "done", resolve: [{ card: id, reason: "已核实" }] }).rejected,
+    [],
+  );
+  assert.equal(view.get("cards", id)!.state, "closed");
+  view.close();
+});
 
 test("old claims cannot publish replacements when historical dispatch is unknown", () => {
   const directory = mkdtempSync(join(tmpdir(), "replacement-upgrade-"));

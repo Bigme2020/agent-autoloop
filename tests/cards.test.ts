@@ -4,7 +4,8 @@
 // or on a message that isn't the one sent, counts; an answer doesn't wake the thread that asked, wakes another thread, is
 // lost because its run was merged, or doesn't carry the session and what the asker left for itself; the card doesn't show
 // what was done once its run finishes; a run resolves a card outside what it was given to check, or a bad id spoils its own
-// result; resolving wakes nobody. Delivery: a channel gets a card it has, gets none it should, loses a report and sends a second
+// result; resolving wakes nobody. Clock rollback must not hide an earlier card or admit a later card into a claimed run.
+// Delivery: a channel gets a card it has, gets none it should, loses a report and sends a second
 // message (the ref sticks, and a stale report doesn't undo a newer one); a stale failure delays a newer version; a failed
 // send retries at once, or for ever; a channel that never came counts as having failed; a card solved before it was sent
 // bothers the owner; two channels don't each get their own copy; an answer in one channel doesn't update the other.
@@ -216,6 +217,37 @@ test("a run may resolve only what it was given to check, and a bad id doesn't sp
   assert.deepEqual([card(mine).state, card(mine).result], ["closed", "原站恢复了"]);
   assert.equal(card(elsewhere).state, "open");
   assert.equal(all("SELECT id FROM events WHERE type = 'card.answered'").length, 0, "resolving wakes nobody");
+});
+
+test("claim and resolve use commit order when the clock moves backwards", () => {
+  clean();
+  const earlier = asked(1, at(10)).id;
+  ingest("app", note(2), at(5));
+  const job = claim("w1", at(5))!;
+  assert.deepEqual(
+    job.context.open.map((entry) => entry.card),
+    [earlier],
+  );
+
+  const later = asked(3, at(4)).id;
+  const receipt = finish(
+    job.run,
+    job.token,
+    {
+      outcome: "done",
+      resolve: [
+        { card: job.context.open[0].card, reason: "已核实" },
+        { card: later, reason: "越界" },
+      ],
+    },
+    at(6),
+  );
+  assert.deepEqual(
+    receipt.rejected.map((entry) => entry.card),
+    [later],
+  );
+  assert.equal(card(earlier).state, "closed");
+  assert.equal(card(later).state, "open");
 });
 
 test("a card made after this run was claimed isn't in its scope", () => {

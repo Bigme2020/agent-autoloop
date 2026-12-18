@@ -41,7 +41,10 @@ export function sourceOf(view: View, runId: number) {
 export function openInScope(view: View, run: Row) {
   const source = sourceOf(view, run.id);
   if (!source || !run.claimed_at) return [];
-  const inScope = (card: Row) => card.grp === run.grp && card.source === source && card.created_at <= run.claimed_at;
+  const inScope = (card: Row) =>
+    card.grp === run.grp &&
+    card.source === source &&
+    (run.claimed_seq === undefined ? card.created_at <= run.claimed_at : (card.created_seq ?? 0) < run.claimed_seq);
   return rows(view, "cards", { state: "open", grp: run.grp, source }).filter(inScope);
 }
 
