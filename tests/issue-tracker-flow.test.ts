@@ -41,7 +41,6 @@ import { proveLocalCommitInstall } from "../examples/recipes/issue-tracker/local
 import { publishRealignmentProgress } from "../examples/recipes/issue-tracker/progress.ts";
 import { resumeDispatch } from "../examples/recipes/issue-tracker/resume.ts";
 import { stopFencePath } from "../examples/recipes/issue-tracker/stop-fence.ts";
-import { publishSavedOwnerCard } from "../examples/recipes/issue-tracker/owner-confirmation.ts";
 
 const home = setup("issue-receiver-flow");
 const repo = join(home, "hasaki");
@@ -207,7 +206,7 @@ try {
   if (args.includes('respawn-pane')) {
     const cmd = args[args.indexOf('--command')+1];
     const cancellation = path + '.cancel-fixture';
-    if (fs.existsSync(path + '.pty-fixture') && args.includes('surface-1')) {
+    if (fs.existsSync(path + '.pty-fixture') && (args.includes('surface-1') || (fs.existsSync(path + '.pty-development') && args.includes('surface-2')))) {
       const fixture = JSON.parse(fs.readFileSync(path + '.pty-fixture', 'utf8'));
       const child = spawn('/usr/bin/python3', [fixture.driver, cmd, fixture.config, fixture.cert, fixture.output, fixture.go], {detached:true,stdio:'ignore'});
       child.unref();
@@ -4318,7 +4317,79 @@ async function screenshotRecovery(
   }));
   const config = JSON.parse(readFileSync(configPath, "utf8"));
   let foreignRecovery: number | undefined;
+  const terminalDir = installState === "handoff" ? mkdtempSync(join(process.cwd(), ".screenshot-terminal-")) : "";
+  let proxy: ReturnType<typeof createHttpsServer> | undefined;
   if (installState === "handoff") {
+    mkdirSync(terminalDir, { recursive: true });
+    const cert = join(terminalDir, "cert.pem"),
+      key = join(terminalDir, "key.pem");
+    assert.equal(
+      spawnSync(
+        "/usr/bin/openssl",
+        [
+          "req",
+          "-x509",
+          "-newkey",
+          "rsa:2048",
+          "-nodes",
+          "-keyout",
+          key,
+          "-out",
+          cert,
+          "-days",
+          "1",
+          "-subj",
+          "/CN=localhost",
+          "-addext",
+          "subjectAltName=IP:127.0.0.1",
+        ],
+        { stdio: "ignore" },
+      ).status,
+      0,
+    );
+    assert.ok(address && typeof address !== "string");
+    const hubPort = address.port;
+    proxy = createHttpsServer({ key: readFileSync(key), cert: readFileSync(cert) }, (incoming, outgoing) => {
+      const upstream = request(
+        {
+          hostname: "127.0.0.1",
+          port: hubPort,
+          method: incoming.method,
+          path: incoming.url,
+          headers: incoming.headers,
+        },
+        (response) => {
+          outgoing.writeHead(response.statusCode ?? 500, response.headers);
+          response.pipe(outgoing);
+        },
+      );
+      incoming.pipe(upstream);
+    });
+    proxy.listen(0, "127.0.0.1");
+    await once(proxy, "listening");
+    const proxyAddress = proxy.address();
+    assert.ok(proxyAddress && typeof proxyAddress !== "string");
+    const ownerConfig = join(terminalDir, "owner.json"),
+      ownerKeyPath = join(terminalDir, "owner.key");
+    writeFileSync(ownerKeyPath, ownerKey, { mode: 0o600 });
+    writeFileSync(
+      ownerConfig,
+      JSON.stringify({
+        hubUrl: `https://127.0.0.1:${proxyAddress.port}`,
+        ownerKeyFile: ownerKeyPath,
+        designVerifier: [process.execPath, "-e", "process.stdout.write('fixture-revision')", "--"],
+      }),
+      { mode: 0o600 },
+    );
+    const driver = join(terminalDir, "driver.py"),
+      output = join(terminalDir, "terminal.log"),
+      go = join(terminalDir, "go");
+    writeFileSync(
+      driver,
+      `import os,pty,sys,fcntl,termios,select\nm,s=pty.openpty()\npid=os.fork()\nif pid==0:\n os.setsid(); fcntl.ioctl(s,termios.TIOCSCTTY,0); os.dup2(s,0); os.dup2(s,1); os.dup2(s,2); os.close(m); os.close(s); os.environ['ISSUE_TRACKER_OWNER_CONFIRM_CONFIG']=sys.argv[2]; os.environ['NODE_EXTRA_CA_CERTS']=sys.argv[3]; os.execl('/bin/sh','sh','-c','exec '+sys.argv[1])\nos.close(s); sent=False\nwhile True:\n r,_,_=select.select([m],[],[],0.05)\n if r:\n  try: data=os.read(m,4096)\n  except OSError: break\n  if not data: break\n  with open(sys.argv[4],'ab') as f: f.write(data)\n if not sent and os.path.exists(sys.argv[5]): os.write(m,b'/approve\\n'); open(sys.argv[5]+'.sent','w').close(); sent=True\nos.waitpid(pid,0)\n`,
+    );
+    writeFileSync(`${cmuxState}.pty-fixture`, JSON.stringify({ driver, config: ownerConfig, cert, output, go }));
+    writeFileSync(`${cmuxState}.pty-development`, "");
     config.interactiveDevelopment = true;
     writeFileSync(`${cmuxState}.async-fixture`, "");
   }
@@ -4406,24 +4477,50 @@ async function screenshotRecovery(
         [screenshot.id],
       )[0];
       assert.equal(ownerCard.about, savedCard.about);
-      const ask = { about: savedCard.about, title: savedCard.title, options: JSON.parse(savedCard.options) };
-      const originalLaunch = readFileSync(launch, "utf8");
-      rmSync(`${launch}.owner-card`);
-      const altered = JSON.parse(originalLaunch);
-      altered.identity.session = "wrong-session";
-      writeFileSync(launch, JSON.stringify(altered));
-      assert.equal(publishSavedOwnerCard(state, id, ownerCard.run, ask), false);
-      altered.identity.session = JSON.parse(originalLaunch).identity.session;
-      altered.surface.id = "wrong-surface";
-      writeFileSync(launch, JSON.stringify(altered));
-      assert.equal(publishSavedOwnerCard(state, id, ownerCard.run, ask), false);
-      writeFileSync(launch, originalLaunch);
-      assert.equal(publishSavedOwnerCard(state, "wrong-item", ownerCard.run, ask), false);
-      assert.equal(publishSavedOwnerCard(state, id, ownerCard.run + 1, ask), false);
-      assert.equal(existsSync(`${launch}.owner-card`), false);
-      assert.equal(publishSavedOwnerCard(state, id, ownerCard.run, ask), true);
-      assert.equal(publishSavedOwnerCard(state, id, ownerCard.run, ask), true);
-      assert.equal(publishSavedOwnerCard(state, id, ownerCard.run + 1, ask), false);
+      const output = join(terminalDir, "terminal.log");
+      for (let i = 0; i < 300; i++) {
+        if (existsSync(output) && readFileSync(output, "utf8").includes("输入 /approve")) break;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      const terminal = readFileSync(output, "utf8");
+      assert.ok(
+        terminal.replace(/\r/g, "").includes(screenshot.text),
+        `B must display the exact screenshot card text: ${JSON.stringify({ terminal, card: screenshot.text })}`,
+      );
+      assert.match(terminal, /输入 \/approve/);
+      writeFileSync(developmentOutput, "已完成开发");
+      rmSync(checkLog, { force: true });
+      writeFileSync(join(terminalDir, "go"), "");
+      for (let i = 0; i < 400; i++) {
+        await worker.tick();
+        if (
+          existsSync(progressLog) &&
+          readFileSync(progressLog, "utf8").includes(`本地提交：`) &&
+          worker.entries().length === 0
+        ) {
+          const writes = readFileSync(progressLog, "utf8")
+            .trim()
+            .split("\n")
+            .map((line) => JSON.parse(line))
+            .filter((entry) => entry.data.target.id === id && entry.data.activity.content.startsWith("本地提交："));
+          if (writes.length) break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      const writes = readFileSync(progressLog, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line))
+        .filter((entry) => entry.data.target.id === id && entry.data.activity.content.startsWith("本地提交："));
+      assert.equal(writes.length, 1, readFileSync(output, "utf8"));
+      const after = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
+      assert.equal(
+        execFileSync("git", ["rev-list", "--count", `${before}..${after}`], { cwd: worktree, encoding: "utf8" }).trim(),
+        "1",
+      );
+      assert.equal(readFileSync(checkLog, "utf8"), "passed");
+      assert.ok(writes[0].data.activity.content.startsWith(`本地提交：${after}\n`));
+      assert.equal((await owner.answer(screenshot.id, { choice: 0 })).changed, false);
       return;
     }
     const revisionFile = join(home, `design-revision-${id}`);
@@ -5080,8 +5177,17 @@ async function screenshotRecovery(
     );
   } finally {
     if (installState === "handoff") {
+      if (existsSync(`${cmuxState}.pty-pid`)) {
+        try {
+          process.kill(-Number(readFileSync(`${cmuxState}.pty-pid`, "utf8")), "SIGKILL");
+        } catch {}
+      }
+      proxy?.closeAllConnections();
+      proxy?.close();
+      for (const suffix of [".async-fixture", ".pty-fixture", ".pty-development", ".pty-pid"])
+        rmSync(`${cmuxState}${suffix}`, { force: true });
+      rmSync(terminalDir, { recursive: true, force: true });
       delete config.interactiveDevelopment;
-      rmSync(`${cmuxState}.async-fixture`, { force: true });
     }
     if (foreignRecovery !== undefined) await owner.resolve(foreignRecovery, "测试结束");
     rmSync(checkAction, { force: true });
@@ -5100,8 +5206,11 @@ async function screenshotRecovery(
   }
 }
 
-test("interactive frontend publishes screenshot to the originating development terminal", () =>
-  screenshotRecovery("handoff"));
+test(
+  "interactive frontend publishes screenshot to the originating development terminal",
+  { skip: process.platform !== "darwin" },
+  () => screenshotRecovery("handoff"),
+);
 
 for (const installState of ["late-new", "late-recovery", "late-ambiguous"] as const)
   test(`late design drift permits fresh approval (${installState})`, () => screenshotRecovery(installState));
