@@ -4325,10 +4325,14 @@ async function screenshotRecovery(
   }));
   const config = JSON.parse(readFileSync(configPath, "utf8"));
   let foreignRecovery: number | undefined;
+  const itemLaunchOffset = existsSync(itemLaunchLog) ? readFileSync(itemLaunchLog).length : 0;
   const interactiveHandoff =
     installState === "handoff" || installState === "card-first-handoff" || installState === "redo-handoff";
   const terminalDir = interactiveHandoff ? mkdtempSync(join(process.cwd(), ".screenshot-terminal-")) : "";
   let proxy: ReturnType<typeof createHttpsServer> | undefined;
+  let cardFirstAnswered = false;
+  const observedDecisions: { id: number; state: string; choice: number }[] = [];
+  const terminalPosts: string[] = [];
   if (interactiveHandoff) {
     mkdirSync(terminalDir, { recursive: true });
     const cert = join(terminalDir, "cert.pem"),
@@ -4360,6 +4364,7 @@ async function screenshotRecovery(
     assert.ok(address && typeof address !== "string");
     const hubPort = address.port;
     proxy = createHttpsServer({ key: readFileSync(key), cert: readFileSync(cert) }, (incoming, outgoing) => {
+      if (cardFirstAnswered && incoming.method === "POST") terminalPosts.push(incoming.url ?? "");
       const upstream = request(
         {
           hostname: "127.0.0.1",
@@ -4369,6 +4374,15 @@ async function screenshotRecovery(
           headers: incoming.headers,
         },
         (response) => {
+          if (cardFirstAnswered && incoming.url?.endsWith("/why")) {
+            let body = "";
+            response.on("data", (chunk) => (body += chunk));
+            response.on("end", () => {
+              for (const fact of JSON.parse(body))
+                for (const change of fact.changes)
+                  if (change.table === "cards" && change.row) observedDecisions.push(change.row);
+            });
+          }
           outgoing.writeHead(response.statusCode ?? 500, response.headers);
           response.pipe(outgoing);
         },
@@ -4498,6 +4512,7 @@ async function screenshotRecovery(
         `B must display the exact screenshot card text: ${JSON.stringify({ terminal, card: screenshot.text })}`,
       );
       assert.match(terminal, /输入 \/approve/);
+      let winningCardId = screenshot.id;
       if (installState === "redo-handoff") {
         const revised = Buffer.from(
           "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNg+M/wHwAEAQH/cetH5QAAAABJRU5ErkJggg==",
@@ -4532,6 +4547,7 @@ async function screenshotRecovery(
           cardsBeforeRedo,
         );
         const second = await waitCard("验收截图");
+        winningCardId = second.id;
         const redoCalls: string[][] = JSON.parse(readFileSync(cmuxState, "utf8")).calls.slice(callsBeforeRedo.length);
         assert.equal(redoCalls.filter((args) => args.includes("new-surface")).length, 0);
         const respawns = redoCalls.filter((args) => args.includes("respawn-pane"));
@@ -4555,16 +4571,6 @@ async function screenshotRecovery(
         assert.ok(sessions.at(-1).includes("--session-id") && sessions.at(-2).includes("--session-id"));
         assert.ok(typeof sessionId === "string" && sessionId.length > 0 && !sessionId.startsWith("--"));
         assert.equal(sessionId, sessions.at(-2)[sessions.at(-2).indexOf("--session-id") + 1]);
-        const launches = readFileSync(itemLaunchLog, "utf8")
-          .trim()
-          .split("\n")
-          .map((line: string) => JSON.parse(line))
-          .filter((entry) => entry.phase === "development");
-        assert.ok(launches.length >= 2, readFileSync(itemLaunchLog, "utf8"));
-        assert.deepEqual(
-          launches.slice(-2).map((entry) => entry.cwd),
-          [realpathSync(worktree), realpathSync(worktree)],
-        );
         rmSync(`${cmuxState}.redo-image`);
         for (let i = 0; i < 300; i++) {
           if ((readFileSync(output, "utf8").match(/输入 \/approve/g) ?? []).length >= 2) break;
@@ -4577,16 +4583,18 @@ async function screenshotRecovery(
       if (installState === "card-first-handoff") {
         assert.equal((await owner.answer(screenshot.id, { choice: 0 })).changed, true);
         assert.equal(hub.all<{ choice: number }>("SELECT choice FROM cards WHERE id=?", [screenshot.id])[0].choice, 0);
+        cardFirstAnswered = true;
       }
-      writeFileSync(join(terminalDir, "go"), "");
+      if (installState !== "card-first-handoff") writeFileSync(join(terminalDir, "go"), "");
       if (installState === "card-first-handoff") {
-        for (let i = 0; i < 300 && !existsSync(join(terminalDir, "go.sent")); i++)
-          await new Promise((resolve) => setTimeout(resolve, 20));
-        assert.ok(existsSync(join(terminalDir, "go.sent")), "the losing terminal must send /approve");
+        // This checks adoption and exit, not consumption of a later terminal command.
         for (let i = 0; i < 300 && !existsSync(join(terminalDir, "go.done")); i++)
           await new Promise((resolve) => setTimeout(resolve, 20));
-        assert.ok(existsSync(join(terminalDir, "go.done")), "the losing terminal must finish processing /approve");
-        assert.equal(hub.all<{ choice: number }>("SELECT choice FROM cards WHERE id=?", [screenshot.id])[0].choice, 0);
+        assert.ok(existsSync(join(terminalDir, "go.done")), "terminal must exit after observing the card decision");
+        assert.ok(
+          observedDecisions.some((card) => card.id === screenshot.id && card.state !== "open" && card.choice === 0),
+        );
+        assert.deepEqual(terminalPosts, []);
       }
       for (let i = 0; i < 400; i++) {
         await worker.tick();
@@ -4604,6 +4612,20 @@ async function screenshotRecovery(
         }
         await new Promise((resolve) => setTimeout(resolve, 20));
       }
+      assert.equal((await owner.answer(winningCardId, { choice: 0 })).changed, false);
+      await drain();
+      const developmentLaunches = readFileSync(itemLaunchLog)
+        .subarray(itemLaunchOffset)
+        .toString("utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line))
+        .filter((entry) => entry.phase === "development");
+      assert.deepEqual(
+        developmentLaunches.map((entry) => entry.cwd),
+        Array(installState === "redo-handoff" ? 4 : 3).fill(realpathSync(worktree)),
+      );
       const writes = readFileSync(progressLog, "utf8")
         .trim()
         .split("\n")
@@ -4617,7 +4639,6 @@ async function screenshotRecovery(
       );
       assert.equal(readFileSync(checkLog, "utf8"), "passed");
       assert.ok(writes[0].data.activity.content.startsWith(`本地提交：${after}\n`));
-      assert.equal((await owner.answer(screenshot.id, { choice: 0 })).changed, false);
       if (installState === "card-first-handoff")
         assert.equal(hub.all<{ choice: number }>("SELECT choice FROM cards WHERE id=?", [screenshot.id])[0].choice, 0);
       return;
@@ -5312,8 +5333,10 @@ test(
   () => screenshotRecovery("handoff"),
 );
 
-test("card-first screenshot approval wins over the originating terminal", { skip: process.platform !== "darwin" }, () =>
-  screenshotRecovery("card-first-handoff"),
+test(
+  "card-first screenshot approval is observed by the originating terminal",
+  { skip: process.platform !== "darwin" },
+  () => screenshotRecovery("card-first-handoff"),
 );
 
 test(
