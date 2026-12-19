@@ -17,6 +17,7 @@ import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { confirmOwnerCard, ownerAgreementText, ownerCardCurrent, waitForOwnerCard } from "./owner-confirmation.ts";
 import { dirname } from "node:path";
+import { readMessage } from "../../../worker/contract.ts";
 
 let hungUp = false;
 process.on("SIGHUP", () => {
@@ -289,12 +290,20 @@ if (existsSync(stopPath)) {
     },
   );
   publish(sent && status !== 0 ? null : status, invalid ? "" : transcript);
+  const completion = transcript ? JSON.parse(transcript) : undefined;
+  const receipt = typeof completion?.text === "string" ? readMessage(completion.text) : undefined;
+  const screenshot =
+    receipt?.outcome !== "failed" &&
+    Array.isArray(receipt?.receipt?.ask) &&
+    receipt.receipt.ask.some(
+      (ask: unknown) => !!ask && typeof ask === "object" && "key" in ask && ask.key === "issue-screenshot",
+    );
   if (
     outcome === "exited" &&
     !hungUp &&
     launch.ownerHandoff === true &&
-    (launch.identity?.stage === "development" ||
-      (launch.identity?.stage === "alignment" && process.env.ISSUE_TRACKER_OWNER_CONFIRM_CONFIG))
+    process.env.ISSUE_TRACKER_OWNER_CONFIRM_CONFIG &&
+    (launch.identity?.stage === "alignment" || (launch.identity?.stage === "development" && screenshot))
   ) {
     const card = await waitForOwnerCard(path, () => hungUp || existsSync(stopPath));
     if (card && launch.identity?.stage === "alignment") {

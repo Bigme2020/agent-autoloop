@@ -1,3 +1,4 @@
+// Failure mode: a production screenshot question never reaches its original interactive development terminal.
 // Failure mode: an old agreement answered during replacement publication starts development after the new agreement is published.
 // Failure mode: publishing a replacement final agreement leaves its predecessor answerable or closes an unrelated same-text question.
 // Failure modes: a ruled parent pauses over an unrelated child allocation, or a stale ruling strands an uninstalled intent after a scope split.
@@ -40,6 +41,7 @@ import { proveLocalCommitInstall } from "../examples/recipes/issue-tracker/local
 import { publishRealignmentProgress } from "../examples/recipes/issue-tracker/progress.ts";
 import { resumeDispatch } from "../examples/recipes/issue-tracker/resume.ts";
 import { stopFencePath } from "../examples/recipes/issue-tracker/stop-fence.ts";
+import { publishSavedOwnerCard } from "../examples/recipes/issue-tracker/owner-confirmation.ts";
 
 const home = setup("issue-receiver-flow");
 const repo = join(home, "hasaki");
@@ -4246,6 +4248,7 @@ test("old screenshot cannot approve identical agreement after material changes",
 
 async function screenshotRecovery(
   installState:
+    | "handoff"
     | "rewind-drift"
     | "foreign-lock"
     | "attempted"
@@ -4267,43 +4270,45 @@ async function screenshotRecovery(
     | undefined,
 ) {
   const id =
-    installState === "hidden-ita"
-      ? "SHOT-17"
-      : installState === "hidden-gitlink"
-        ? "SHOT-18"
-        : installState === "rewind-drift"
-          ? "SHOT-16"
-          : installState === "foreign-lock"
-            ? "SHOT-15"
-            : installState === "stopped-partial"
-              ? "SHOT-14"
-              : installState === "legacy-index"
-                ? "SHOT-13"
-                : installState === "late-ambiguous"
-                  ? "SHOT-10"
-                  : installState === "late-new"
-                    ? "SHOT-8"
-                    : installState === "late-recovery"
-                      ? "SHOT-9"
-                      : installState === "design-partial"
-                        ? "SHOT-7"
-                        : installState === "legacy-partial"
-                          ? "SHOT-6"
-                          : installState === "legacy-material"
-                            ? "SHOT-5"
-                            : installState === "installed-staged-writeback"
-                              ? "SHOT-12"
-                              : installState === "installed-writeback"
-                                ? "SHOT-11"
-                                : installState === "writeback"
-                                  ? "SHOT-4"
-                                  : installState === "ambiguous"
-                                    ? "SHOT-3"
-                                    : installState
-                                      ? installState === "attempted-split"
-                                        ? "SHOT-19"
-                                        : "SHOT-1"
-                                      : "SHOT-2";
+    installState === "handoff"
+      ? "SHOT-HANDOFF"
+      : installState === "hidden-ita"
+        ? "SHOT-17"
+        : installState === "hidden-gitlink"
+          ? "SHOT-18"
+          : installState === "rewind-drift"
+            ? "SHOT-16"
+            : installState === "foreign-lock"
+              ? "SHOT-15"
+              : installState === "stopped-partial"
+                ? "SHOT-14"
+                : installState === "legacy-index"
+                  ? "SHOT-13"
+                  : installState === "late-ambiguous"
+                    ? "SHOT-10"
+                    : installState === "late-new"
+                      ? "SHOT-8"
+                      : installState === "late-recovery"
+                        ? "SHOT-9"
+                        : installState === "design-partial"
+                          ? "SHOT-7"
+                          : installState === "legacy-partial"
+                            ? "SHOT-6"
+                            : installState === "legacy-material"
+                              ? "SHOT-5"
+                              : installState === "installed-staged-writeback"
+                                ? "SHOT-12"
+                                : installState === "installed-writeback"
+                                  ? "SHOT-11"
+                                  : installState === "writeback"
+                                    ? "SHOT-4"
+                                    : installState === "ambiguous"
+                                      ? "SHOT-3"
+                                      : installState
+                                        ? installState === "attempted-split"
+                                          ? "SHOT-19"
+                                          : "SHOT-1"
+                                        : "SHOT-2";
   const title = `确认截图需求 ${id}`;
   const next = { ...item, id, rootId: id };
   const originalPi = readFileSync(pi, "utf8");
@@ -4313,6 +4318,10 @@ async function screenshotRecovery(
   }));
   const config = JSON.parse(readFileSync(configPath, "utf8"));
   let foreignRecovery: number | undefined;
+  if (installState === "handoff") {
+    config.interactiveDevelopment = true;
+    writeFileSync(`${cmuxState}.async-fixture`, "");
+  }
   try {
     if (installState === "writeback") {
       await source.event({ id: "other-recovery", type: "issue.ready", subject: "SHOT-OTHER", summary: "ready" });
@@ -4379,6 +4388,42 @@ async function screenshotRecovery(
     );
     await owner.answer(invalidImage.id, { choice: 0 });
     const screenshot = await waitCard("验收截图");
+    if (installState === "handoff") {
+      const state = join(repo, ".git", "issue-tracker-workspaces");
+      const launches = readdirSync(state).filter((name) => name.endsWith(".development-launch.json"));
+      const matching = launches
+        .map((name) => join(state, name))
+        .filter((path) => JSON.parse(readFileSync(path, "utf8")).identity.itemId === id);
+      const launch = matching.find((path) => existsSync(`${path}.owner-card`));
+      assert.ok(launch);
+      const ownerCard = JSON.parse(readFileSync(`${launch}.owner-card`, "utf8"));
+      assert.equal(
+        ownerCard.run,
+        hub.all<{ run_id: number }>("SELECT run_id FROM cards WHERE id=?", [screenshot.id])[0].run_id,
+      );
+      const savedCard = hub.all<{ about: string; title: string; options: string }>(
+        "SELECT about, title, options FROM cards WHERE id=?",
+        [screenshot.id],
+      )[0];
+      assert.equal(ownerCard.about, savedCard.about);
+      const ask = { about: savedCard.about, title: savedCard.title, options: JSON.parse(savedCard.options) };
+      const originalLaunch = readFileSync(launch, "utf8");
+      rmSync(`${launch}.owner-card`);
+      const altered = JSON.parse(originalLaunch);
+      altered.identity.session = "wrong-session";
+      writeFileSync(launch, JSON.stringify(altered));
+      assert.equal(publishSavedOwnerCard(state, id, ownerCard.run, ask), false);
+      altered.identity.session = JSON.parse(originalLaunch).identity.session;
+      altered.surface.id = "wrong-surface";
+      writeFileSync(launch, JSON.stringify(altered));
+      assert.equal(publishSavedOwnerCard(state, id, ownerCard.run, ask), false);
+      writeFileSync(launch, originalLaunch);
+      assert.equal(publishSavedOwnerCard(state, "wrong-item", ownerCard.run, ask), false);
+      assert.equal(publishSavedOwnerCard(state, id, ownerCard.run, ask), true);
+      assert.equal(publishSavedOwnerCard(state, id, ownerCard.run, ask), true);
+      assert.equal(publishSavedOwnerCard(state, id, ownerCard.run + 1, ask), false);
+      return;
+    }
     const revisionFile = join(home, `design-revision-${id}`);
     if (installState === "design-partial" || installState === "writeback" || installState === "installed-writeback") {
       writeFileSync(revisionFile, "fixture-revision");
@@ -5032,6 +5077,10 @@ async function screenshotRecovery(
       }),
     );
   } finally {
+    if (installState === "handoff") {
+      delete config.interactiveDevelopment;
+      rmSync(`${cmuxState}.async-fixture`, { force: true });
+    }
     if (foreignRecovery !== undefined) await owner.resolve(foreignRecovery, "测试结束");
     rmSync(checkAction, { force: true });
     rmSync(trackerDown, { force: true });
@@ -5048,6 +5097,9 @@ async function screenshotRecovery(
     }
   }
 }
+
+test("interactive frontend publishes screenshot to the originating development terminal", () =>
+  screenshotRecovery("handoff"));
 
 for (const installState of ["late-new", "late-recovery", "late-ambiguous"] as const)
   test(`late design drift permits fresh approval (${installState})`, () => screenshotRecovery(installState));

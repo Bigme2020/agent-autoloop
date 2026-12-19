@@ -186,6 +186,66 @@ syncBuiltinESMExports();`,
   },
 );
 
+for (const [optedIn, screenshot] of [
+  [false, false],
+  [false, true],
+  [true, false],
+] as const)
+  test(
+    `development exits without a handoff (owner opt-in: ${optedIn}, screenshot: ${screenshot})`,
+    { timeout: 5000 },
+    async () => {
+      const fixture = mkdtempSync(join(tmpdir(), "development-no-owner-"));
+      const terminal = new URL("../examples/recipes/issue-tracker/alignment-terminal.ts", import.meta.url);
+      const launch = join(fixture, "launch.json");
+      const material = join(fixture, "material.json");
+      const launcher = join(fixture, "launcher");
+      const transcript = JSON.stringify({
+        kind: "completed",
+        text: screenshot
+          ? `截图\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-screenshot", title: "截图", text: "请查看", options: ["通过", "修改"] }] })}\n\`\`\``
+          : "ordinary development outcome",
+      });
+      writeFileSync(material, "{}");
+      writeFileSync(launcher, '#!/bin/sh\nshift\nexec "$@"\n', { mode: 0o700 });
+      writeFileSync(
+        launch,
+        JSON.stringify({
+          cwd: fixture,
+          material,
+          identity: { itemId: "ITEM-B", stage: "development", round: "round-b", session: "session-b" },
+          ownerHandoff: true,
+          launcher,
+          args: [
+            "development",
+            process.execPath,
+            "-e",
+            `require('node:fs').writeSync(4, ${JSON.stringify(transcript + "\n")})`,
+          ],
+        }),
+      );
+      const env = { ...process.env };
+      if (optedIn) env.ISSUE_TRACKER_OWNER_CONFIRM_CONFIG = "/fixture/owner.json";
+      else delete env.ISSUE_TRACKER_OWNER_CONFIRM_CONFIG;
+      const child = spawn(process.execPath, [terminal.pathname, launch], { env });
+      const closed = once(child, "close");
+      try {
+        await Promise.race([
+          closed,
+          delay(2000).then(() => {
+            throw new Error("development terminal did not exit");
+          }),
+        ]);
+        assert.equal(child.exitCode, 0);
+        assert.equal(existsSync(`${launch}.owner-ready`), false);
+      } finally {
+        child.kill();
+        await closed;
+        rmSync(fixture, { recursive: true, force: true });
+      }
+    },
+  );
+
 test("the original development terminal publishes its result before consuming its bound screenshot handoff", async () => {
   const fixture = mkdtempSync(join(tmpdir(), "development-owner-handoff-"));
   const terminal = new URL("../examples/recipes/issue-tracker/alignment-terminal.ts", import.meta.url);
@@ -194,7 +254,10 @@ test("the original development terminal publishes its result before consuming it
   const launcher = join(fixture, "launcher");
   const identity = { itemId: "ITEM-B", stage: "development", round: "round-b", session: "session-b" };
   const surface = { window: "window", workspace: "workspace", id: "surface" };
-  const transcript = JSON.stringify({ kind: "completed", text: "截图待验收" });
+  const transcript = JSON.stringify({
+    kind: "completed",
+    text: `截图待验收\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-screenshot", title: "截图", text: "请查看", options: ["通过", "修改"] }] })}\n\`\`\``,
+  });
   writeFileSync(material, "{}");
   writeFileSync(launcher, '#!/bin/sh\nshift\nexec "$@"\n', { mode: 0o700 });
   writeFileSync(
@@ -214,7 +277,9 @@ test("the original development terminal publishes its result before consuming it
       ],
     }),
   );
-  const child = spawn(process.execPath, [terminal.pathname, launch]);
+  const child = spawn(process.execPath, [terminal.pathname, launch], {
+    env: { ...process.env, ISSUE_TRACKER_OWNER_CONFIRM_CONFIG: "/fixture/owner.json" },
+  });
   const closed = once(child, "close");
   try {
     for (let i = 0; i < 100 && !existsSync(`${launch}.result`) && child.exitCode === null; i++) await delay(25);

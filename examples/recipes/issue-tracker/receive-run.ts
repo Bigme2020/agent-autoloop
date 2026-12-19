@@ -1864,6 +1864,11 @@ receiver: try {
       binding?: { mode: string; skill: string; design?: { reference: string; revision: string } },
       screenshot?: { source: string; image: string; tree: string; head: string; nonce: string },
       conflictAbout?: string,
+      developmentOrigin?: {
+        round: string;
+        session: string;
+        surface: { window: string; workspace: string; id: string };
+      },
     ) => {
       const token = randomBytes(32).toString("hex");
       const path = join(routesDir, `${token}.json`);
@@ -1895,7 +1900,7 @@ receiver: try {
           ? { frontendSkill: config.frontendSkill }
           : {}),
         ...(binding ? { binding } : {}),
-        ...(screenshot ? { screenshot } : {}),
+        ...(screenshot ? { screenshot, developmentOrigin } : {}),
         ...(conflictAbout ? { conflictAbout } : {}),
       };
       if (resuming) durableMarker(path, payload);
@@ -3364,6 +3369,18 @@ receiver: try {
                     question.options,
                     selected,
                     screenshot,
+                    undefined,
+                    screenshot && config.interactiveDevelopment === true
+                      ? {
+                          round: turnKey,
+                          session: developmentSession,
+                          surface: {
+                            window: development.window,
+                            workspace: development.workspace,
+                            id: development.surface,
+                          },
+                        }
+                      : undefined,
                   ),
                 };
               })
@@ -3379,6 +3396,8 @@ receiver: try {
             writeFileSync(temporary, outputText, { mode: 0o600 });
             if (verifiedCommit) refTransaction(verifiedCommit);
             renameSync(temporary, receiptPath);
+            for (const ask of asks)
+              publishSavedOwnerCard(stateDir, itemId, Number(process.env.AGENT_AUTOLOOP_RUN), ask);
           }
           if (asks.length) {
             try {

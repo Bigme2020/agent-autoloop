@@ -37,7 +37,7 @@ export function publishSavedOwnerCard(state: string, itemId: string, run: number
     if (!match) return false;
     const route = JSON.parse(readFileSync(join(state, "agreement-routes", `${match[2]}.json`), "utf8"));
     if (
-      route.kind !== "agreement" ||
+      !["agreement", "screenshot"].includes(route.kind) ||
       route.itemId !== itemId ||
       route.reference !== match[1] ||
       !("title" in ask) ||
@@ -46,7 +46,8 @@ export function publishSavedOwnerCard(state: string, itemId: string, run: number
       JSON.stringify(route.options) !== JSON.stringify(ask.options)
     )
       return false;
-    const origin = route.alignmentOrigin;
+    const stage = route.kind === "screenshot" ? "development" : "alignment";
+    const origin = stage === "development" ? route.developmentOrigin : route.alignmentOrigin;
     if (
       !origin ||
       typeof origin.round !== "string" ||
@@ -58,8 +59,8 @@ export function publishSavedOwnerCard(state: string, itemId: string, run: number
     )
       return false;
     return publishOwnerCard(
-      join(state, `${origin.round}.alignment-launch.json`),
-      { itemId, stage: "alignment", round: origin.round, session: origin.session },
+      join(state, `${origin.round}.${stage}-launch.json`),
+      { itemId, stage, round: origin.round, session: origin.session },
       origin.surface,
       run,
       ask.about,
