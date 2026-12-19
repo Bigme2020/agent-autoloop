@@ -43,7 +43,7 @@ const fenceContents = () => {
   }
 };
 const initialFence = fenceContents();
-const itemStopped = () => initialFence === null || fenceContents() !== initialFence;
+const itemStopped = () => initialFence !== undefined || fenceContents() !== undefined;
 const external = typeof launch.external === "string" ? launch.external : undefined;
 const stagedResult = `${path}.verified`;
 const temporary = `${path}.result.tmp`;
