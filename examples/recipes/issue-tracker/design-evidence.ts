@@ -6,6 +6,7 @@ type Evidence = { reference: string; revision: string };
 export function designEvidence(
   config: { designReferences?: unknown; designVerifier?: unknown },
   itemId: string,
+  env: NodeJS.ProcessEnv = { ...process.env, PATH: "/usr/bin:/bin" },
 ): Evidence {
   const references = config.designReferences;
   if (!references || typeof references !== "object" || Array.isArray(references))
@@ -31,7 +32,7 @@ export function designEvidence(
     timeout: 30_000,
     maxBuffer: 4096,
     cwd: "/",
-    env: { ...process.env, PATH: "/usr/bin:/bin" },
+    env,
   });
   const revision = result.stdout;
   if (
@@ -50,6 +51,7 @@ export function verifyDesign(
   config: { designReferences?: unknown; designVerifier?: unknown },
   itemId: string,
   evidence: unknown,
+  env?: NodeJS.ProcessEnv,
 ): void {
   if (
     !evidence ||
@@ -65,7 +67,7 @@ export function verifyDesign(
     /[\x00-\x1f\x7f]/.test(evidence.reference + evidence.revision)
   )
     throw new Error("Invalid design evidence");
-  const current = designEvidence(config, itemId);
+  const current = designEvidence(config, itemId, env);
   if (current.reference !== evidence.reference || current.revision !== evidence.revision)
     throw new Error("Design changed");
 }

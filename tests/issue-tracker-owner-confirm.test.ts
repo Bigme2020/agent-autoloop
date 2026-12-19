@@ -128,6 +128,11 @@ for (const scenario of [
   "full",
   "changed",
   "screenshot",
+  "screenshot-match",
+  "screenshot-design-changed",
+  "screenshot-verifier-failed",
+  "screenshot-verifier-stop",
+  "screenshot-verifier-replaced",
   "screenshot-redo",
   "screenshot-stale",
   "screenshot-resume",
@@ -209,7 +214,34 @@ for (const scenario of [
       const keyPath = join(privateDir, "key");
       const configPath = join(privateDir, "config.json");
       writeFileSync(keyPath, key, { mode: 0o600 });
-      writeFileSync(configPath, JSON.stringify({ hubUrl: url, ownerKeyFile: keyPath }), { mode: 0o600 });
+      const verifier = join(privateDir, "verifier.sh");
+      const changeDuringVerification =
+        scenario === "screenshot-verifier-failed"
+          ? "exit 1"
+          : scenario === "screenshot-verifier-stop"
+            ? `: > '${join(privateDir, "stopped")}'`
+            : scenario === "screenshot-verifier-replaced"
+              ? `printf 1 > '${join(privateDir, `${createHash("sha256").update("fixture-item").digest("hex")}.conflict-generation`)}'`
+              : ":";
+      writeFileSync(
+        verifier,
+        `test "$#" = 1 && test "$1" = 'design link' && test -z "$ISSUE_TRACKER_OWNER_CONFIRM_CONFIG" && test -z "$NODE_EXTRA_CA_CERTS" || exit 1\n${changeDuringVerification}\nprintf '%s' '${scenario === "screenshot-design-changed" ? "version 43" : "version 42"}'\n`,
+      );
+      writeFileSync(
+        configPath,
+        JSON.stringify({
+          hubUrl: url,
+          ownerKeyFile: keyPath,
+          ...([
+            "screenshot-match",
+            "screenshot-design-changed",
+            "screenshot-verifier-failed",
+            "screenshot-verifier-stop",
+            "screenshot-verifier-replaced",
+          ].includes(scenario) && { designVerifier: ["/bin/sh", verifier] }),
+        }),
+        { mode: 0o600 },
+      );
       runtime.ingest("tracker", { id: scenario, type: "ready", subject: scenario.toUpperCase() }, Date.now());
       const job = runtime.claimNext("receiver", "owner-confirm", Date.now());
       assert.ok(job);
@@ -323,7 +355,7 @@ for (const scenario of [
       const stopMarker = join(privateDir, "stopped");
       writeFileSync(
         runner,
-        `import {existsSync} from 'node:fs'; import {confirmOwnerCard, ownerAgreementText, ownerScreenshotText} from ${JSON.stringify(entry)}; await confirmOwnerCard(${JSON.stringify({ run: job.run, about })}, () => existsSync(${JSON.stringify(stopMarker)}), text => ${screenshotScenario ? "ownerScreenshotText" : "ownerAgreementText"}(${JSON.stringify(privateDir)}, ${JSON.stringify(itemId)}, ${JSON.stringify(about)}, text), ${screenshotScenario ? '"screenshot"' : '"agreement"'});`,
+        `import {existsSync} from 'node:fs'; import {confirmOwnerCard, ownerAgreementText, ownerScreenshotText} from ${JSON.stringify(entry)}; await confirmOwnerCard(${JSON.stringify({ run: job.run, about })}, () => existsSync(${JSON.stringify(stopMarker)}), text => ${screenshotScenario ? "ownerScreenshotText" : "ownerAgreementText"}(${JSON.stringify(privateDir)}, ${JSON.stringify(itemId)}, ${JSON.stringify(about)}, text), ${screenshotScenario ? '"screenshot"' : '"agreement"'}, ${JSON.stringify({ state: privateDir, item: itemId })});`,
       );
       const driver = join(privateDir, "driver.py");
       writeFileSync(
@@ -336,7 +368,7 @@ for (const scenario of [
           driver,
           process.execPath,
           runner,
-          screenshotScenario ? (scenario === "screenshot" ? "screenshot" : "redo") : scenario,
+          screenshotScenario ? (scenario === "screenshot-redo" ? "redo" : "screenshot") : scenario,
         ],
         {
           env: { ...process.env, ISSUE_TRACKER_OWNER_CONFIRM_CONFIG: configPath, NODE_EXTRA_CA_CERTS: cert },
@@ -397,7 +429,10 @@ for (const scenario of [
               change.row.choice === (scenario === "realign" ? 1 : 0),
           ),
       );
-      assert.equal(decided, scenario === "answer" || scenario === "full" || scenario === "realign");
+      assert.equal(
+        decided,
+        scenario === "answer" || scenario === "full" || scenario === "realign" || scenario === "screenshot-match",
+      );
       if (scenario === "screenshot-redo") {
         assert.equal((await owner.answer(card.id, { choice: 0 })).changed, false);
         assert.ok(

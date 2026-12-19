@@ -17,6 +17,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { resumeGeneration } from "./stopped-resume.ts";
 import { conflictGenerationAt } from "./conflict-freshness.ts";
 import { readScreenshot } from "./screenshot.ts";
+import { verifyDesign } from "./design-evidence.ts";
 
 export function ownerCardCurrent(state: string, item: string, about: string): boolean {
   try {
@@ -267,6 +268,7 @@ export async function confirmOwnerCard(
   stopped: () => boolean,
   fullText?: (cardText: string) => string | undefined,
   mode: "agreement" | "screenshot" = "agreement",
+  screenshot?: { state: string; item: string },
 ) {
   const configPath = process.env.ISSUE_TRACKER_OWNER_CONFIRM_CONFIG;
   if (!configPath || !process.stdin.isTTY || !process.stdout.isTTY || !process.getuid) return;
@@ -408,10 +410,41 @@ export async function confirmOwnerCard(
         (displayText !== card.text && fullText?.(card.text) !== displayText)
       )
         return;
-      // The receiver's live design verifier is not available in this terminal process.
       if (mode === "screenshot" && line === "/approve") {
-        process.stdout.write("终端暂时无法核对实时设计版本，请使用截图验收卡。\n");
-        return;
+        try {
+          const match = /\nissue-route:([a-f0-9]{64})$/.exec(target.about);
+          if (!screenshot || !match) throw new Error("Missing screenshot route");
+          const route = JSON.parse(
+            readFileSync(join(screenshot.state, "agreement-routes", `${match[1]}.json`), "utf8"),
+          );
+          verifyDesign(
+            {
+              designReferences: { [screenshot.item]: route.binding?.design?.reference },
+              designVerifier: config.designVerifier,
+            },
+            screenshot.item,
+            route.binding?.design,
+            { PATH: "/usr/bin:/bin" },
+          );
+        } catch {
+          process.stdout.write("终端无法核对实时设计版本，请使用截图验收卡。\n");
+          return;
+        }
+        const verified = await current();
+        if (
+          stopped() ||
+          Date.now() >= deadline ||
+          verified?.id !== card.id ||
+          verified.state !== "open" ||
+          verified.version !== card.version ||
+          verified.title !== card.title ||
+          verified.text !== card.text ||
+          verified.options !== card.options ||
+          fullText?.(card.text) !== displayText
+        ) {
+          process.stdout.write("截图状态已变化，请使用截图验收卡。\n");
+          return;
+        }
       }
       await owner.answer(card.id, { choice: line === "/realign" || line === "/redo" ? 1 : 0 });
       return;

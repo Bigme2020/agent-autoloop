@@ -336,6 +336,7 @@ if (existsSync(stopPath)) {
               ? ownerScreenshotText(dirname(path), launch.identity.itemId, card.about, text)
               : undefined,
           "screenshot",
+          { state: dirname(path), item: launch.identity.itemId },
         );
       } catch {
         process.stderr.write("终端确认不可用，请使用截图验收卡。\n");
