@@ -4614,6 +4614,15 @@ async function screenshotRecovery(
       }
       assert.equal((await owner.answer(winningCardId, { choice: 0 })).changed, false);
       await drain();
+      const itemRuns = (await owner.state()).runs.filter((run: { events: { subject: string }[] }) =>
+        run.events.some((event) => event.subject === id),
+      );
+      assert.ok(itemRuns.length > 0);
+      assert.deepEqual(
+        itemRuns.filter((run: { state: string }) => !["done", "nothing", "cancelled"].includes(run.state)),
+        [],
+        "the item has no work left at the hub after replay",
+      );
       const developmentLaunches = readFileSync(itemLaunchLog)
         .subarray(itemLaunchOffset)
         .toString("utf8")
