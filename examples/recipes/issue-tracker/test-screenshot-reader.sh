@@ -5,17 +5,33 @@ bin=$1
 t=$(mktemp -d)
 trap 'rm -rf "$t"' EXIT
 mkdir -p "$t/root/sub" "$t/out"
-printf image > "$t/root/sub/image"
+printf 'image\n\n' > "$t/root/sub/image"
 printf secret > "$t/out/secret"
 ln -s "$t/out" "$t/root/link"
 ln -s "$t/out/secret" "$t/root/sub/link"
 mkfifo "$t/root/fifo"
 ln "$t/out/secret" "$t/root/sub/hard"
-truncate -s 20971521 "$t/root/large"
-"$bin" "$t/root" sub/image > "$t/result"
-test "$(cat "$t/result")" = image
+dd if=/dev/zero of="$t/root/limit" bs=1048576 count=20 2>/dev/null
+cp "$t/root/limit" "$t/root/large"
+printf x >> "$t/root/large"
+# Node is already required by the project; unlike timeout(1), it is available on macOS too.
+run_reader() {
+  node -e '
+    const { spawnSync } = require("node:child_process");
+    const result = spawnSync(process.argv[1], process.argv.slice(2), {
+      stdio: ["ignore", "inherit", "ignore"], timeout: 3000, killSignal: "SIGKILL"
+    });
+    if (result.error || result.status === null) process.exit(124);
+    process.exit(result.status);
+  ' "$bin" "$t/root" "$1" > "$t/result"
+}
+run_reader sub/image
+cmp "$t/root/sub/image" "$t/result"
+run_reader limit
+cmp "$t/root/limit" "$t/result"
 for name in ../out/secret sub/../sub/image /etc/passwd sub//image sub/ sub/. link/secret sub/link fifo sub sub/hard large; do
-  if "$bin" "$t/root" "$name" > "$t/result" 2>/dev/null; then echo "accepted $name"; exit 1; fi
+  if run_reader "$name"; then echo "accepted $name"; exit 1; else status=$?; fi
+  if [ "$status" -eq 124 ]; then echo "reader failed to run or timed out: $name"; exit 1; fi
   test ! -s "$t/result" || { echo "partial output $name"; exit 1; }
 done
 echo 'reader checks passed'
