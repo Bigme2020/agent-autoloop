@@ -388,13 +388,14 @@ export async function confirmOwnerCard(
     await new Promise<void>((resolve, reject) => {
       process.stdout.write(
         mode === "screenshot"
-          ? "输入 /approve 检查终端确认是否可用。\n"
+          ? "输入 /approve 检查终端确认是否可用，或输入 /redo 要求修改。\n"
           : "输入 /confirm 确认，或输入 /realign 继续讨论。\n",
         (error) => (error ? reject(error) : resolve()),
       );
     });
     for await (const line of { [Symbol.asyncIterator]: () => lines }) {
-      if (mode === "screenshot" ? line !== "/approve" : line !== "/confirm" && line !== "/realign") continue;
+      if (mode === "screenshot" ? line !== "/approve" && line !== "/redo" : line !== "/confirm" && line !== "/realign")
+        continue;
       const latest = await current();
       if (
         stopped() ||
@@ -409,11 +410,11 @@ export async function confirmOwnerCard(
       )
         return;
       // The receiver's live design verifier is not available in this terminal process.
-      if (mode === "screenshot") {
+      if (mode === "screenshot" && line === "/approve") {
         process.stdout.write("终端暂时无法核对实时设计版本，请使用截图验收卡。\n");
         return;
       }
-      await owner.answer(card.id, { choice: line === "/realign" ? 1 : 0 });
+      await owner.answer(card.id, { choice: line === "/realign" || line === "/redo" ? 1 : 0 });
       return;
     }
   } finally {

@@ -1,4 +1,4 @@
-// Failure modes: a queued terminal command confirms before review, a different run/card is answered, or TLS settings or redirects expose owner credentials.
+// Failure modes: a queued terminal command confirms before review, /redo accepts stale evidence or ordinary words, a different run/card is answered, or TLS settings or redirects expose owner credentials.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -128,6 +128,7 @@ for (const scenario of [
   "full",
   "changed",
   "screenshot",
+  "screenshot-redo",
   "screenshot-stale",
   "screenshot-resume",
   "screenshot-worktree",
@@ -327,11 +328,16 @@ for (const scenario of [
       const driver = join(privateDir, "driver.py");
       writeFileSync(
         driver,
-        `import os,pty,sys,fcntl,termios,select,time\nm,s=pty.openpty()\npid=os.fork()\nif pid==0:\n os.setsid(); fcntl.ioctl(s,termios.TIOCSCTTY,0); os.dup2(s,0); os.dup2(s,1); os.dup2(s,2); os.close(m); os.close(s); os.execv(sys.argv[1],[sys.argv[1],sys.argv[2]])\nos.close(s); os.write(m,b'/approve\\n' if sys.argv[3]=='screenshot' else b'/confirm\\n'); buf=b''\nwhile (('请使用需求确认卡'.encode() if sys.argv[3]=='long' else (b'\\xe8\\xbe\\x93\\xe5\\x85\\xa5 /approve' if sys.argv[3]=='screenshot' else b'\\xe8\\xbe\\x93\\xe5\\x85\\xa5 /confirm')) not in buf):\n r,_,_=select.select([m],[],[],10)\n if not r: print(repr(buf),flush=True); sys.exit(3)\n try: buf+=os.read(m,4096)\n except OSError: print(repr(buf),flush=True); sys.exit(4)\nprint('MISSING FULL AGREEMENT',flush=True) if sys.argv[3] in ('full','changed') and '完整约定'.encode() not in buf else None\nprint('MISSING SCREENSHOT REVIEW',flush=True) if sys.argv[3]=='screenshot' and not all(x.encode() in buf for x in ['截图版本：','设计资料：design link','设计版本：version 42','.png']) else None\nprint('READY',flush=True); sys.stdin.readline(); os.write(m,b'approve\\n/approve please\\n') if sys.argv[3]=='screenshot' else None\nif sys.argv[3]=='screenshot':\n time.sleep(0.4); print('UNRELATED SENT',flush=True); sys.stdin.readline()\nos.write(m,(b'/approve\\n' if sys.argv[3]=='screenshot' else (b'/realign\\n' if sys.argv[3]=='realign' else b'/confirm\\n'))) if sys.argv[3]!='long' else None\nwhile True:\n try:\n  data=os.read(m,4096)\n  if not data: break\n except OSError: break\n_,status=os.waitpid(pid,0); sys.exit(os.waitstatus_to_exitcode(status))\n`,
+        `import os,pty,sys,fcntl,termios,select,time\nm,s=pty.openpty()\npid=os.fork()\nif pid==0:\n os.setsid(); fcntl.ioctl(s,termios.TIOCSCTTY,0); os.dup2(s,0); os.dup2(s,1); os.dup2(s,2); os.close(m); os.close(s); os.execv(sys.argv[1],[sys.argv[1],sys.argv[2]])\nos.close(s); os.write(m,b'/approve\\n' if sys.argv[3] in ('screenshot','redo') else b'/confirm\\n'); buf=b''\nwhile (('请使用需求确认卡'.encode() if sys.argv[3]=='long' else (b'\\xe8\\xbe\\x93\\xe5\\x85\\xa5 /approve' if sys.argv[3] in ('screenshot','redo') else b'\\xe8\\xbe\\x93\\xe5\\x85\\xa5 /confirm')) not in buf):\n r,_,_=select.select([m],[],[],10)\n if not r: print(repr(buf),flush=True); sys.exit(3)\n try: buf+=os.read(m,4096)\n except OSError: print(repr(buf),flush=True); sys.exit(4)\nprint('MISSING FULL AGREEMENT',flush=True) if sys.argv[3] in ('full','changed') and '完整约定'.encode() not in buf else None\nprint('MISSING SCREENSHOT REVIEW',flush=True) if sys.argv[3] in ('screenshot','redo') and not all(x.encode() in buf for x in ['截图版本：','设计资料：design link','设计版本：version 42','.png']) else None\nprint('READY',flush=True); sys.stdin.readline(); os.write(m,b'approve\\n/approve please\\n') if sys.argv[3] in ('screenshot','redo') else None\nif sys.argv[3] in ('screenshot','redo'):\n time.sleep(0.4); print('UNRELATED SENT',flush=True); sys.stdin.readline()\nos.write(m,((b'/redo\\n' if sys.argv[3]=='redo' else b'/approve\\n') if sys.argv[3] in ('screenshot','redo') else (b'/realign\\n' if sys.argv[3]=='realign' else b'/confirm\\n'))) if sys.argv[3]!='long' else None\nwhile True:\n try:\n  data=os.read(m,4096)\n  if not data: break\n except OSError: break\n_,status=os.waitpid(pid,0); sys.exit(os.waitstatus_to_exitcode(status))\n`,
       );
       const child = spawn(
         "/usr/bin/python3",
-        [driver, process.execPath, runner, screenshotScenario ? "screenshot" : scenario],
+        [
+          driver,
+          process.execPath,
+          runner,
+          screenshotScenario ? (scenario === "screenshot" ? "screenshot" : "redo") : scenario,
+        ],
         {
           env: { ...process.env, ISSUE_TRACKER_OWNER_CONFIRM_CONFIG: configPath, NODE_EXTRA_CA_CERTS: cert },
         },
@@ -392,6 +398,20 @@ for (const scenario of [
           ),
       );
       assert.equal(decided, scenario === "answer" || scenario === "full" || scenario === "realign");
+      if (scenario === "screenshot-redo") {
+        assert.equal((await owner.answer(card.id, { choice: 0 })).changed, false);
+        assert.ok(
+          facts.some((fact: { changes: { table: string; row: { id?: number; state?: string; choice?: number } }[] }) =>
+            fact.changes.some(
+              (change) =>
+                change.table === "cards" &&
+                change.row?.id === card.id &&
+                change.row.state === "decided" &&
+                change.row.choice === 1,
+            ),
+          ),
+        );
+      }
       if (screenshotScenario) {
         const remaining = await owner.state();
         assert.ok(
