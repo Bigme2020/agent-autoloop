@@ -24,7 +24,7 @@ test("smoke check rejects changed bytes and a reader that hangs on rejected inpu
   const dir = mkdtempSync(join(tmpdir(), "reader-smoke-"));
   try {
     for (const [name, body, diagnostic] of [
-      ["newline", `"${fixture.reader}" "$@" && printf '\\n'`, "cmp:.*(EOF|differ)"],
+      ["newline", `"${fixture.reader}" "$@" && printf '\\n'`, "reader returned different bytes for sub/image"],
       [
         "hang",
         `case "$2" in ../*) exec sleep 30;; esac\nexec "${fixture.reader}" "$@"`,

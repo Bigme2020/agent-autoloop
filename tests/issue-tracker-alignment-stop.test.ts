@@ -17,23 +17,14 @@ import {
 import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
 
-async function cleanupTerminal(child: ReturnType<typeof spawn>, closed: Promise<unknown>, launch: string) {
-  child.kill("SIGKILL");
-  for (const suffix of ["fixture-pid", "group"]) {
-    const path = `${launch}.${suffix}`;
-    if (!existsSync(path)) continue;
-    const pid = Number(readFileSync(path, "utf8"));
-    if (Number.isSafeInteger(pid) && pid > 1) {
-      try {
-        process.kill(-pid, "SIGKILL");
-      } catch (error) {
-        if (!(error instanceof Error && "code" in error && error.code === "ESRCH")) throw error;
-      }
-    }
+async function cleanupTerminal(child: ReturnType<typeof spawn>, closed: Promise<unknown>) {
+  try {
+    child.kill("SIGKILL");
+    await Promise.race([closed, delay(2000, undefined, { ref: false })]);
+  } finally {
+    child.stdout?.destroy();
+    child.stderr?.destroy();
   }
-  await Promise.race([closed, delay(2000, undefined, { ref: false })]);
-  child.stdout?.destroy();
-  child.stderr?.destroy();
 }
 
 test("terminal displays only the receiver's intact full agreement", () => {
@@ -272,13 +263,9 @@ for (const [optedIn, screenshot] of [
           : "ordinary development outcome",
       });
       writeFileSync(material, "{}");
-      writeFileSync(
-        launcher,
-        `#!/bin/sh\necho $$ > '${launch}.fixture-pid'\n${screenshot && !optedIn ? "sleep 3\n" : ""}shift\nexec "$@"\n`,
-        {
-          mode: 0o700,
-        },
-      );
+      writeFileSync(launcher, `#!/bin/sh\n${screenshot && !optedIn ? "sleep 3\n" : ""}shift\nexec "$@"\n`, {
+        mode: 0o700,
+      });
       writeFileSync(
         launch,
         JSON.stringify({
@@ -315,8 +302,11 @@ for (const [optedIn, screenshot] of [
         });
         assert.equal(existsSync(`${launch}.owner-ready`), false);
       } finally {
-        await cleanupTerminal(child, closed, launch);
-        rmSync(fixture, { recursive: true, force: true });
+        try {
+          await cleanupTerminal(child, closed);
+        } finally {
+          rmSync(fixture, { recursive: true, force: true });
+        }
       }
     },
   );
@@ -337,7 +327,7 @@ test(
       text: `截图待验收\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-screenshot", title: "截图", text: "请查看", options: ["通过", "修改"] }] })}\n\`\`\``,
     });
     writeFileSync(material, "{}");
-    writeFileSync(launcher, `#!/bin/sh\necho $$ > '${launch}.fixture-pid'\nshift\nexec "$@"\n`, { mode: 0o700 });
+    writeFileSync(launcher, '#!/bin/sh\nshift\nexec "$@"\n', { mode: 0o700 });
     writeFileSync(
       launch,
       JSON.stringify({
@@ -378,8 +368,11 @@ test(
       );
       assert.equal(existsSync(`${launch}.owner-ready`), false);
     } finally {
-      await cleanupTerminal(child, closed, launch);
-      rmSync(fixture, { recursive: true, force: true });
+      try {
+        await cleanupTerminal(child, closed);
+      } finally {
+        rmSync(fixture, { recursive: true, force: true });
+      }
     }
   },
 );
@@ -439,9 +432,11 @@ for (const preexisting of [false, true])
         assert.equal(child.exitCode, 0);
         assert.equal(existsSync(`${launch}.owner-ready`), false);
       } finally {
-        child.kill();
-        await closed;
-        rmSync(fixture, { recursive: true, force: true });
+        try {
+          await cleanupTerminal(child, closed);
+        } finally {
+          rmSync(fixture, { recursive: true, force: true });
+        }
       }
     },
   );
@@ -457,7 +452,7 @@ test(
     const transcript = JSON.stringify({ kind: "completed", text: "需求已整理" });
     writeFileSync(material, "{}");
     const launcher = join(fixture, "launcher");
-    writeFileSync(launcher, `#!/bin/sh\necho $$ > '${launch}.fixture-pid'\nshift\nexec "$@"\n`, { mode: 0o700 });
+    writeFileSync(launcher, '#!/bin/sh\nshift\nexec "$@"\n', { mode: 0o700 });
     writeFileSync(
       launch,
       JSON.stringify({
@@ -500,8 +495,11 @@ test(
       assert.match(output, /等待确认/);
       assert.equal(existsSync(ready), false);
     } finally {
-      await cleanupTerminal(child, closed, launch);
-      rmSync(fixture, { recursive: true, force: true });
+      try {
+        await cleanupTerminal(child, closed);
+      } finally {
+        rmSync(fixture, { recursive: true, force: true });
+      }
     }
   },
 );

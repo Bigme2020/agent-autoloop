@@ -27,9 +27,9 @@ run_reader() {
   ' "$bin" "${2:-$t/root}" "$1" > "$t/result"
 }
 run_reader sub/image
-cmp "$t/root/sub/image" "$t/result"
+cmp -s "$t/root/sub/image" "$t/result" || { echo 'reader returned different bytes for sub/image'; exit 1; }
 run_reader limit
-cmp "$t/root/limit" "$t/result"
+cmp -s "$t/root/limit" "$t/result" || { echo 'reader returned different bytes for limit'; exit 1; }
 ln -s "$t/root" "$t/root-alias"
 if run_reader image "$t/root-alias/sub"; then
   echo 'accepted a symlink in the root path'; exit 1
