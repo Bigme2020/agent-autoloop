@@ -2,11 +2,12 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, truncateSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { ownerScreenshotText } from "../examples/recipes/issue-tracker/owner-confirmation.ts";
+import { screenshotReaderFixture } from "./screenshot-reader-fixture.ts";
 
 test("screenshot review rejects stale receiver generations and workspace evidence", (t) => {
   const root = mkdtempSync(join(tmpdir(), "screenshot-current-"));
@@ -77,8 +78,19 @@ test("screenshot review rejects stale receiver generations and workspace evidenc
   writeFileSync(join(state, "agreement-routes", `${id}.json`), JSON.stringify(route));
   const saved = join(state, "screenshots", `${proof.image}.png`);
   const card = `请查看截图：${saved}`;
-  const current = () => ownerScreenshotText(state, item, about, card);
+  const fixture = screenshotReaderFixture();
+  t.after(fixture.cleanup);
+  assert.equal(
+    ownerScreenshotText(state, item, about, card),
+    undefined,
+    "missing trusted reader must not approve a screenshot",
+  );
+  assert.equal(ownerScreenshotText(state, item, about, card, "/missing-reader"), undefined);
+  const current = () => ownerScreenshotText(state, item, about, card, fixture.reader);
   assert.ok(current());
+  chmodSync(fixture.reader, 0o777);
+  assert.equal(current(), undefined, "writable reader must not approve a screenshot");
+  chmodSync(fixture.reader, 0o755);
   truncateSync(saved, 20 * 1024 * 1024 + 1);
   assert.equal(current(), undefined);
   writeFileSync(saved, image);
@@ -104,7 +116,7 @@ test("screenshot review rejects stale receiver generations and workspace evidenc
     [
       "--input-type=module",
       "-e",
-      `import { ownerScreenshotText } from ${JSON.stringify(entry)}; if (ownerScreenshotText(...${JSON.stringify([state, item, about, card])}) !== undefined) process.exit(1);`,
+      `import { ownerScreenshotText } from ${JSON.stringify(entry)}; if (ownerScreenshotText(...${JSON.stringify([state, item, about, card, fixture.reader])}) !== undefined) process.exit(1);`,
     ],
     { timeout: 2000 },
   );

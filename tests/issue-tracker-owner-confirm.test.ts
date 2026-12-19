@@ -5,12 +5,15 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "nod
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { once } from "node:events";
-import { test } from "node:test";
+import { after, test } from "node:test";
 import { createServer, request } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
 import { setup } from "./helpers.ts";
+import { screenshotReaderFixture } from "./screenshot-reader-fixture.ts";
 import { hubClient } from "../protocol/client.ts";
 
+const screenshotReader = screenshotReaderFixture();
+after(screenshotReader.cleanup);
 const home = setup("owner-confirm");
 const work = join(home, "work");
 mkdirSync(work);
@@ -233,6 +236,7 @@ for (const scenario of [
         JSON.stringify({
           hubUrl: url,
           ownerKeyFile: keyPath,
+          screenshotReader: screenshotReader.reader,
           ...([
             "screenshot-match",
             "screenshot-final-generation",
@@ -357,7 +361,7 @@ for (const scenario of [
       const stopMarker = join(privateDir, "stopped");
       writeFileSync(
         runner,
-        `import {existsSync,writeFileSync} from 'node:fs'; import {confirmOwnerCard, ownerAgreementText, ownerScreenshotText} from ${JSON.stringify(entry)}; let checks=0; await confirmOwnerCard(${JSON.stringify({ run: job.run, about })}, () => existsSync(${JSON.stringify(stopMarker)}), text => { const result = ${screenshotScenario ? "ownerScreenshotText" : "ownerAgreementText"}(${JSON.stringify(privateDir)}, ${JSON.stringify(itemId)}, ${JSON.stringify(about)}, text); if (${scenario === "screenshot-final-generation"} && ++checks === 3) writeFileSync(${JSON.stringify(join(privateDir, `${itemDigest}.conflict-generation`))}, '1'); return result; }, ${screenshotScenario ? '"screenshot"' : '"agreement"'}, ${JSON.stringify({ state: privateDir, item: itemId })});`,
+        `import {existsSync,writeFileSync} from 'node:fs'; import {confirmOwnerCard, ownerAgreementText, ownerScreenshotText} from ${JSON.stringify(entry)}; let checks=0; await confirmOwnerCard(${JSON.stringify({ run: job.run, about })}, () => existsSync(${JSON.stringify(stopMarker)}), (text, reader) => { const result = ${screenshotScenario ? "ownerScreenshotText" : "ownerAgreementText"}(${JSON.stringify(privateDir)}, ${JSON.stringify(itemId)}, ${JSON.stringify(about)}, text${screenshotScenario ? ", reader" : ""}); if (${scenario === "screenshot-final-generation"} && ++checks === 3) writeFileSync(${JSON.stringify(join(privateDir, `${itemDigest}.conflict-generation`))}, '1'); return result; }, ${screenshotScenario ? '"screenshot"' : '"agreement"'}, ${JSON.stringify({ state: privateDir, item: itemId })});`,
       );
       const driver = join(privateDir, "driver.py");
       writeFileSync(

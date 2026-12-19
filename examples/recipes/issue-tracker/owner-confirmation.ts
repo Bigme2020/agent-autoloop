@@ -9,14 +9,14 @@ import {
   writeFileSync,
 } from "node:fs";
 import { spawnSync } from "node:child_process";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline";
 import { HubError } from "../../../protocol/client.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { resumeGeneration } from "./stopped-resume.ts";
 import { conflictGenerationAt } from "./conflict-freshness.ts";
-import { readScreenshot } from "./screenshot.ts";
+import { readScreenshot, readScreenshotSource } from "./screenshot.ts";
 import { verifyDesign } from "./design-evidence.ts";
 
 export function ownerCardCurrent(state: string, item: string, about: string): boolean {
@@ -158,7 +158,13 @@ export function ownerAgreementText(state: string, item: string, about: string, c
   }
 }
 
-export function ownerScreenshotText(state: string, item: string, about: string, cardText: string): string | undefined {
+export function ownerScreenshotText(
+  state: string,
+  item: string,
+  about: string,
+  cardText: string,
+  reader?: unknown,
+): string | undefined {
   try {
     const match = /^(issue-tracker-dispatch:[a-f0-9]{64})\nissue-route:([a-f0-9]{64})$/.exec(about);
     if (!match) return;
@@ -218,10 +224,7 @@ export function ownerScreenshotText(state: string, item: string, about: string, 
     )
       return;
     const root = realpathSync(launch.cwd);
-    const source = realpathSync(resolve(root, proof.source));
-    const path = relative(root, source);
-    if (!path || path === ".." || path.startsWith(`..${sep}`) || isAbsolute(path)) return;
-    if (!readScreenshot(source).equals(savedImage)) return;
+    if (!readScreenshotSource(reader, root, proof.source).equals(savedImage)) return;
     const temp = mkdtempSync(join(state, "screenshot-check-"));
     try {
       const env = { PATH: process.env.PATH, HOME: temp, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
@@ -266,7 +269,7 @@ export function ownerScreenshotText(state: string, item: string, about: string, 
 export async function confirmOwnerCard(
   target: { run: number; about: string },
   stopped: () => boolean,
-  fullText?: (cardText: string) => string | undefined,
+  fullText?: (cardText: string, screenshotReader: unknown) => string | undefined,
   mode: "agreement" | "screenshot" = "agreement",
   screenshot?: { state: string; item: string },
 ) {
@@ -342,7 +345,7 @@ export async function confirmOwnerCard(
   if (!card || card.state !== "open" || typeof card.id !== "number" || typeof card.text !== "string") return;
   const displayText =
     mode === "screenshot" || card.text.startsWith("请在接单机上读完整份约定，再回答本卡。\n完整约定文件：")
-      ? fullText?.(card.text)
+      ? fullText?.(card.text, config.screenshotReader)
       : card.text;
   if (displayText === undefined) {
     process.stdout.write(
@@ -426,7 +429,7 @@ export async function confirmOwnerCard(
         latest.title !== card.title ||
         latest.text !== card.text ||
         latest.options !== card.options ||
-        (displayText !== card.text && fullText?.(card.text) !== displayText)
+        (displayText !== card.text && fullText?.(card.text, config.screenshotReader) !== displayText)
       )
         return;
       if (mode === "screenshot" && line === "/approve") {
@@ -459,7 +462,7 @@ export async function confirmOwnerCard(
           verified.title !== card.title ||
           verified.text !== card.text ||
           verified.options !== card.options ||
-          fullText?.(card.text) !== displayText
+          fullText?.(card.text, config.screenshotReader) !== displayText
         ) {
           process.stdout.write("截图状态已变化，请使用截图验收卡。\n");
           return;

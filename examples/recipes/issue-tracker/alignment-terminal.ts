@@ -331,9 +331,9 @@ if (existsSync(stopPath)) {
         await confirmOwnerCard(
           card,
           stopped,
-          (text) =>
+          (text, screenshotReader) =>
             typeof launch.identity?.itemId === "string"
-              ? ownerScreenshotText(dirname(path), launch.identity.itemId, card.about, text)
+              ? ownerScreenshotText(dirname(path), launch.identity.itemId, card.about, text, screenshotReader)
               : undefined,
           "screenshot",
           { state: dirname(path), item: launch.identity.itemId },

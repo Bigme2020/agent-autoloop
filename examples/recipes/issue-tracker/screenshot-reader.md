@@ -1,18 +1,13 @@
-# Experimental screenshot reader primitive
+# 截图读取程序
 
-This source is **not wired into the recipe**. Existing screenshot capture and owner verification still use pathname-based reads and retain their known containment race. Do not treat this primitive as a fix or install it for production use yet. Existing cards retain their current behavior.
-
-For a local, disposable check on macOS, from the repository root:
+前端截图的接收和本人终端确认都需要单独配置可信的原生读取程序。程序不会自动编译或安装。由运维人员在可信目录编译，例如在仓库根目录执行（替换目标路径）：
 
 ```sh
-tmp=$(mktemp -d)
-clang -std=c11 -Wall -Wextra -Werror examples/recipes/issue-tracker/screenshot-reader.c -o "$tmp/reader"
-sh examples/recipes/issue-tracker/test-screenshot-reader.sh "$tmp/reader"
-rm -rf "$tmp"
+cc -std=c11 -Wall -Wextra -Werror examples/recipes/issue-tracker/screenshot-reader.c -o /可信目录/screenshot-reader
 ```
 
-The executable accepts an absolute trusted root and a relative file name. It emits the complete file only after reading at most 20 MiB; callers must discard all output on any nonzero exit. It rejects empty, dot and dot-dot components, symbolic links, non-regular or empty files, different devices, and files with more than one hard link at the time of `fstat`.
+将生成的可执行文件及其所有上级目录设为仅本人或 root 拥有、不可被其他人写入，并确保路径没有符号链接。分别在接收配置和本人终端的私有配置中填写同一个绝对路径，例如 `"screenshotReader": "/可信目录/screenshot-reader"`。两处配置互不继承，也不能由工作项或 Agent 指定。可用 `sh examples/recipes/issue-tracker/test-screenshot-reader.sh /可信目录/screenshot-reader` 检查编译结果。
 
-This is not a sandbox. The root path and all its ancestors must be trusted and stable, and untrusted actors must not rename opened directories outside the root, create or change mounts (including same-device mounts), create hard links or mutate the file while it is being checked and read. A directory descriptor remains valid after rename, so `openat` alone cannot enforce current ancestry. A link count check does not prove where a file originated or prevent a concurrent hard-link change. A successful read is not an immutable snapshot. The eventual integration must establish these preconditions or use stronger OS isolation, validate PNG bytes and digest, and fail closed. Do not pass secrets or an ambient privileged environment to the helper.
+程序接收可信工作目录的绝对路径和不可信截图相对路径，只在完整读出最多 20 MiB 后输出内容；调用方拒绝非零退出、超时、超限或空输出，不经 shell，也不传环境变量。接收端继续验证 PNG 和摘要；本人端核对源文件与受保护的截图快照。配置缺失、文件或目录不可信、程序拒绝或出错时，接收端不发布截图卡，本人终端不批准，不会退回普通路径读取。已有卡片也需要配置读取程序才能继续核对。
 
-No build or installation happens automatically. A future opt-in integration must use an explicitly installed and trusted absolute helper path in both receiver and owner configuration, with no shell or pathname-read fallback; that integration and its tests remain outstanding.
+这不是沙箱。工作目录及其祖先必须可信且稳定；不可信进程不能在读取期间把已打开的目录移出工作目录、创建或改变挂载（包括同设备挂载）、创建硬链接或修改正在读取的文件。`openat` 不能阻止已打开目录被重命名，链接数也不能证明文件来源或阻止并发改动；成功读取不等于不可变快照。如果不能保证这些前提，必须先用操作系统隔离，不能依赖此程序安全读取。

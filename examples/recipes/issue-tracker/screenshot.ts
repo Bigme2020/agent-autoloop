@@ -1,5 +1,37 @@
-import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
+import { dirname, isAbsolute } from "node:path";
 import { inflateSync } from "node:zlib";
+
+export function readScreenshotSource(reader: unknown, root: string, source: string): Buffer {
+  if (typeof reader !== "string" || !isAbsolute(reader) || realpathSync(reader) !== reader || !process.getuid)
+    throw new Error("Invalid screenshot reader");
+  const uid = process.getuid();
+  let path = reader;
+  let file = true;
+  while (true) {
+    const stat = lstatSync(path);
+    if (
+      (file ? !stat.isFile() || !(stat.mode & 0o111) || !!(stat.mode & 0o6000) : !stat.isDirectory()) ||
+      (stat.uid !== uid && stat.uid !== 0) ||
+      (stat.mode & 0o022) !== 0
+    )
+      throw new Error("Untrusted screenshot reader");
+    const parent = dirname(path);
+    if (parent === path) break;
+    path = parent;
+    file = false;
+  }
+  const result = spawnSync(reader, [root, source], {
+    cwd: "/",
+    env: {},
+    timeout: 30_000,
+    maxBuffer: 20 * 1024 * 1024 + 1,
+  });
+  if (result.error || result.status !== 0 || !result.stdout.length || result.stdout.length > 20 * 1024 * 1024)
+    throw new Error("Screenshot reader failed");
+  return result.stdout;
+}
 
 export function readScreenshot(path: string): Buffer {
   const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);

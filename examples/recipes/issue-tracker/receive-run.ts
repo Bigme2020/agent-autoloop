@@ -19,7 +19,7 @@ import {
   realpathSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { readMessage, repairPrompt, resultFrom } from "../../../worker/contract.ts";
@@ -72,7 +72,7 @@ import {
 } from "./local-install-proof.ts";
 import { preflight, protectedWorkspace } from "./launcher-preflight.ts";
 import { publishProgress, publishRealignmentProgress, retryPendingRealignmentProgress } from "./progress.ts";
-import { readableScreenshot, readScreenshot } from "./screenshot.ts";
+import { readableScreenshot, readScreenshot, readScreenshotSource } from "./screenshot.ts";
 import { includedChildUnavailable, materialsChanged, unresolvedScopeExpansion } from "./material-comparison.ts";
 import { designEvidence, verifyDesign } from "./design-evidence.ts";
 
@@ -2449,18 +2449,8 @@ receiver: try {
           return git("write-tree");
         };
         const screenshotSource = (name: string) => {
-          if (typeof name !== "string" || isAbsolute(name)) throw new Error("Invalid screenshot path");
-          const root = realpathSync(result.path);
-          const source = realpathSync(resolve(root, name));
-          const path = relative(root, source);
-          if (
-            !path ||
-            path === ".." ||
-            path.startsWith(`..${process.platform === "win32" ? "\\" : "/"}`) ||
-            isAbsolute(path)
-          )
-            throw new Error("Invalid screenshot path");
-          const image = readScreenshot(source);
+          if (typeof name !== "string") throw new Error("Invalid screenshot path");
+          const image = readScreenshotSource(config.screenshotReader, realpathSync(result.path), name);
           if (!readableScreenshot(image)) throw new Error("Invalid screenshot file");
           return image;
         };

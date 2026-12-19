@@ -32,6 +32,7 @@ import { basename, join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { after, test } from "node:test";
 import { setup } from "./helpers.ts";
+import { screenshotReaderFixture } from "./screenshot-reader-fixture.ts";
 import { hubClient } from "../protocol/client.ts";
 import { readMessage, resultFrom } from "../worker/contract.ts";
 import { alignmentSession } from "../examples/recipes/issue-tracker/cmux.ts";
@@ -42,6 +43,8 @@ import { publishRealignmentProgress } from "../examples/recipes/issue-tracker/pr
 import { resumeDispatch } from "../examples/recipes/issue-tracker/resume.ts";
 import { stopFencePath } from "../examples/recipes/issue-tracker/stop-fence.ts";
 
+const screenshotReader = screenshotReaderFixture();
+after(screenshotReader.cleanup);
 const home = setup("issue-receiver-flow");
 const repo = join(home, "hasaki");
 execFileSync("git", ["init", "-b", "master", repo]);
@@ -111,6 +114,7 @@ writeFileSync(
     developmentTools: "read,write,bash",
     developmentSessionDir: home,
     developmentCheck: [check],
+    screenshotReader: screenshotReader.reader,
   }),
 );
 writeFileSync(
@@ -4129,8 +4133,8 @@ test("design choice pauses when frontend skill is missing", async () => {
   }
 });
 
-test("old screenshot cannot approve identical agreement after material changes", async () => {
-  const id = "SHOT-IDENTITY";
+async function screenshotIdentity(missingReader: boolean) {
+  const id = missingReader ? "SHOT-NO-READER" : "SHOT-IDENTITY";
   const title = `确认截图需求 ${id}`;
   const next = { ...item, id, rootId: id };
   const originalPi = readFileSync(pi, "utf8");
@@ -4192,7 +4196,20 @@ test("old screenshot cannot approve identical agreement after material changes",
         "base64",
       ),
     );
+    if (missingReader)
+      writeFileSync(
+        configPath,
+        JSON.stringify({ ...config, frontendSkill: "/ship-logic-frontend", screenshotReader: undefined }),
+      );
     await owner.answer(invalidImage.id, { choice: 0 });
+    if (missingReader) {
+      await waitCard("请核对工作项和访问权限");
+      assert.equal(
+        (await owner.state()).cards.some((entry: { title: string }) => entry.title === "验收截图"),
+        false,
+      );
+      return;
+    }
     const screenshot = await waitCard("验收截图");
     const digest = createHash("sha256").update(next.id).digest("hex");
     const current = join(repo, ".git", "issue-tracker-workspaces", `${digest}.agreement-current.json`);
@@ -4245,7 +4262,10 @@ test("old screenshot cannot approve identical agreement after material changes",
       rmSync(path, { force: true });
     for (const log of logs) if (log.content) writeFileSync(log.path, log.content);
   }
-});
+}
+
+test("missing screenshot reader cannot publish", () => screenshotIdentity(true));
+test("old screenshot cannot approve identical agreement after material changes", () => screenshotIdentity(false));
 
 async function screenshotRecovery(
   installState:
@@ -4401,6 +4421,7 @@ async function screenshotRecovery(
       JSON.stringify({
         hubUrl: `https://127.0.0.1:${proxyAddress.port}`,
         ownerKeyFile: ownerKeyPath,
+        screenshotReader: screenshotReader.reader,
         designVerifier: [process.execPath, "-e", "process.stdout.write('fixture-revision')", "--"],
       }),
       { mode: 0o600 },
