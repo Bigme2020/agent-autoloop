@@ -17,6 +17,25 @@ import {
 import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
 
+async function cleanupTerminal(child: ReturnType<typeof spawn>, closed: Promise<unknown>, launch: string) {
+  child.kill("SIGKILL");
+  for (const suffix of ["fixture-pid", "group"]) {
+    const path = `${launch}.${suffix}`;
+    if (!existsSync(path)) continue;
+    const pid = Number(readFileSync(path, "utf8"));
+    if (Number.isSafeInteger(pid) && pid > 1) {
+      try {
+        process.kill(-pid, "SIGKILL");
+      } catch (error) {
+        if (!(error instanceof Error && "code" in error && error.code === "ESRCH")) throw error;
+      }
+    }
+  }
+  await Promise.race([closed, delay(2000, undefined, { ref: false })]);
+  child.stdout?.destroy();
+  child.stderr?.destroy();
+}
+
 test("terminal displays only the receiver's intact full agreement", () => {
   const state = mkdtempSync(join(tmpdir(), "owner-full-"));
   try {
@@ -253,9 +272,13 @@ for (const [optedIn, screenshot] of [
           : "ordinary development outcome",
       });
       writeFileSync(material, "{}");
-      writeFileSync(launcher, `#!/bin/sh\n${screenshot && !optedIn ? "sleep 3\n" : ""}shift\nexec "$@"\n`, {
-        mode: 0o700,
-      });
+      writeFileSync(
+        launcher,
+        `#!/bin/sh\necho $$ > '${launch}.fixture-pid'\n${screenshot && !optedIn ? "sleep 3\n" : ""}shift\nexec "$@"\n`,
+        {
+          mode: 0o700,
+        },
+      );
       writeFileSync(
         launch,
         JSON.stringify({
@@ -285,66 +308,81 @@ for (const [optedIn, screenshot] of [
           }),
         ]);
         assert.equal(child.exitCode, 0);
+        assert.deepEqual(JSON.parse(readFileSync(`${launch}.result`, "utf8")), {
+          status: 0,
+          transcript,
+          hungUp: false,
+        });
         assert.equal(existsSync(`${launch}.owner-ready`), false);
       } finally {
-        child.kill();
-        await closed;
+        await cleanupTerminal(child, closed, launch);
         rmSync(fixture, { recursive: true, force: true });
       }
     },
   );
 
-test("the original development terminal publishes its result before consuming its bound screenshot handoff", async () => {
-  const fixture = mkdtempSync(join(tmpdir(), "development-owner-handoff-"));
-  const terminal = new URL("../examples/recipes/issue-tracker/alignment-terminal.ts", import.meta.url);
-  const launch = join(fixture, "launch.json");
-  const material = join(fixture, "material.json");
-  const launcher = join(fixture, "launcher");
-  const identity = { itemId: "ITEM-B", stage: "development", round: "round-b", session: "session-b" };
-  const surface = { window: "window", workspace: "workspace", id: "surface" };
-  const transcript = JSON.stringify({
-    kind: "completed",
-    text: `截图待验收\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-screenshot", title: "截图", text: "请查看", options: ["通过", "修改"] }] })}\n\`\`\``,
-  });
-  writeFileSync(material, "{}");
-  writeFileSync(launcher, '#!/bin/sh\nshift\nexec "$@"\n', { mode: 0o700 });
-  writeFileSync(
-    launch,
-    JSON.stringify({
-      cwd: fixture,
-      material,
-      identity,
-      surface,
-      ownerHandoff: true,
-      launcher,
-      args: [
-        "development",
-        process.execPath,
-        "-e",
-        `require('node:fs').writeSync(4, ${JSON.stringify(transcript + "\n")})`,
-      ],
-    }),
-  );
-  const child = spawn(process.execPath, [terminal.pathname, launch], {
-    env: { ...process.env, ISSUE_TRACKER_OWNER_CONFIRM_CONFIG: "/fixture/owner.json" },
-  });
-  const closed = once(child, "close");
-  try {
-    for (let i = 0; i < 600 && !existsSync(`${launch}.result`) && child.exitCode === null; i++) await delay(25);
-    assert.deepEqual(JSON.parse(readFileSync(`${launch}.result`, "utf8")), { status: 0, transcript, hungUp: false });
-    for (let i = 0; i < 600 && !existsSync(`${launch}.owner-ready`) && child.exitCode === null; i++) await delay(25);
-    assert.ok(existsSync(`${launch}.owner-ready`));
-    assert.equal(publishOwnerCard(launch, { ...identity, session: "wrong" }, surface, 42, "screenshot-about"), false);
-    assert.equal(publishOwnerCard(launch, identity, { ...surface, id: "wrong" }, 42, "screenshot-about"), false);
-    assert.equal(publishOwnerCard(launch, identity, surface, 42, "screenshot-about"), true);
-    assert.deepEqual(await closed, [0, null]);
-    assert.equal(existsSync(`${launch}.owner-ready`), false);
-  } finally {
-    child.kill();
-    await closed;
-    rmSync(fixture, { recursive: true, force: true });
-  }
-});
+test(
+  "the original development terminal publishes its result before consuming its bound screenshot handoff",
+  { timeout: 40_000 },
+  async () => {
+    const fixture = mkdtempSync(join(tmpdir(), "development-owner-handoff-"));
+    const terminal = new URL("../examples/recipes/issue-tracker/alignment-terminal.ts", import.meta.url);
+    const launch = join(fixture, "launch.json");
+    const material = join(fixture, "material.json");
+    const launcher = join(fixture, "launcher");
+    const identity = { itemId: "ITEM-B", stage: "development", round: "round-b", session: "session-b" };
+    const surface = { window: "window", workspace: "workspace", id: "surface" };
+    const transcript = JSON.stringify({
+      kind: "completed",
+      text: `截图待验收\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: "issue-screenshot", title: "截图", text: "请查看", options: ["通过", "修改"] }] })}\n\`\`\``,
+    });
+    writeFileSync(material, "{}");
+    writeFileSync(launcher, `#!/bin/sh\necho $$ > '${launch}.fixture-pid'\nshift\nexec "$@"\n`, { mode: 0o700 });
+    writeFileSync(
+      launch,
+      JSON.stringify({
+        cwd: fixture,
+        material,
+        identity,
+        surface,
+        ownerHandoff: true,
+        launcher,
+        args: [
+          "development",
+          process.execPath,
+          "-e",
+          `require('node:fs').writeSync(4, ${JSON.stringify(transcript + "\n")})`,
+        ],
+      }),
+    );
+    const child = spawn(process.execPath, [terminal.pathname, launch], {
+      env: { ...process.env, ISSUE_TRACKER_OWNER_CONFIRM_CONFIG: "/fixture/owner.json" },
+    });
+    const closed = once(child, "close");
+    try {
+      for (let i = 0; i < 600 && !existsSync(`${launch}.result`) && child.exitCode === null; i++) await delay(25);
+      assert.deepEqual(JSON.parse(readFileSync(`${launch}.result`, "utf8")), { status: 0, transcript, hungUp: false });
+      for (let i = 0; i < 600 && !existsSync(`${launch}.owner-ready`) && child.exitCode === null; i++) await delay(25);
+      assert.ok(existsSync(`${launch}.owner-ready`));
+      assert.equal(publishOwnerCard(launch, { ...identity, session: "wrong" }, surface, 42, "screenshot-about"), false);
+      assert.equal(publishOwnerCard(launch, identity, { ...surface, id: "wrong" }, 42, "screenshot-about"), false);
+      assert.equal(publishOwnerCard(launch, identity, surface, 42, "screenshot-about"), true);
+      assert.deepEqual(
+        await Promise.race([
+          closed,
+          delay(5000, undefined, { ref: false }).then(() => {
+            throw new Error("handoff did not exit");
+          }),
+        ]),
+        [0, null],
+      );
+      assert.equal(existsSync(`${launch}.owner-ready`), false);
+    } finally {
+      await cleanupTerminal(child, closed, launch);
+      rmSync(fixture, { recursive: true, force: true });
+    }
+  },
+);
 
 for (const preexisting of [false, true])
   test(
@@ -408,54 +446,65 @@ for (const preexisting of [false, true])
     },
   );
 
-test("the original alignment terminal publishes completion before receiving the final card", async () => {
-  const fixture = mkdtempSync(join(tmpdir(), "alignment-owner-handoff-"));
-  const terminal = new URL("../examples/recipes/issue-tracker/alignment-terminal.ts", import.meta.url);
-  const launch = join(fixture, "launch.json");
-  const material = join(fixture, "material.json");
-  const transcript = JSON.stringify({ kind: "completed", text: "需求已整理" });
-  writeFileSync(material, "{}");
-  const launcher = join(fixture, "launcher");
-  writeFileSync(launcher, '#!/bin/sh\nshift\nexec "$@"\n', { mode: 0o700 });
-  writeFileSync(
-    launch,
-    JSON.stringify({
-      cwd: fixture,
-      material,
-      identity: { itemId: "ITEM-A", stage: "alignment", round: "round-a", session: "session-a" },
-      ownerHandoff: true,
-      launcher,
-      args: [
-        "alignment",
-        process.execPath,
-        "-e",
-        `require('node:fs').writeSync(4, ${JSON.stringify(transcript + "\n")})`,
-      ],
-    }),
-  );
-  const child = spawn(process.execPath, [terminal.pathname, launch], {
-    env: { ...process.env, ISSUE_TRACKER_OWNER_CONFIRM_CONFIG: "/fixture/owner.json" },
-  });
-  const closed = once(child, "close");
-  let output = "";
-  child.stdout.on("data", (chunk) => (output += String(chunk)));
-  try {
-    for (let i = 0; i < 600 && !existsSync(`${launch}.result`) && child.exitCode === null; i++) await delay(25);
-    assert.deepEqual(JSON.parse(readFileSync(`${launch}.result`, "utf8")), { status: 0, transcript, hungUp: false });
-    assert.equal(child.exitCode, null);
-    const ready = `${launch}.owner-ready`;
-    for (let i = 0; i < 600 && !existsSync(ready) && child.exitCode === null; i++) await delay(25);
-    assert.ok(existsSync(ready), "the same terminal accepts a handoff after the worker result");
-    writeFileSync(`${launch}.owner-card`, JSON.stringify({ run: 42, about: "item binding" }));
-    assert.deepEqual(await closed, [0, null]);
-    assert.match(output, /等待确认/);
-    assert.equal(existsSync(ready), false);
-  } finally {
-    child.kill();
-    await closed;
-    rmSync(fixture, { recursive: true, force: true });
-  }
-});
+test(
+  "the original alignment terminal publishes completion before receiving the final card",
+  { timeout: 40_000 },
+  async () => {
+    const fixture = mkdtempSync(join(tmpdir(), "alignment-owner-handoff-"));
+    const terminal = new URL("../examples/recipes/issue-tracker/alignment-terminal.ts", import.meta.url);
+    const launch = join(fixture, "launch.json");
+    const material = join(fixture, "material.json");
+    const transcript = JSON.stringify({ kind: "completed", text: "需求已整理" });
+    writeFileSync(material, "{}");
+    const launcher = join(fixture, "launcher");
+    writeFileSync(launcher, `#!/bin/sh\necho $$ > '${launch}.fixture-pid'\nshift\nexec "$@"\n`, { mode: 0o700 });
+    writeFileSync(
+      launch,
+      JSON.stringify({
+        cwd: fixture,
+        material,
+        identity: { itemId: "ITEM-A", stage: "alignment", round: "round-a", session: "session-a" },
+        ownerHandoff: true,
+        launcher,
+        args: [
+          "alignment",
+          process.execPath,
+          "-e",
+          `require('node:fs').writeSync(4, ${JSON.stringify(transcript + "\n")})`,
+        ],
+      }),
+    );
+    const child = spawn(process.execPath, [terminal.pathname, launch], {
+      env: { ...process.env, ISSUE_TRACKER_OWNER_CONFIRM_CONFIG: "/fixture/owner.json" },
+    });
+    const closed = once(child, "close");
+    let output = "";
+    child.stdout.on("data", (chunk) => (output += String(chunk)));
+    try {
+      for (let i = 0; i < 600 && !existsSync(`${launch}.result`) && child.exitCode === null; i++) await delay(25);
+      assert.deepEqual(JSON.parse(readFileSync(`${launch}.result`, "utf8")), { status: 0, transcript, hungUp: false });
+      assert.equal(child.exitCode, null);
+      const ready = `${launch}.owner-ready`;
+      for (let i = 0; i < 600 && !existsSync(ready) && child.exitCode === null; i++) await delay(25);
+      assert.ok(existsSync(ready), "the same terminal accepts a handoff after the worker result");
+      writeFileSync(`${launch}.owner-card`, JSON.stringify({ run: 42, about: "item binding" }));
+      assert.deepEqual(
+        await Promise.race([
+          closed,
+          delay(5000, undefined, { ref: false }).then(() => {
+            throw new Error("handoff did not exit");
+          }),
+        ]),
+        [0, null],
+      );
+      assert.match(output, /等待确认/);
+      assert.equal(existsSync(ready), false);
+    } finally {
+      await cleanupTerminal(child, closed, launch);
+      rmSync(fixture, { recursive: true, force: true });
+    }
+  },
+);
 
 const launcher = process.env.ISSUE_TRACKER_TEST_LAUNCHER;
 for (const killed of ["supervisor", "runner"] as const)

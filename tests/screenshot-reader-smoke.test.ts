@@ -23,15 +23,20 @@ test("smoke check rejects changed bytes and a reader that hangs on rejected inpu
   const fixture = screenshotReaderFixture();
   const dir = mkdtempSync(join(tmpdir(), "reader-smoke-"));
   try {
-    for (const [name, body] of [
-      ["newline", `"${fixture.reader}" "$@" && printf '\\n'`],
-      ["hang", `case "$2" in ../*) exec sleep 30;; esac\nexec "${fixture.reader}" "$@"`],
+    for (const [name, body, diagnostic] of [
+      ["newline", `"${fixture.reader}" "$@" && printf '\\n'`, "cmp:.*(EOF|differ)"],
+      [
+        "hang",
+        `case "$2" in ../*) exec sleep 30;; esac\nexec "${fixture.reader}" "$@"`,
+        "unexpected reader status for ../out/secret: 124",
+      ],
     ]) {
       const reader = join(dir, name);
       writeFileSync(reader, `#!/bin/sh\n${body}\n`, { mode: 0o755 });
       const result = spawnSync("sh", [smoke, reader], { timeout: 15000 });
-      assert.notEqual(result.status, 0, name);
+      assert.equal(result.status, 1, name);
       assert.equal(result.error, undefined, `${name} smoke check must terminate itself`);
+      assert.match(`${result.stdout}${result.stderr}`, new RegExp(diagnostic), name);
     }
   } finally {
     fixture.cleanup();
