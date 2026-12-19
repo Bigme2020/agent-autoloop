@@ -3,6 +3,7 @@
 set -eu
 bin=$1
 t=$(mktemp -d)
+t=$(cd "$t" && pwd -P)
 trap 'rm -rf "$t"' EXIT
 mkdir -p "$t/root/sub" "$t/out"
 printf 'image\n\n' > "$t/root/sub/image"
@@ -29,6 +30,11 @@ run_reader sub/image
 cmp "$t/root/sub/image" "$t/result"
 run_reader limit
 cmp "$t/root/limit" "$t/result"
+ln -s "$t/root" "$t/root-alias"
+if "$bin" "$t/root-alias/sub" image > "$t/result" 2>/dev/null; then
+  echo 'accepted a symlink in the root path'; exit 1
+fi
+test ! -s "$t/result" || { echo 'partial output for root path'; exit 1; }
 for name in ../out/secret sub/../sub/image /etc/passwd sub//image sub/ sub/. link/secret sub/link fifo sub sub/hard large; do
   if run_reader "$name"; then echo "accepted $name"; exit 1; else status=$?; fi
   if [ "$status" -eq 124 ]; then echo "reader failed to run or timed out: $name"; exit 1; fi

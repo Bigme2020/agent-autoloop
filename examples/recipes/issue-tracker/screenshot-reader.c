@@ -18,8 +18,24 @@ int main(int argc, char **argv) {
   size_t length = 0, written = 0;
   struct stat root, st;
   if (argc != 3 || argv[1][0] != '/' || !argv[2][0] || argv[2][0] == '/') goto done;
-  dir = open(argv[1], O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
-  if (dir < 0 || fstat(dir, &root) != 0) goto done;
+  dir = open("/", O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+  if (dir < 0) goto done;
+  path = strdup(argv[1] + 1);
+  if (!path) goto done;
+  component = path;
+  while (*component) {
+    next = strchr(component, '/');
+    if (next) *next++ = '\0';
+    if (!*component || !strcmp(component, ".") || !strcmp(component, "..") || (next && !*next)) goto done;
+    int fd = openat(dir, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (fd < 0) goto done;
+    close(dir);
+    dir = fd;
+    if (!next) break;
+    component = next;
+  }
+  if (fstat(dir, &root) != 0) goto done;
+  free(path);
   path = strdup(argv[2]);
   if (!path) goto done;
   component = path;
