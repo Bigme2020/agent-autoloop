@@ -202,8 +202,8 @@ try {
     state.workspaces = [{id, description: args[args.indexOf('--description') + 1]}];
     result = {workspace_id: id};
   } else if (args.includes('list-panes')) result = {panes: [{id: 'pane-1'}]};
-  else if (args.includes('list-pane-surfaces')) result = {surfaces: state.closed ? [] : [{id: 'surface-1'}]};
-  else if (args.includes('new-surface')) result = {surface_id: 'surface-2'};
+  else if (args.includes('list-pane-surfaces')) result = {surfaces: state.closed ? [] : [{id: 'surface-1'}, ...(fs.existsSync(path + '.pty-development') && state.ptySurface ? [{id: 'surface-2'}] : [])]};
+  else if (args.includes('new-surface')) { if (fs.existsSync(path + '.pty-development')) state.ptySurface = true; result = {surface_id: 'surface-2'}; }
   fs.writeFileSync(path, JSON.stringify(state));
   if (args.includes('respawn-pane')) {
     const cmd = args[args.indexOf('--command')+1];
@@ -4502,9 +4502,14 @@ async function screenshotRecovery(
         const oldImage = readFileSync(join(worktree, "screenshot.png"));
         assert.notDeepEqual(revised, oldImage);
         writeFileSync(`${cmuxState}.redo-image`, revised);
+        const cardsBeforeRedo = hub.all<{ id: number }>("SELECT id FROM cards WHERE title=? ORDER BY id", ["验收截图"]);
+        const cmuxBeforeRedo = JSON.parse(readFileSync(cmuxState, "utf8"));
+        assert.equal(cmuxBeforeRedo.ptySurface, true);
+        const callsBeforeRedo: string[][] = cmuxBeforeRedo.calls;
+        const originalRespawn = callsBeforeRedo.find((args) => args.includes("respawn-pane") && args.includes("surface-2"));
+        assert.ok(originalRespawn);
         writeFileSync(join(terminalDir, "go"), "/redo");
         for (let i = 0; i < 300; i++) {
-          await worker.tick();
           if (
             !(await owner.state()).cards.some(
               (card: { id: number; state: string }) => card.id === screenshot.id && card.state === "open",
@@ -4513,7 +4518,22 @@ async function screenshotRecovery(
             break;
           await new Promise((resolve) => setTimeout(resolve, 20));
         }
+        assert.equal(hub.all<{ choice: number }>("SELECT choice FROM cards WHERE id=?", [screenshot.id])[0].choice, 1);
+        assert.equal((await owner.answer(screenshot.id, { choice: 0 })).changed, false);
+        assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), before);
+        assert.deepEqual(
+          hub.all<{ id: number }>("SELECT id FROM cards WHERE title=? ORDER BY id", ["验收截图"]),
+          cardsBeforeRedo,
+        );
         const second = await waitCard("验收截图");
+        const redoCalls: string[][] = JSON.parse(readFileSync(cmuxState, "utf8")).calls.slice(callsBeforeRedo.length);
+        assert.equal(redoCalls.filter((args) => args.includes("new-surface")).length, 0);
+        const respawns = redoCalls.filter((args) => args.includes("respawn-pane"));
+        assert.equal(respawns.length, 1);
+        for (const flag of ["--window", "--workspace", "--surface"]) {
+          assert.equal(respawns[0][respawns[0].indexOf(flag) + 1], originalRespawn[originalRespawn.indexOf(flag) + 1]);
+        }
+        assert.equal(respawns[0][respawns[0].indexOf("--surface") + 1], "surface-2");
         assert.notEqual(second.id, screenshot.id, readFileSync(output, "utf8"));
         assert.match(second.text, new RegExp(createHash("sha256").update(revised).digest("hex")));
         assert.equal((await owner.answer(screenshot.id, { choice: 0 })).changed, false);
@@ -4525,10 +4545,10 @@ async function screenshotRecovery(
           .map((line: string) => JSON.parse(line))
           .filter((args: string[]) => args.includes("/ship-logic-frontend"));
         assert.ok(sessions.length >= 2);
-        assert.equal(
-          sessions.at(-1)[sessions.at(-1).indexOf("--session-id") + 1],
-          sessions.at(-2)[sessions.at(-2).indexOf("--session-id") + 1],
-        );
+        const sessionId = sessions.at(-1)[sessions.at(-1).indexOf("--session-id") + 1];
+        assert.ok(sessions.at(-1).includes("--session-id") && sessions.at(-2).includes("--session-id"));
+        assert.ok(typeof sessionId === "string" && sessionId.length > 0 && !sessionId.startsWith("--"));
+        assert.equal(sessionId, sessions.at(-2)[sessions.at(-2).indexOf("--session-id") + 1]);
         const launches = readFileSync(itemLaunchLog, "utf8")
           .trim()
           .split("\n")
