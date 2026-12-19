@@ -292,12 +292,12 @@ if (existsSync(stopPath)) {
   if (
     outcome === "exited" &&
     !hungUp &&
-    launch.identity?.stage === "alignment" &&
     launch.ownerHandoff === true &&
-    process.env.ISSUE_TRACKER_OWNER_CONFIRM_CONFIG
+    (launch.identity?.stage === "development" ||
+      (launch.identity?.stage === "alignment" && process.env.ISSUE_TRACKER_OWNER_CONFIRM_CONFIG))
   ) {
     const card = await waitForOwnerCard(path, () => hungUp || existsSync(stopPath));
-    if (card) {
+    if (card && launch.identity?.stage === "alignment") {
       process.stdout.write("等待确认：请查看需求确认卡。\n");
       try {
         await confirmOwnerCard(

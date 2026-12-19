@@ -186,6 +186,53 @@ syncBuiltinESMExports();`,
   },
 );
 
+test("the original development terminal publishes its result before consuming its bound screenshot handoff", async () => {
+  const fixture = mkdtempSync(join(tmpdir(), "development-owner-handoff-"));
+  const terminal = new URL("../examples/recipes/issue-tracker/alignment-terminal.ts", import.meta.url);
+  const launch = join(fixture, "launch.json");
+  const material = join(fixture, "material.json");
+  const launcher = join(fixture, "launcher");
+  const identity = { itemId: "ITEM-B", stage: "development", round: "round-b", session: "session-b" };
+  const surface = { window: "window", workspace: "workspace", id: "surface" };
+  const transcript = JSON.stringify({ kind: "completed", text: "截图待验收" });
+  writeFileSync(material, "{}");
+  writeFileSync(launcher, '#!/bin/sh\nshift\nexec "$@"\n', { mode: 0o700 });
+  writeFileSync(
+    launch,
+    JSON.stringify({
+      cwd: fixture,
+      material,
+      identity,
+      surface,
+      ownerHandoff: true,
+      launcher,
+      args: [
+        "development",
+        process.execPath,
+        "-e",
+        `require('node:fs').writeSync(4, ${JSON.stringify(transcript + "\n")})`,
+      ],
+    }),
+  );
+  const child = spawn(process.execPath, [terminal.pathname, launch]);
+  const closed = once(child, "close");
+  try {
+    for (let i = 0; i < 100 && !existsSync(`${launch}.result`) && child.exitCode === null; i++) await delay(25);
+    assert.deepEqual(JSON.parse(readFileSync(`${launch}.result`, "utf8")), { status: 0, transcript, hungUp: false });
+    for (let i = 0; i < 100 && !existsSync(`${launch}.owner-ready`) && child.exitCode === null; i++) await delay(25);
+    assert.ok(existsSync(`${launch}.owner-ready`));
+    assert.equal(publishOwnerCard(launch, { ...identity, session: "wrong" }, surface, 42, "screenshot-about"), false);
+    assert.equal(publishOwnerCard(launch, identity, { ...surface, id: "wrong" }, 42, "screenshot-about"), false);
+    assert.equal(publishOwnerCard(launch, identity, surface, 42, "screenshot-about"), true);
+    assert.deepEqual(await closed, [0, null]);
+    assert.equal(existsSync(`${launch}.owner-ready`), false);
+  } finally {
+    child.kill();
+    await closed;
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
 test("the original alignment terminal publishes completion before receiving the final card", async () => {
   const fixture = mkdtempSync(join(tmpdir(), "alignment-owner-handoff-"));
   const terminal = new URL("../examples/recipes/issue-tracker/alignment-terminal.ts", import.meta.url);

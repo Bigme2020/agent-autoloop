@@ -84,7 +84,7 @@ export function publishOwnerCard(
     return false;
   }
   if (
-    identity.stage !== "alignment" ||
+    !["alignment", "development"].includes(identity.stage) ||
     launch.ownerHandoff !== true ||
     Object.entries(identity).some(([key, value]) => launch.identity?.[key] !== value) ||
     Object.entries(surface).some(([key, value]) => launch.surface?.[key] !== value)

@@ -3007,6 +3007,7 @@ receiver: try {
               }),
               identity: { itemId, stage: "development", round: turnKey, session: developmentSession },
               entry: development,
+              ownerHandoff: selected.mode === "frontend",
             });
             if (text === null) {
               saveInventory(true);
