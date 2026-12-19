@@ -1,4 +1,4 @@
-// Failure mode: a production screenshot question never reaches its original interactive development terminal.
+// Failure modes: a production screenshot question never reaches its original interactive development terminal, or a losing terminal answer repeats a card-first approval.
 // Failure mode: an old agreement answered during replacement publication starts development after the new agreement is published.
 // Failure mode: publishing a replacement final agreement leaves its predecessor answerable or closes an unrelated same-text question.
 // Failure modes: a ruled parent pauses over an unrelated child allocation, or a stale ruling strands an uninstalled intent after a scope split.
@@ -4250,6 +4250,7 @@ test("old screenshot cannot approve identical agreement after material changes",
 async function screenshotRecovery(
   installState:
     | "handoff"
+    | "card-first-handoff"
     | "redo-handoff"
     | "rewind-drift"
     | "foreign-lock"
@@ -4274,8 +4275,10 @@ async function screenshotRecovery(
   const id =
     installState === "redo-handoff"
       ? "SHOT-REDO-HANDOFF"
-      : installState === "handoff"
-        ? "SHOT-HANDOFF"
+      : installState === "handoff" || installState === "card-first-handoff"
+        ? installState === "handoff"
+          ? "SHOT-HANDOFF"
+          : "SHOT-CARD-FIRST"
         : installState === "hidden-ita"
           ? "SHOT-17"
           : installState === "hidden-gitlink"
@@ -4322,7 +4325,8 @@ async function screenshotRecovery(
   }));
   const config = JSON.parse(readFileSync(configPath, "utf8"));
   let foreignRecovery: number | undefined;
-  const interactiveHandoff = installState === "handoff" || installState === "redo-handoff";
+  const interactiveHandoff =
+    installState === "handoff" || installState === "card-first-handoff" || installState === "redo-handoff";
   const terminalDir = interactiveHandoff ? mkdtempSync(join(process.cwd(), ".screenshot-terminal-")) : "";
   let proxy: ReturnType<typeof createHttpsServer> | undefined;
   if (interactiveHandoff) {
@@ -4392,7 +4396,7 @@ async function screenshotRecovery(
       go = join(terminalDir, "go");
     writeFileSync(
       driver,
-      `import os,pty,sys,fcntl,termios,select\nm,s=pty.openpty()\npid=os.fork()\nif pid==0:\n os.setsid(); fcntl.ioctl(s,termios.TIOCSCTTY,0); os.dup2(s,0); os.dup2(s,1); os.dup2(s,2); os.close(m); os.close(s); os.environ['ISSUE_TRACKER_OWNER_CONFIRM_CONFIG']=sys.argv[2]; os.environ['NODE_EXTRA_CA_CERTS']=sys.argv[3]; os.execl('/bin/sh','sh','-c','exec '+sys.argv[1])\nos.close(s); sent=False; seen=b''\nwhile True:\n r,_,_=select.select([m],[],[],0.05)\n if r:\n  try: data=os.read(m,4096)\n  except OSError: break\n  if not data: break\n  seen+=data\n  with open(sys.argv[4],'ab') as f: f.write(data)\n if not sent and b'/approve' in seen and os.path.exists(sys.argv[5]):\n  command=open(sys.argv[5]).read() or '/approve'; os.unlink(sys.argv[5]); os.write(m,(command+'\\n').encode()); open(sys.argv[5]+'.sent','w').close(); sent=True\nos.waitpid(pid,0)\n`,
+      `import os,pty,sys,fcntl,termios,select\nm,s=pty.openpty()\npid=os.fork()\nif pid==0:\n os.setsid(); fcntl.ioctl(s,termios.TIOCSCTTY,0); os.dup2(s,0); os.dup2(s,1); os.dup2(s,2); os.close(m); os.close(s); os.environ['ISSUE_TRACKER_OWNER_CONFIRM_CONFIG']=sys.argv[2]; os.environ['NODE_EXTRA_CA_CERTS']=sys.argv[3]; os.execl('/bin/sh','sh','-c','exec '+sys.argv[1])\nos.close(s); sent=False; seen=b''\nwhile True:\n r,_,_=select.select([m],[],[],0.05)\n if r:\n  try: data=os.read(m,4096)\n  except OSError: break\n  if not data: break\n  seen+=data\n  with open(sys.argv[4],'ab') as f: f.write(data)\n if not sent and b'/approve' in seen and os.path.exists(sys.argv[5]):\n  command=open(sys.argv[5]).read() or '/approve'; os.unlink(sys.argv[5]); os.write(m,(command+'\\n').encode()); open(sys.argv[5]+'.sent','w').close(); sent=True\nos.waitpid(pid,0); open(sys.argv[5]+'.done','w').close()\n`,
     );
     writeFileSync(`${cmuxState}.pty-fixture`, JSON.stringify({ driver, config: ownerConfig, cert, output, go }));
     writeFileSync(`${cmuxState}.pty-development`, "");
@@ -4506,7 +4510,9 @@ async function screenshotRecovery(
         const cmuxBeforeRedo = JSON.parse(readFileSync(cmuxState, "utf8"));
         assert.equal(cmuxBeforeRedo.ptySurface, true);
         const callsBeforeRedo: string[][] = cmuxBeforeRedo.calls;
-        const originalRespawn = callsBeforeRedo.find((args) => args.includes("respawn-pane") && args.includes("surface-2"));
+        const originalRespawn = callsBeforeRedo.find(
+          (args) => args.includes("respawn-pane") && args.includes("surface-2"),
+        );
         assert.ok(originalRespawn);
         writeFileSync(join(terminalDir, "go"), "/redo");
         for (let i = 0; i < 300; i++) {
@@ -4553,8 +4559,12 @@ async function screenshotRecovery(
           .trim()
           .split("\n")
           .map((line: string) => JSON.parse(line))
-          .filter((entry) => entry.phase === "development" && entry.cwd === realpathSync(worktree));
+          .filter((entry) => entry.phase === "development");
         assert.ok(launches.length >= 2, readFileSync(itemLaunchLog, "utf8"));
+        assert.deepEqual(
+          launches.slice(-2).map((entry) => entry.cwd),
+          [realpathSync(worktree), realpathSync(worktree)],
+        );
         rmSync(`${cmuxState}.redo-image`);
         for (let i = 0; i < 300; i++) {
           if ((readFileSync(output, "utf8").match(/输入 \/approve/g) ?? []).length >= 2) break;
@@ -4564,7 +4574,20 @@ async function screenshotRecovery(
       }
       writeFileSync(developmentOutput, "已完成开发");
       rmSync(checkLog, { force: true });
+      if (installState === "card-first-handoff") {
+        assert.equal((await owner.answer(screenshot.id, { choice: 0 })).changed, true);
+        assert.equal(hub.all<{ choice: number }>("SELECT choice FROM cards WHERE id=?", [screenshot.id])[0].choice, 0);
+      }
       writeFileSync(join(terminalDir, "go"), "");
+      if (installState === "card-first-handoff") {
+        for (let i = 0; i < 300 && !existsSync(join(terminalDir, "go.sent")); i++)
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        assert.ok(existsSync(join(terminalDir, "go.sent")), "the losing terminal must send /approve");
+        for (let i = 0; i < 300 && !existsSync(join(terminalDir, "go.done")); i++)
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        assert.ok(existsSync(join(terminalDir, "go.done")), "the losing terminal must finish processing /approve");
+        assert.equal(hub.all<{ choice: number }>("SELECT choice FROM cards WHERE id=?", [screenshot.id])[0].choice, 0);
+      }
       for (let i = 0; i < 400; i++) {
         await worker.tick();
         if (
@@ -4595,6 +4618,8 @@ async function screenshotRecovery(
       assert.equal(readFileSync(checkLog, "utf8"), "passed");
       assert.ok(writes[0].data.activity.content.startsWith(`本地提交：${after}\n`));
       assert.equal((await owner.answer(screenshot.id, { choice: 0 })).changed, false);
+      if (installState === "card-first-handoff")
+        assert.equal(hub.all<{ choice: number }>("SELECT choice FROM cards WHERE id=?", [screenshot.id])[0].choice, 0);
       return;
     }
     const revisionFile = join(home, `design-revision-${id}`);
@@ -5285,6 +5310,10 @@ test(
   "interactive frontend publishes screenshot to the originating development terminal",
   { skip: process.platform !== "darwin" },
   () => screenshotRecovery("handoff"),
+);
+
+test("card-first screenshot approval wins over the originating terminal", { skip: process.platform !== "darwin" }, () =>
+  screenshotRecovery("card-first-handoff"),
 );
 
 test(
