@@ -129,6 +129,7 @@ for (const scenario of [
   "changed",
   "screenshot",
   "screenshot-match",
+  "screenshot-final-generation",
   "screenshot-design-changed",
   "screenshot-verifier-failed",
   "screenshot-verifier-stop",
@@ -234,6 +235,7 @@ for (const scenario of [
           ownerKeyFile: keyPath,
           ...([
             "screenshot-match",
+            "screenshot-final-generation",
             "screenshot-design-changed",
             "screenshot-verifier-failed",
             "screenshot-verifier-stop",
@@ -355,7 +357,7 @@ for (const scenario of [
       const stopMarker = join(privateDir, "stopped");
       writeFileSync(
         runner,
-        `import {existsSync} from 'node:fs'; import {confirmOwnerCard, ownerAgreementText, ownerScreenshotText} from ${JSON.stringify(entry)}; await confirmOwnerCard(${JSON.stringify({ run: job.run, about })}, () => existsSync(${JSON.stringify(stopMarker)}), text => ${screenshotScenario ? "ownerScreenshotText" : "ownerAgreementText"}(${JSON.stringify(privateDir)}, ${JSON.stringify(itemId)}, ${JSON.stringify(about)}, text), ${screenshotScenario ? '"screenshot"' : '"agreement"'}, ${JSON.stringify({ state: privateDir, item: itemId })});`,
+        `import {existsSync,writeFileSync} from 'node:fs'; import {confirmOwnerCard, ownerAgreementText, ownerScreenshotText} from ${JSON.stringify(entry)}; let checks=0; await confirmOwnerCard(${JSON.stringify({ run: job.run, about })}, () => existsSync(${JSON.stringify(stopMarker)}), text => { const result = ${screenshotScenario ? "ownerScreenshotText" : "ownerAgreementText"}(${JSON.stringify(privateDir)}, ${JSON.stringify(itemId)}, ${JSON.stringify(about)}, text); if (${scenario === "screenshot-final-generation"} && ++checks === 3) writeFileSync(${JSON.stringify(join(privateDir, `${itemDigest}.conflict-generation`))}, '1'); return result; }, ${screenshotScenario ? '"screenshot"' : '"agreement"'}, ${JSON.stringify({ state: privateDir, item: itemId })});`,
       );
       const driver = join(privateDir, "driver.py");
       writeFileSync(

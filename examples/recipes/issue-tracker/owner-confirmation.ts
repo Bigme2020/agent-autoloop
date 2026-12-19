@@ -398,6 +398,25 @@ export async function confirmOwnerCard(
       if (mode === "screenshot" ? line !== "/approve" && line !== "/redo" : line !== "/confirm" && line !== "/realign")
         continue;
       const latest = await current();
+      const screenshotFence = () => {
+        if (!screenshot) return undefined;
+        try {
+          const match = /\nissue-route:([a-f0-9]{64})$/.exec(target.about);
+          if (!match) return undefined;
+          const digest = createHash("sha256").update(screenshot.item).digest("hex");
+          if (existsSync(join(screenshot.state, `${digest}.stopped.json`))) return undefined;
+          return JSON.stringify([
+            readFileSync(join(screenshot.state, "agreement-routes", `${match[1]}.json`), "utf8"),
+            resumeGeneration(screenshot.state, screenshot.item),
+            conflictGenerationAt(join(screenshot.state, `${digest}.conflict-generation`)),
+            readFileSync(join(screenshot.state, `${digest}.agreement-current.json`), "utf8"),
+            readFileSync(join(screenshot.state, `${digest}.screenshot-current.json`), "utf8"),
+          ]);
+        } catch {
+          return undefined;
+        }
+      };
+      const fence = mode === "screenshot" ? screenshotFence() : undefined;
       if (
         stopped() ||
         Date.now() >= deadline ||
@@ -446,6 +465,8 @@ export async function confirmOwnerCard(
           return;
         }
       }
+      if (stopped() || Date.now() >= deadline || (mode === "screenshot" && (!fence || screenshotFence() !== fence)))
+        return;
       await owner.answer(card.id, { choice: line === "/realign" || line === "/redo" ? 1 : 0 });
       return;
     }
