@@ -16,6 +16,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { resumeGeneration } from "./stopped-resume.ts";
 import { conflictGenerationAt } from "./conflict-freshness.ts";
+import { readScreenshot } from "./screenshot.ts";
 
 export function ownerCardCurrent(state: string, item: string, about: string): boolean {
   try {
@@ -181,11 +182,9 @@ export function ownerScreenshotText(state: string, item: string, about: string, 
     )
       return;
     const imagePath = join(state, "screenshots", `${proof.image}.png`);
-    if (
-      cardText !== `请查看截图：${imagePath}` ||
-      createHash("sha256").update(readFileSync(imagePath)).digest("hex") !== proof.image
-    )
-      return;
+    if (cardText !== `请查看截图：${imagePath}`) return;
+    const savedImage = readScreenshot(imagePath);
+    if (createHash("sha256").update(savedImage).digest("hex") !== proof.image) return;
     const design = route.binding.design;
     if (
       !design ||
@@ -221,7 +220,7 @@ export function ownerScreenshotText(state: string, item: string, about: string, 
     const source = realpathSync(resolve(root, proof.source));
     const path = relative(root, source);
     if (!path || path === ".." || path.startsWith(`..${sep}`) || isAbsolute(path)) return;
-    if (!readFileSync(source).equals(readFileSync(imagePath))) return;
+    if (!readScreenshot(source).equals(savedImage)) return;
     const temp = mkdtempSync(join(state, "screenshot-check-"));
     try {
       const env = { PATH: process.env.PATH, HOME: temp, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };

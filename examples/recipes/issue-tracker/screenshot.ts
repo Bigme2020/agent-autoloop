@@ -1,4 +1,25 @@
+import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 import { inflateSync } from "node:zlib";
+
+export function readScreenshot(path: string): Buffer {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+  try {
+    const stat = fstatSync(fd);
+    const max = 20 * 1024 * 1024;
+    if (!stat.isFile() || stat.size === 0 || stat.size > max) throw new Error("Invalid screenshot file");
+    const bytes = Buffer.allocUnsafe(max + 1);
+    let length = 0;
+    while (length < bytes.length) {
+      const count = readSync(fd, bytes, length, bytes.length - length, null);
+      if (!count) break;
+      length += count;
+    }
+    if (!length || length > max) throw new Error("Invalid screenshot file");
+    return bytes.subarray(0, length);
+  } finally {
+    closeSync(fd);
+  }
+}
 
 export function readableScreenshot(image: Buffer): boolean {
   if (!image.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex"))) return false;

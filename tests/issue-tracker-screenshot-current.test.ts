@@ -1,8 +1,8 @@
-// Failure modes: an old screenshot can be approved after its route generation, worktree, or image changes.
+// Failure modes: stale screenshot evidence can be approved, or a non-regular or oversized image can hang or exhaust the owner terminal.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -75,9 +75,13 @@ test("screenshot review rejects stale receiver generations and workspace evidenc
     developmentOrigin: { round, session: "session", run: 1, surface },
   };
   writeFileSync(join(state, "agreement-routes", `${id}.json`), JSON.stringify(route));
-  const card = `请查看截图：${join(state, "screenshots", `${proof.image}.png`)}`;
+  const saved = join(state, "screenshots", `${proof.image}.png`);
+  const card = `请查看截图：${saved}`;
   const current = () => ownerScreenshotText(state, item, about, card);
   assert.ok(current());
+  truncateSync(saved, 20 * 1024 * 1024 + 1);
+  assert.equal(current(), undefined);
+  writeFileSync(saved, image);
   writeFileSync(join(state, `${digest}.resume-generation`), "e".repeat(64));
   assert.equal(current(), undefined);
   rmSync(join(state, `${digest}.resume-generation`));
@@ -89,6 +93,23 @@ test("screenshot review rejects stale receiver generations and workspace evidenc
   writeFileSync(join(work, "file"), "original");
   writeFileSync(join(work, "screen.png"), "changed");
   assert.equal(current(), undefined);
+  writeFileSync(join(work, "screen.png"), image);
+  truncateSync(join(work, "screen.png"), 20 * 1024 * 1024 + 1);
+  assert.equal(current(), undefined);
+  rmSync(join(work, "screen.png"));
+  assert.equal(spawnSync("mkfifo", [join(work, "screen.png")]).status, 0);
+  const entry = new URL("../examples/recipes/issue-tracker/owner-confirmation.ts", import.meta.url).href;
+  const check = spawnSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `import { ownerScreenshotText } from ${JSON.stringify(entry)}; if (ownerScreenshotText(...${JSON.stringify([state, item, about, card])}) !== undefined) process.exit(1);`,
+    ],
+    { timeout: 2000 },
+  );
+  assert.equal(check.status, 0, `non-regular screenshot must not block: ${check.error}`);
+  rmSync(join(work, "screen.png"));
   writeFileSync(join(work, "screen.png"), image);
   assert.deepEqual(readFileSync(join(work, ".git", "index")), index);
   git("commit", "--allow-empty", "-qm", "advance");

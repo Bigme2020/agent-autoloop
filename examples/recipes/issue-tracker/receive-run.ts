@@ -17,7 +17,6 @@ import {
   chmodSync,
   readdirSync,
   realpathSync,
-  statSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
@@ -73,7 +72,7 @@ import {
 } from "./local-install-proof.ts";
 import { preflight, protectedWorkspace } from "./launcher-preflight.ts";
 import { publishProgress, publishRealignmentProgress, retryPendingRealignmentProgress } from "./progress.ts";
-import { readableScreenshot } from "./screenshot.ts";
+import { readableScreenshot, readScreenshot } from "./screenshot.ts";
 import { includedChildUnavailable, materialsChanged, unresolvedScopeExpansion } from "./material-comparison.ts";
 import { designEvidence, verifyDesign } from "./design-evidence.ts";
 
@@ -2461,10 +2460,7 @@ receiver: try {
             isAbsolute(path)
           )
             throw new Error("Invalid screenshot path");
-          const stat = statSync(source);
-          if (!stat.isFile() || stat.size === 0 || stat.size > 20 * 1024 * 1024)
-            throw new Error("Invalid screenshot file");
-          const image = readFileSync(source);
+          const image = readScreenshot(source);
           if (!readableScreenshot(image)) throw new Error("Invalid screenshot file");
           return image;
         };
@@ -2485,7 +2481,7 @@ receiver: try {
           )
             throw new Error("Invalid screenshot proof");
           const image = screenshotSource(proof.source);
-          const saved = readFileSync(join(stateDir, "screenshots", `${proof.image}.png`));
+          const saved = readScreenshot(join(stateDir, "screenshots", `${proof.image}.png`));
           if (
             createHash("sha256").update(image).digest("hex") !== proof.image ||
             !saved.equals(image) ||
@@ -3344,7 +3340,7 @@ receiver: try {
                   const imageHash = createHash("sha256").update(image).digest("hex");
                   const imagePath = join(images, `${imageHash}.png`);
                   if (!existsSync(imagePath)) writeFileSync(imagePath, image, { mode: 0o600, flag: "wx" });
-                  if (!readFileSync(imagePath).equals(image)) throw new Error("Screenshot evidence changed");
+                  if (!readScreenshot(imagePath).equals(image)) throw new Error("Screenshot evidence changed");
                   screenshot = {
                     source: question.about,
                     image: imageHash,
