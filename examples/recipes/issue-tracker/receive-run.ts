@@ -1867,6 +1867,7 @@ receiver: try {
       developmentOrigin?: {
         round: string;
         session: string;
+        run: number;
         surface: { window: string; workspace: string; id: string };
       },
     ) => {
@@ -3374,6 +3375,7 @@ receiver: try {
                       ? {
                           round: turnKey,
                           session: developmentSession,
+                          run: Number(process.env.AGENT_AUTOLOOP_RUN),
                           surface: {
                             window: development.window,
                             workspace: development.workspace,

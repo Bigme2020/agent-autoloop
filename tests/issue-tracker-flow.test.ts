@@ -4419,6 +4419,8 @@ async function screenshotRecovery(
       assert.equal(publishSavedOwnerCard(state, id, ownerCard.run, ask), false);
       writeFileSync(launch, originalLaunch);
       assert.equal(publishSavedOwnerCard(state, "wrong-item", ownerCard.run, ask), false);
+      assert.equal(publishSavedOwnerCard(state, id, ownerCard.run + 1, ask), false);
+      assert.equal(existsSync(`${launch}.owner-card`), false);
       assert.equal(publishSavedOwnerCard(state, id, ownerCard.run, ask), true);
       assert.equal(publishSavedOwnerCard(state, id, ownerCard.run, ask), true);
       assert.equal(publishSavedOwnerCard(state, id, ownerCard.run + 1, ask), false);

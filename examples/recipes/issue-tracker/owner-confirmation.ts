@@ -50,6 +50,7 @@ export function publishSavedOwnerCard(state: string, itemId: string, run: number
     const origin = stage === "development" ? route.developmentOrigin : route.alignmentOrigin;
     if (
       !origin ||
+      (stage === "development" && (!Number.isSafeInteger(origin.run) || origin.run <= 0 || origin.run !== run)) ||
       typeof origin.round !== "string" ||
       !/^[a-f0-9]{64}$/.test(origin.round) ||
       typeof origin.session !== "string" ||
@@ -62,7 +63,7 @@ export function publishSavedOwnerCard(state: string, itemId: string, run: number
       join(state, `${origin.round}.${stage}-launch.json`),
       { itemId, stage, round: origin.round, session: origin.session },
       origin.surface,
-      run,
+      stage === "development" ? origin.run : run,
       ask.about,
     );
   } catch {

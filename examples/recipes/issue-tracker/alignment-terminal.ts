@@ -24,6 +24,7 @@ import {
 } from "./owner-confirmation.ts";
 import { dirname } from "node:path";
 import { readMessage } from "../../../worker/contract.ts";
+import { stopFencePath } from "./stop-fence.ts";
 
 let hungUp = false;
 process.on("SIGHUP", () => {
@@ -31,6 +32,18 @@ process.on("SIGHUP", () => {
 });
 const path = process.argv[2];
 const launch = JSON.parse(readFileSync(path, "utf8"));
+const itemFence =
+  typeof launch.identity?.itemId === "string" ? stopFencePath(dirname(path), launch.identity.itemId) : undefined;
+const fenceContents = () => {
+  try {
+    return itemFence ? readFileSync(itemFence, "utf8") : undefined;
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
+    return null;
+  }
+};
+const initialFence = fenceContents();
+const itemStopped = () => initialFence === null || fenceContents() !== initialFence;
 const external = typeof launch.external === "string" ? launch.external : undefined;
 const stagedResult = `${path}.verified`;
 const temporary = `${path}.result.tmp`;
@@ -311,12 +324,13 @@ if (existsSync(stopPath)) {
     process.env.ISSUE_TRACKER_OWNER_CONFIRM_CONFIG &&
     (launch.identity?.stage === "alignment" || (launch.identity?.stage === "development" && screenshot))
   ) {
-    const card = await waitForOwnerCard(path, () => hungUp || existsSync(stopPath));
+    const stopped = () => hungUp || existsSync(stopPath) || (launch.identity?.stage === "development" && itemStopped());
+    const card = await waitForOwnerCard(path, stopped);
     if (card && launch.identity?.stage === "development") {
       try {
         await confirmOwnerCard(
           card,
-          () => hungUp || existsSync(stopPath),
+          stopped,
           (text) =>
             typeof launch.identity?.itemId === "string"
               ? ownerScreenshotText(dirname(path), launch.identity.itemId, card.about, text)
