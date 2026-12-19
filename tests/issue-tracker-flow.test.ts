@@ -130,6 +130,8 @@ if (recover) {
 } else {
 if (phase === 'development' && terminal && existsSync(${JSON.stringify(developmentEdit)})) {
   writeFileSync('file', readFileSync(${JSON.stringify(developmentEdit)}));
+  const redoImage = ${JSON.stringify(cmuxState)} + '.redo-image';
+  if (existsSync(redoImage)) { writeFileSync('screenshot.png', readFileSync(redoImage)); }
 }
 const r=spawnSync(process.argv[3],process.argv.slice(4),{stdio:terminal || phase==='development'?['inherit','inherit','inherit',3,4]:['inherit','inherit','inherit',3],env:{...process.env,FAKE_PI_LOG:${JSON.stringify(piLog)},...(existsSync(output)?{FAKE_PI_OUTPUT:readFileSync(output,'utf8')}:{}),...(existsSync(${JSON.stringify(developmentOutput)})?{FAKE_DEVELOPMENT_OUTPUT:readFileSync(${JSON.stringify(developmentOutput)},'utf8')}:{})}}); process.exit(r.status ?? 1); }`,
   { mode: 0o700 },
@@ -208,7 +210,7 @@ try {
     const cancellation = path + '.cancel-fixture';
     if (fs.existsSync(path + '.pty-fixture') && (args.includes('surface-1') || (fs.existsSync(path + '.pty-development') && args.includes('surface-2')))) {
       const fixture = JSON.parse(fs.readFileSync(path + '.pty-fixture', 'utf8'));
-      const child = spawn('/usr/bin/python3', [fixture.driver, cmd, fixture.config, fixture.cert, fixture.output, fixture.go], {detached:true,stdio:'ignore'});
+      const child = spawn('/usr/bin/python3', [fixture.driver, cmd, fixture.config, fixture.cert, fixture.output, fs.existsSync(path + '.pty-development') && args.includes('surface-1') ? fixture.go + '.alignment' : fixture.go], {detached:true,stdio:'ignore'});
       child.unref();
       fs.writeFileSync(path + '.pty-pid', String(child.pid));
     } else if (fs.existsSync(cancellation + '.defer')) fs.writeFileSync(cancellation + '.command', cmd);
@@ -4248,6 +4250,7 @@ test("old screenshot cannot approve identical agreement after material changes",
 async function screenshotRecovery(
   installState:
     | "handoff"
+    | "redo-handoff"
     | "rewind-drift"
     | "foreign-lock"
     | "attempted"
@@ -4269,45 +4272,47 @@ async function screenshotRecovery(
     | undefined,
 ) {
   const id =
-    installState === "handoff"
-      ? "SHOT-HANDOFF"
-      : installState === "hidden-ita"
-        ? "SHOT-17"
-        : installState === "hidden-gitlink"
-          ? "SHOT-18"
-          : installState === "rewind-drift"
-            ? "SHOT-16"
-            : installState === "foreign-lock"
-              ? "SHOT-15"
-              : installState === "stopped-partial"
-                ? "SHOT-14"
-                : installState === "legacy-index"
-                  ? "SHOT-13"
-                  : installState === "late-ambiguous"
-                    ? "SHOT-10"
-                    : installState === "late-new"
-                      ? "SHOT-8"
-                      : installState === "late-recovery"
-                        ? "SHOT-9"
-                        : installState === "design-partial"
-                          ? "SHOT-7"
-                          : installState === "legacy-partial"
-                            ? "SHOT-6"
-                            : installState === "legacy-material"
-                              ? "SHOT-5"
-                              : installState === "installed-staged-writeback"
-                                ? "SHOT-12"
-                                : installState === "installed-writeback"
-                                  ? "SHOT-11"
-                                  : installState === "writeback"
-                                    ? "SHOT-4"
-                                    : installState === "ambiguous"
-                                      ? "SHOT-3"
-                                      : installState
-                                        ? installState === "attempted-split"
-                                          ? "SHOT-19"
-                                          : "SHOT-1"
-                                        : "SHOT-2";
+    installState === "redo-handoff"
+      ? "SHOT-REDO-HANDOFF"
+      : installState === "handoff"
+        ? "SHOT-HANDOFF"
+        : installState === "hidden-ita"
+          ? "SHOT-17"
+          : installState === "hidden-gitlink"
+            ? "SHOT-18"
+            : installState === "rewind-drift"
+              ? "SHOT-16"
+              : installState === "foreign-lock"
+                ? "SHOT-15"
+                : installState === "stopped-partial"
+                  ? "SHOT-14"
+                  : installState === "legacy-index"
+                    ? "SHOT-13"
+                    : installState === "late-ambiguous"
+                      ? "SHOT-10"
+                      : installState === "late-new"
+                        ? "SHOT-8"
+                        : installState === "late-recovery"
+                          ? "SHOT-9"
+                          : installState === "design-partial"
+                            ? "SHOT-7"
+                            : installState === "legacy-partial"
+                              ? "SHOT-6"
+                              : installState === "legacy-material"
+                                ? "SHOT-5"
+                                : installState === "installed-staged-writeback"
+                                  ? "SHOT-12"
+                                  : installState === "installed-writeback"
+                                    ? "SHOT-11"
+                                    : installState === "writeback"
+                                      ? "SHOT-4"
+                                      : installState === "ambiguous"
+                                        ? "SHOT-3"
+                                        : installState
+                                          ? installState === "attempted-split"
+                                            ? "SHOT-19"
+                                            : "SHOT-1"
+                                          : "SHOT-2";
   const title = `确认截图需求 ${id}`;
   const next = { ...item, id, rootId: id };
   const originalPi = readFileSync(pi, "utf8");
@@ -4317,9 +4322,10 @@ async function screenshotRecovery(
   }));
   const config = JSON.parse(readFileSync(configPath, "utf8"));
   let foreignRecovery: number | undefined;
-  const terminalDir = installState === "handoff" ? mkdtempSync(join(process.cwd(), ".screenshot-terminal-")) : "";
+  const interactiveHandoff = installState === "handoff" || installState === "redo-handoff";
+  const terminalDir = interactiveHandoff ? mkdtempSync(join(process.cwd(), ".screenshot-terminal-")) : "";
   let proxy: ReturnType<typeof createHttpsServer> | undefined;
-  if (installState === "handoff") {
+  if (interactiveHandoff) {
     mkdirSync(terminalDir, { recursive: true });
     const cert = join(terminalDir, "cert.pem"),
       key = join(terminalDir, "key.pem");
@@ -4386,7 +4392,7 @@ async function screenshotRecovery(
       go = join(terminalDir, "go");
     writeFileSync(
       driver,
-      `import os,pty,sys,fcntl,termios,select\nm,s=pty.openpty()\npid=os.fork()\nif pid==0:\n os.setsid(); fcntl.ioctl(s,termios.TIOCSCTTY,0); os.dup2(s,0); os.dup2(s,1); os.dup2(s,2); os.close(m); os.close(s); os.environ['ISSUE_TRACKER_OWNER_CONFIRM_CONFIG']=sys.argv[2]; os.environ['NODE_EXTRA_CA_CERTS']=sys.argv[3]; os.execl('/bin/sh','sh','-c','exec '+sys.argv[1])\nos.close(s); sent=False\nwhile True:\n r,_,_=select.select([m],[],[],0.05)\n if r:\n  try: data=os.read(m,4096)\n  except OSError: break\n  if not data: break\n  with open(sys.argv[4],'ab') as f: f.write(data)\n if not sent and os.path.exists(sys.argv[5]): os.write(m,b'/approve\\n'); open(sys.argv[5]+'.sent','w').close(); sent=True\nos.waitpid(pid,0)\n`,
+      `import os,pty,sys,fcntl,termios,select\nm,s=pty.openpty()\npid=os.fork()\nif pid==0:\n os.setsid(); fcntl.ioctl(s,termios.TIOCSCTTY,0); os.dup2(s,0); os.dup2(s,1); os.dup2(s,2); os.close(m); os.close(s); os.environ['ISSUE_TRACKER_OWNER_CONFIRM_CONFIG']=sys.argv[2]; os.environ['NODE_EXTRA_CA_CERTS']=sys.argv[3]; os.execl('/bin/sh','sh','-c','exec '+sys.argv[1])\nos.close(s); sent=False; seen=b''\nwhile True:\n r,_,_=select.select([m],[],[],0.05)\n if r:\n  try: data=os.read(m,4096)\n  except OSError: break\n  if not data: break\n  seen+=data\n  with open(sys.argv[4],'ab') as f: f.write(data)\n if not sent and b'/approve' in seen and os.path.exists(sys.argv[5]):\n  command=open(sys.argv[5]).read() or '/approve'; os.unlink(sys.argv[5]); os.write(m,(command+'\\n').encode()); open(sys.argv[5]+'.sent','w').close(); sent=True\nos.waitpid(pid,0)\n`,
     );
     writeFileSync(`${cmuxState}.pty-fixture`, JSON.stringify({ driver, config: ownerConfig, cert, output, go }));
     writeFileSync(`${cmuxState}.pty-development`, "");
@@ -4459,7 +4465,7 @@ async function screenshotRecovery(
     );
     await owner.answer(invalidImage.id, { choice: 0 });
     const screenshot = await waitCard("验收截图");
-    if (installState === "handoff") {
+    if (interactiveHandoff) {
       const state = join(repo, ".git", "issue-tracker-workspaces");
       const launches = readdirSync(state).filter((name) => name.endsWith(".development-launch.json"));
       const matching = launches
@@ -4488,6 +4494,54 @@ async function screenshotRecovery(
         `B must display the exact screenshot card text: ${JSON.stringify({ terminal, card: screenshot.text })}`,
       );
       assert.match(terminal, /输入 \/approve/);
+      if (installState === "redo-handoff") {
+        const revised = Buffer.from(
+          "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNg+M/wHwAEAQH/cetH5QAAAABJRU5ErkJggg==",
+          "base64",
+        );
+        const oldImage = readFileSync(join(worktree, "screenshot.png"));
+        assert.notDeepEqual(revised, oldImage);
+        writeFileSync(`${cmuxState}.redo-image`, revised);
+        writeFileSync(join(terminalDir, "go"), "/redo");
+        for (let i = 0; i < 300; i++) {
+          await worker.tick();
+          if (
+            !(await owner.state()).cards.some(
+              (card: { id: number; state: string }) => card.id === screenshot.id && card.state === "open",
+            )
+          )
+            break;
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        const second = await waitCard("验收截图");
+        assert.notEqual(second.id, screenshot.id, readFileSync(output, "utf8"));
+        assert.match(second.text, new RegExp(createHash("sha256").update(revised).digest("hex")));
+        assert.equal((await owner.answer(screenshot.id, { choice: 0 })).changed, false);
+        assert.deepEqual(readFileSync(join(worktree, "screenshot.png")), revised);
+        assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), before);
+        const sessions = readFileSync(piLog, "utf8")
+          .trim()
+          .split("\n")
+          .map((line: string) => JSON.parse(line))
+          .filter((args: string[]) => args.includes("/ship-logic-frontend"));
+        assert.ok(sessions.length >= 2);
+        assert.equal(
+          sessions.at(-1)[sessions.at(-1).indexOf("--session-id") + 1],
+          sessions.at(-2)[sessions.at(-2).indexOf("--session-id") + 1],
+        );
+        const launches = readFileSync(itemLaunchLog, "utf8")
+          .trim()
+          .split("\n")
+          .map((line: string) => JSON.parse(line))
+          .filter((entry) => entry.phase === "development" && entry.cwd === realpathSync(worktree));
+        assert.ok(launches.length >= 2, readFileSync(itemLaunchLog, "utf8"));
+        rmSync(`${cmuxState}.redo-image`);
+        for (let i = 0; i < 300; i++) {
+          if ((readFileSync(output, "utf8").match(/输入 \/approve/g) ?? []).length >= 2) break;
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        assert.ok((readFileSync(output, "utf8").match(/输入 \/approve/g) ?? []).length >= 2);
+      }
       writeFileSync(developmentOutput, "已完成开发");
       rmSync(checkLog, { force: true });
       writeFileSync(join(terminalDir, "go"), "");
@@ -5176,7 +5230,8 @@ async function screenshotRecovery(
       }),
     );
   } finally {
-    if (installState === "handoff") {
+    if (interactiveHandoff) {
+      rmSync(`${cmuxState}.redo-image`, { force: true });
       if (existsSync(`${cmuxState}.pty-pid`)) {
         try {
           process.kill(-Number(readFileSync(`${cmuxState}.pty-pid`, "utf8")), "SIGKILL");
@@ -5210,6 +5265,12 @@ test(
   "interactive frontend publishes screenshot to the originating development terminal",
   { skip: process.platform !== "darwin" },
   () => screenshotRecovery("handoff"),
+);
+
+test(
+  "interactive frontend redo consumes the old screenshot and approves the revised screenshot",
+  { skip: process.platform !== "darwin" },
+  () => screenshotRecovery("redo-handoff"),
 );
 
 for (const installState of ["late-new", "late-recovery", "late-ambiguous"] as const)
