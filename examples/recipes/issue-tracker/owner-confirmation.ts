@@ -1,10 +1,21 @@
-import { existsSync, linkSync, lstatSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  linkSync,
+  lstatSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { spawnSync } from "node:child_process";
-import { dirname, isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
 import { HubError } from "../../../protocol/client.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
+import { resumeGeneration } from "./stopped-resume.ts";
+import { conflictGenerationAt } from "./conflict-freshness.ts";
 
 export function ownerCardCurrent(state: string, item: string, about: string): boolean {
   try {
@@ -160,6 +171,8 @@ export function ownerScreenshotText(state: string, item: string, about: string, 
       route.title !== "验收截图" ||
       JSON.stringify(route.options) !== JSON.stringify(["通过", "修改"]) ||
       route.binding?.mode !== "frontend" ||
+      route.generation !== resumeGeneration(state, item) ||
+      (route.conflictGeneration ?? 0) !== conflictGenerationAt(join(state, `${digest}.conflict-generation`)) ||
       !/^[a-f0-9]{64}$/.test(route.hash) ||
       typeof proof?.image !== "string" ||
       !/^[a-f0-9]{64}$/.test(proof.image) ||
@@ -181,6 +194,69 @@ export function ownerScreenshotText(state: string, item: string, about: string, 
       /\p{C}/u.test(design.reference + design.revision)
     )
       return;
+    const agreement = JSON.parse(readFileSync(join(state, "agreements", `${digest}.${route.hash}.json`), "utf8"));
+    if (
+      createHash("sha256").update(JSON.stringify(agreement)).digest("hex") !== route.hash ||
+      JSON.stringify(agreement.design) !== JSON.stringify(design)
+    )
+      return;
+    const origin = route.developmentOrigin;
+    if (!origin || typeof origin.round !== "string" || !/^[a-f0-9]{64}$/.test(origin.round)) return;
+    const launch = JSON.parse(readFileSync(join(state, `${origin.round}.development-launch.json`), "utf8"));
+    if (
+      launch.ownerHandoff !== true ||
+      launch.identity?.itemId !== item ||
+      launch.identity?.stage !== "development" ||
+      launch.identity?.round !== origin.round ||
+      launch.identity?.session !== origin.session ||
+      JSON.stringify(launch.surface) !== JSON.stringify(origin.surface) ||
+      typeof launch.cwd !== "string" ||
+      typeof proof.source !== "string" ||
+      isAbsolute(proof.source) ||
+      !/^[a-f0-9]{40,64}$/.test(proof.head) ||
+      !/^[a-f0-9]{40,64}$/.test(proof.tree)
+    )
+      return;
+    const root = realpathSync(launch.cwd);
+    const source = realpathSync(resolve(root, proof.source));
+    const path = relative(root, source);
+    if (!path || path === ".." || path.startsWith(`..${sep}`) || isAbsolute(path)) return;
+    if (!readFileSync(source).equals(readFileSync(imagePath))) return;
+    const temp = mkdtempSync(join(state, "screenshot-check-"));
+    try {
+      const env = { PATH: process.env.PATH, HOME: temp, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
+      const run = (args: string[], index?: string) =>
+        spawnSync("git", args, {
+          cwd: root,
+          env: { ...env, ...(index ? { GIT_INDEX_FILE: index } : {}) },
+          encoding: "utf8",
+          timeout: 600_000,
+        });
+      const filters = run(["config", "--get-regexp", "^filter\\."]);
+      if (filters.error || filters.status !== 1) return;
+      const git = (...args: string[]) => {
+        const result = run(
+          [
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.attributesFile=/dev/null",
+            ...args,
+          ],
+          join(temp, "index"),
+        );
+        if (result.error || result.status !== 0) throw new Error("Screenshot workspace verification failed");
+        return result.stdout.trim();
+      };
+      if (git("rev-parse", "HEAD") !== proof.head) return;
+      git("read-tree", proof.head);
+      git("add", "-A");
+      if (git("write-tree") !== proof.tree) return;
+    } finally {
+      rmSync(temp, { recursive: true, force: true });
+    }
     return `${cardText}\n截图版本：${proof.image}\n设计资料：${design.reference}\n设计版本：${design.revision}`;
   } catch {
     return;
@@ -311,7 +387,9 @@ export async function confirmOwnerCard(
   try {
     await new Promise<void>((resolve, reject) => {
       process.stdout.write(
-        mode === "screenshot" ? "输入 /approve 通过截图。\n" : "输入 /confirm 确认，或输入 /realign 继续讨论。\n",
+        mode === "screenshot"
+          ? "输入 /approve 检查终端确认是否可用。\n"
+          : "输入 /confirm 确认，或输入 /realign 继续讨论。\n",
         (error) => (error ? reject(error) : resolve()),
       );
     });
@@ -330,6 +408,11 @@ export async function confirmOwnerCard(
         (displayText !== card.text && fullText?.(card.text) !== displayText)
       )
         return;
+      // The receiver's live design verifier is not available in this terminal process.
+      if (mode === "screenshot") {
+        process.stdout.write("终端暂时无法核对实时设计版本，请使用截图验收卡。\n");
+        return;
+      }
       await owner.answer(card.id, { choice: line === "/realign" ? 1 : 0 });
       return;
     }
