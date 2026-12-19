@@ -15,7 +15,13 @@ import {
 } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
-import { confirmOwnerCard, ownerAgreementText, ownerCardCurrent, waitForOwnerCard } from "./owner-confirmation.ts";
+import {
+  confirmOwnerCard,
+  ownerAgreementText,
+  ownerCardCurrent,
+  ownerScreenshotText,
+  waitForOwnerCard,
+} from "./owner-confirmation.ts";
 import { dirname } from "node:path";
 import { readMessage } from "../../../worker/contract.ts";
 
@@ -306,7 +312,21 @@ if (existsSync(stopPath)) {
     (launch.identity?.stage === "alignment" || (launch.identity?.stage === "development" && screenshot))
   ) {
     const card = await waitForOwnerCard(path, () => hungUp || existsSync(stopPath));
-    if (card && launch.identity?.stage === "alignment") {
+    if (card && launch.identity?.stage === "development") {
+      try {
+        await confirmOwnerCard(
+          card,
+          () => hungUp || existsSync(stopPath),
+          (text) =>
+            typeof launch.identity?.itemId === "string"
+              ? ownerScreenshotText(dirname(path), launch.identity.itemId, card.about, text)
+              : undefined,
+          "screenshot",
+        );
+      } catch {
+        process.stderr.write("终端确认不可用，请使用截图验收卡。\n");
+      }
+    } else if (card && launch.identity?.stage === "alignment") {
       process.stdout.write("等待确认：请查看需求确认卡。\n");
       try {
         await confirmOwnerCard(

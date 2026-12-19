@@ -144,10 +144,53 @@ export function ownerAgreementText(state: string, item: string, about: string, c
   }
 }
 
+export function ownerScreenshotText(state: string, item: string, about: string, cardText: string): string | undefined {
+  try {
+    const match = /^(issue-tracker-dispatch:[a-f0-9]{64})\nissue-route:([a-f0-9]{64})$/.exec(about);
+    if (!match) return;
+    const digest = createHash("sha256").update(item).digest("hex");
+    if (existsSync(join(state, `${digest}.stopped.json`))) return;
+    const route = JSON.parse(readFileSync(join(state, "agreement-routes", `${match[2]}.json`), "utf8"));
+    const proof = route.screenshot;
+    if (
+      route.kind !== "screenshot" ||
+      route.itemId !== item ||
+      route.reference !== match[1] ||
+      route.title !== "验收截图" ||
+      JSON.stringify(route.options) !== JSON.stringify(["通过", "修改"]) ||
+      route.binding?.mode !== "frontend" ||
+      !/^[a-f0-9]{64}$/.test(route.hash) ||
+      typeof proof?.image !== "string" ||
+      !/^[a-f0-9]{64}$/.test(proof.image) ||
+      readFileSync(join(state, `${digest}.agreement-current.json`), "utf8") !== route.hash ||
+      readFileSync(join(state, `${digest}.screenshot-current.json`), "utf8") !== JSON.stringify(proof)
+    )
+      return;
+    const imagePath = join(state, "screenshots", `${proof.image}.png`);
+    if (
+      cardText !== `请查看截图：${imagePath}` ||
+      createHash("sha256").update(readFileSync(imagePath)).digest("hex") !== proof.image
+    )
+      return;
+    const design = route.binding.design;
+    if (
+      !design ||
+      typeof design.reference !== "string" ||
+      typeof design.revision !== "string" ||
+      /\p{C}/u.test(design.reference + design.revision)
+    )
+      return;
+    return `${cardText}\n截图版本：${proof.image}\n设计资料：${design.reference}\n设计版本：${design.revision}`;
+  } catch {
+    return;
+  }
+}
+
 export async function confirmOwnerCard(
   target: { run: number; about: string },
   stopped: () => boolean,
   fullText?: (cardText: string) => string | undefined,
+  mode: "agreement" | "screenshot" = "agreement",
 ) {
   const configPath = process.env.ISSUE_TRACKER_OWNER_CONFIRM_CONFIG;
   if (!configPath || !process.stdin.isTTY || !process.stdout.isTTY || !process.getuid) return;
@@ -219,19 +262,23 @@ export async function confirmOwnerCard(
     await delay(200);
   }
   if (!card || card.state !== "open" || typeof card.id !== "number" || typeof card.text !== "string") return;
-  const displayText = card.text.startsWith("请在接单机上读完整份约定，再回答本卡。\n完整约定文件：")
-    ? fullText?.(card.text)
-    : card.text;
+  const displayText =
+    mode === "screenshot" || card.text.startsWith("请在接单机上读完整份约定，再回答本卡。\n完整约定文件：")
+      ? fullText?.(card.text)
+      : card.text;
   if (displayText === undefined) {
-    process.stdout.write("完整约定需要另行查看，请使用需求确认卡。\n");
+    process.stdout.write(
+      mode === "screenshot" ? "截图资料无法核对，请使用截图验收卡。\n" : "完整约定需要另行查看，请使用需求确认卡。\n",
+    );
     return;
   }
   const options = typeof card.options === "string" ? JSON.parse(card.options) : card.options;
   if (
     !Array.isArray(options) ||
     options.length !== 2 ||
-    !["确认前端设计开发", "确认逻辑开发"].includes(options[0]) ||
-    options[1] !== "继续讨论"
+    (mode === "screenshot"
+      ? card.title !== "验收截图" || options[0] !== "通过" || options[1] !== "修改"
+      : !["确认前端设计开发", "确认逻辑开发"].includes(options[0]) || options[1] !== "继续讨论")
   )
     return;
   const safe = (text: string) => text.replace(/\p{C}/gu, (char) => (char === "\n" ? char : ""));
@@ -262,12 +309,13 @@ export async function confirmOwnerCard(
   }, 1000);
   try {
     await new Promise<void>((resolve, reject) => {
-      process.stdout.write("输入 /confirm 确认，或输入 /realign 继续讨论。\n", (error) =>
-        error ? reject(error) : resolve(),
+      process.stdout.write(
+        mode === "screenshot" ? "输入 /approve 通过截图。\n" : "输入 /confirm 确认，或输入 /realign 继续讨论。\n",
+        (error) => (error ? reject(error) : resolve()),
       );
     });
     for await (const line of { [Symbol.asyncIterator]: () => lines }) {
-      if (line !== "/confirm" && line !== "/realign") continue;
+      if (mode === "screenshot" ? line !== "/approve" : line !== "/confirm" && line !== "/realign") continue;
       const latest = await current();
       if (
         stopped() ||
@@ -281,7 +329,7 @@ export async function confirmOwnerCard(
         (displayText !== card.text && fullText?.(card.text) !== displayText)
       )
         return;
-      await owner.answer(card.id, { choice: line === "/confirm" ? 0 : 1 });
+      await owner.answer(card.id, { choice: line === "/realign" ? 1 : 0 });
       return;
     }
   } finally {
