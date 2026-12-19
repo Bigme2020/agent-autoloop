@@ -1,4 +1,4 @@
-// Failure modes: a restricted terminal acknowledges stop while its tool is alive, large environments stall recovery, a wrong replay claims a screenshot handoff, or a stopped item leaves its development terminal waiting.
+// Failure modes: a restricted terminal acknowledges stop while its tool is alive, large environments stall recovery, a wrong replay claims a screenshot handoff, slow startup causes a false timeout, or a stopped item leaves its development terminal waiting.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -239,7 +239,7 @@ for (const [optedIn, screenshot] of [
 ] as const)
   test(
     `development exits without a handoff (owner opt-in: ${optedIn}, screenshot: ${screenshot})`,
-    { timeout: 5000 },
+    { timeout: 20_000 },
     async () => {
       const fixture = mkdtempSync(join(tmpdir(), "development-no-owner-"));
       const terminal = new URL("../examples/recipes/issue-tracker/alignment-terminal.ts", import.meta.url);
@@ -253,7 +253,9 @@ for (const [optedIn, screenshot] of [
           : "ordinary development outcome",
       });
       writeFileSync(material, "{}");
-      writeFileSync(launcher, '#!/bin/sh\nshift\nexec "$@"\n', { mode: 0o700 });
+      writeFileSync(launcher, `#!/bin/sh\n${screenshot && !optedIn ? "sleep 3\n" : ""}shift\nexec "$@"\n`, {
+        mode: 0o700,
+      });
       writeFileSync(
         launch,
         JSON.stringify({
@@ -278,7 +280,7 @@ for (const [optedIn, screenshot] of [
       try {
         await Promise.race([
           closed,
-          delay(2000).then(() => {
+          delay(15_000, undefined, { ref: false }).then(() => {
             throw new Error("development terminal did not exit");
           }),
         ]);
@@ -328,9 +330,9 @@ test("the original development terminal publishes its result before consuming it
   });
   const closed = once(child, "close");
   try {
-    for (let i = 0; i < 100 && !existsSync(`${launch}.result`) && child.exitCode === null; i++) await delay(25);
+    for (let i = 0; i < 600 && !existsSync(`${launch}.result`) && child.exitCode === null; i++) await delay(25);
     assert.deepEqual(JSON.parse(readFileSync(`${launch}.result`, "utf8")), { status: 0, transcript, hungUp: false });
-    for (let i = 0; i < 100 && !existsSync(`${launch}.owner-ready`) && child.exitCode === null; i++) await delay(25);
+    for (let i = 0; i < 600 && !existsSync(`${launch}.owner-ready`) && child.exitCode === null; i++) await delay(25);
     assert.ok(existsSync(`${launch}.owner-ready`));
     assert.equal(publishOwnerCard(launch, { ...identity, session: "wrong" }, surface, 42, "screenshot-about"), false);
     assert.equal(publishOwnerCard(launch, identity, { ...surface, id: "wrong" }, 42, "screenshot-about"), false);
@@ -347,7 +349,7 @@ test("the original development terminal publishes its result before consuming it
 for (const preexisting of [false, true])
   test(
     `development terminal stops waiting when the item stop fence ${preexisting ? "already exists" : "appears"}`,
-    { timeout: 5000 },
+    { timeout: 20_000 },
     async () => {
       const fixture = mkdtempSync(join(tmpdir(), "development-stop-fence-"));
       const terminal = new URL("../examples/recipes/issue-tracker/alignment-terminal.ts", import.meta.url);
@@ -385,14 +387,14 @@ for (const preexisting of [false, true])
       const closed = once(child, "close");
       try {
         if (!preexisting) {
-          for (let i = 0; i < 100 && !existsSync(`${launch}.owner-ready`) && child.exitCode === null; i++)
+          for (let i = 0; i < 600 && !existsSync(`${launch}.owner-ready`) && child.exitCode === null; i++)
             await delay(25);
           assert.ok(existsSync(`${launch}.owner-ready`));
           writeFileSync(fence, "{}");
         }
         await Promise.race([
           closed,
-          delay(1500).then(() => {
+          delay(preexisting ? 15_000 : 1500, undefined, { ref: false }).then(() => {
             throw new Error("terminal still waiting after item stop");
           }),
         ]);
@@ -438,11 +440,11 @@ test("the original alignment terminal publishes completion before receiving the 
   let output = "";
   child.stdout.on("data", (chunk) => (output += String(chunk)));
   try {
-    for (let i = 0; i < 100 && !existsSync(`${launch}.result`) && child.exitCode === null; i++) await delay(25);
+    for (let i = 0; i < 600 && !existsSync(`${launch}.result`) && child.exitCode === null; i++) await delay(25);
     assert.deepEqual(JSON.parse(readFileSync(`${launch}.result`, "utf8")), { status: 0, transcript, hungUp: false });
     assert.equal(child.exitCode, null);
     const ready = `${launch}.owner-ready`;
-    for (let i = 0; i < 100 && !existsSync(ready) && child.exitCode === null; i++) await delay(25);
+    for (let i = 0; i < 600 && !existsSync(ready) && child.exitCode === null; i++) await delay(25);
     assert.ok(existsSync(ready), "the same terminal accepts a handoff after the worker result");
     writeFileSync(`${launch}.owner-card`, JSON.stringify({ run: 42, about: "item binding" }));
     assert.deepEqual(await closed, [0, null]);
