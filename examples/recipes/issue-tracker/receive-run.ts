@@ -83,7 +83,12 @@ import {
 import { analysisDirectory, preflight, protectedWorkspace } from "./launcher-preflight.ts";
 import { publishProgress, publishRealignmentProgress, retryPendingRealignmentProgress } from "./progress.ts";
 import { readableScreenshot, readScreenshot, readScreenshotSource } from "./screenshot.ts";
-import { includedChildUnavailable, materialsChanged, unresolvedScopeExpansion } from "./material-comparison.ts";
+import {
+  includedChildUnavailable,
+  materialContent,
+  materialsChanged,
+  unresolvedScopeExpansion,
+} from "./material-comparison.ts";
 import { designEvidence, verifyDesign } from "./design-evidence.ts";
 import { resolveWorkRole } from "./work-role.ts";
 import {
@@ -1724,7 +1729,9 @@ receiver: try {
       ? resolveWorkRole({
           item: result.item,
           memberId: config.memberId,
-          materialSnapshot,
+          materialSnapshot: createHash("sha256")
+            .update(JSON.stringify(materialContent(result.materials)))
+            .digest("hex"),
           reference,
           generation,
           stateDir,

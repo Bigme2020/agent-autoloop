@@ -3220,13 +3220,13 @@ async function multiProjectFlow(t: TestContext, scenario: "start" | "stop" | "re
     id,
     rootId: id,
     title: "前端：头像购买",
-    description: "负责人分工：前端\n\n#  Preview",
+    description: scenario === "start" ? "requirements\n\n#  Preview" : "负责人分工：前端\n\n#  Preview",
   };
   writeFileSync(
     pi,
     originalPi.replace(
       "input.tracker.item.description!=='负责人分工：前端'",
-      "!input.tracker.item.description.startsWith('负责人分工：前端')",
+      "!['负责人分工：前端', 'requirements'].some(prefix => input.tracker.item.description.startsWith(prefix))",
     ),
   );
   const analysisCwd = join(home, `analysis-${id}`);
@@ -3302,6 +3302,14 @@ async function multiProjectFlow(t: TestContext, scenario: "start" | "stop" | "re
     detail: JSON.stringify({ id, excluded: [], unassigned: [] }),
   });
   await drain();
+  if (scenario === "start") {
+    const role = (await owner.state()).cards.find(
+      (entry: { title: string; state: string }) => entry.title === "请确认工作项分工" && entry.state === "open",
+    );
+    assert.ok(role);
+    await owner.answer(role.id, { choice: 0 });
+    await drain();
+  }
   const card = (await owner.state()).cards.find((entry: { title: string }) => entry.title === "确认需求");
   assert.ok(card);
   assert.match(card.text, /头像预览/);
