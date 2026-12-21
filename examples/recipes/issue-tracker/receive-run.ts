@@ -19,7 +19,7 @@ import {
   realpathSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { readMessage, repairPrompt, resultFrom } from "../../../worker/contract.ts";
@@ -76,7 +76,8 @@ import { readableScreenshot, readScreenshot, readScreenshotSource } from "./scre
 import { includedChildUnavailable, materialsChanged, unresolvedScopeExpansion } from "./material-comparison.ts";
 import { designEvidence, verifyDesign } from "./design-evidence.ts";
 import { resolveWorkRole } from "./work-role.ts";
-import { proposeWorkPlan, workProjects } from "./work-plan.ts";
+import { confirmedWorkProject, proposeWorkPlan, workProjects } from "./work-plan.ts";
+import { prepareReceivedWorkspace } from "./receive.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "issue-receiver-"));
 let reference = "";
@@ -973,9 +974,30 @@ receiver: try {
       closeSync(directory);
     }
   };
+  const intentRoute = () =>
+    recovered.context.answers
+      .map((answer: { about?: unknown }) => routeFor(answer, stoppedItem))
+      .find(
+        (candidate: { reference?: unknown; hash?: unknown } | undefined) =>
+          candidate?.reference === reference && candidate.hash === earlyIntent?.agreement,
+      );
+  const intentRepo = () => {
+    const config = configPath ? JSON.parse(readFileSync(configPath, "utf8")) : undefined;
+    if (config?.workAssignmentPolicy !== "avatar-market-frontend") return process.cwd();
+    const route = intentRoute();
+    if (!route || realpathSync(workspaceStateDir(config.repo)) !== realpathSync(stateDir))
+      throw new Error("Invalid commit intent route");
+    const digest = createHash("sha256").update(stoppedItem).digest("hex");
+    const agreement = JSON.parse(readFileSync(join(stateDir, "agreements", `${digest}.${route.hash}.json`), "utf8"));
+    if (createHash("sha256").update(JSON.stringify(agreement)).digest("hex") !== route.hash)
+      throw new Error("Agreement content changed");
+    return confirmedWorkProject(config.businessProjects, agreement.workPlan);
+  };
   if (earlyIntent && existsSync(indexAttemptPath)) {
     const digest = createHash("sha256").update(stoppedItem).digest("hex");
-    const identityPath = join(stateDir, `${digest}.json`);
+    const repo = intentRepo();
+    const gitState = workspaceStateDir(repo);
+    const identityPath = join(gitState, `${digest}.json`);
     const identity = JSON.parse(readFileSync(identityPath, "utf8"));
     if (
       identity.id !== stoppedItem ||
@@ -986,14 +1008,9 @@ receiver: try {
     )
       throw new Error("Invalid workspace identity");
     const suffix = `${identity.key}-${identity.slug}`;
-    const ownerPath = join(stateDir, `owner-${createHash("sha256").update(suffix).digest("hex")}`);
-    const workspace = join(dirname(resolve(process.cwd())), `${process.cwd().split("/").at(-1)}-worktree-${suffix}`);
-    const route = recovered.context.answers
-      .map((answer: { about?: unknown }) => routeFor(answer, stoppedItem))
-      .find(
-        (candidate: { reference?: unknown; hash?: unknown } | undefined) =>
-          candidate?.reference === reference && candidate.hash === earlyIntent.agreement,
-      );
+    const ownerPath = join(gitState, `owner-${createHash("sha256").update(suffix).digest("hex")}`);
+    const workspace = join(dirname(resolve(repo)), `${basename(resolve(repo))}-worktree-${suffix}`);
+    const route = intentRoute();
     if (
       readFileSync(ownerPath, "utf8") !== digest ||
       earlyIntent.itemId !== stoppedItem ||
@@ -1023,7 +1040,7 @@ receiver: try {
         });
         const [common, index] = git.stdout.trim().split("\n");
         const registered = spawnSync("git", ["worktree", "list", "--porcelain", "-z"], {
-          cwd: process.cwd(),
+          cwd: repo,
           env: gitEnv,
           encoding: "utf8",
         });
@@ -1032,7 +1049,7 @@ receiver: try {
           git.status !== 0 ||
           !common ||
           !index ||
-          realpathSync(resolve(workspace, common)) !== realpathSync(dirname(stateDir)) ||
+          realpathSync(resolve(workspace, common)) !== realpathSync(dirname(gitState)) ||
           registered.error ||
           registered.status !== 0 ||
           !registered.stdout.split("\0").includes(`worktree ${realpathSync(workspace)}`) ||
@@ -1073,18 +1090,15 @@ receiver: try {
       const journal = readFileSync(earlyIntentPath, "utf8");
       const intent = JSON.parse(journal);
       const digest = createHash("sha256").update(stoppedItem).digest("hex");
-      const identityPath = join(stateDir, `${digest}.json`);
+      const repo = intentRepo();
+      const gitState = workspaceStateDir(repo);
+      const identityPath = join(gitState, `${digest}.json`);
       const identity = JSON.parse(readFileSync(identityPath, "utf8"));
       const suffix = `${identity.key}-${identity.slug}`;
-      const ownerPath = join(stateDir, `owner-${createHash("sha256").update(suffix).digest("hex")}`);
-      const workspace = join(dirname(resolve(process.cwd())), `${process.cwd().split("/").at(-1)}-worktree-${suffix}`);
+      const ownerPath = join(gitState, `owner-${createHash("sha256").update(suffix).digest("hex")}`);
+      const workspace = join(dirname(resolve(repo)), `${basename(resolve(repo))}-worktree-${suffix}`);
       const authenticated = () => {
-        const route = recovered.context.answers
-          .map((answer: { about?: unknown }) => routeFor(answer, stoppedItem))
-          .find(
-            (candidate: { reference?: unknown; hash?: unknown } | undefined) =>
-              candidate?.reference === reference && candidate.hash === intent.agreement,
-          );
+        const route = intentRoute();
         return (
           identity.id === stoppedItem &&
           typeof identity.key === "string" &&
@@ -1603,6 +1617,7 @@ receiver: try {
     };
     const run = verify();
     if (run.error || run.status !== 0) throw new Error("Receiver verification failed");
+    let selectedRepo: string | undefined;
     const checkEligibility = () => {
       const fresh = JSON.parse(readFileSync(output, "utf8"));
       if (fresh?.ineligible === true && fresh.item?.id === itemId && typeof fresh.item?.title === "string") {
@@ -1611,10 +1626,24 @@ receiver: try {
         writeStopFence(stateDir, { id: itemId, title: stoppedTitle, verified: true });
         throw new Error("Work item no longer eligible");
       }
+      if (selectedRepo && fresh?.item?.id === itemId)
+        fresh.path = prepareWorkspace(selectedRepo, itemId, fresh.item.title, true);
       return fresh;
     };
     const result = checkEligibility();
     const materialSnapshot = createHash("sha256").update(JSON.stringify(result.materials)).digest("hex");
+    const workAnswers = assignmentEnabled
+      ? recovered.context.answers.map((answer: Parameters<typeof routeFor>[0]) => {
+          const candidate = routeFor(answer, itemId, true);
+          const about = candidate?.conflictAbout;
+          return candidate?.kind === "realign" &&
+            candidate.generation === generation &&
+            typeof about === "string" &&
+            /\nissue-work-(role|plan):[a-f0-9]{64}$/.test(about)
+            ? { ...answer, about }
+            : answer;
+        })
+      : [];
     const workRole = assignmentEnabled
       ? resolveWorkRole({
           item: result.item,
@@ -1623,7 +1652,7 @@ receiver: try {
           reference,
           generation,
           stateDir,
-          answers: recovered.context.answers,
+          answers: workAnswers,
         })
       : undefined;
     let checkedConflictEvidence: ReturnType<typeof designEvidence> | undefined;
@@ -1784,7 +1813,7 @@ receiver: try {
         }
       }
     }
-    const protectedPaths = protectedWorkspace(config.analysisCwd === undefined ? result.path : config.repo, stateDir);
+    let protectedPaths = protectedWorkspace(config.analysisCwd === undefined ? result.path : config.repo, stateDir);
     mkdirSync(sessions, { recursive: true, mode: 0o700 });
     openCommand = commandFor(result.path);
     const existingAlignment = resuming && JSON.parse(readFileSync(sessionState, "utf8"));
@@ -1952,6 +1981,26 @@ receiver: try {
       renameSync(materialTemp, materialPath);
       route = undefined;
     }
+    if (config.analysisCwd !== undefined && route && route.kind !== "design" && !invalidDisplays.size) {
+      if (!assignmentEnabled || workRole?.kind !== "frontend" || !authenticatedAgreement || !routeAgreement?.workPlan)
+        throw new Error("Development is unavailable for analysis-only assignments");
+      if (routeAgreement.materialSnapshot !== materialSnapshot || previousMaterialConflicts.size > 0)
+        throw new Error("Development agreement is no longer current");
+      if (route.binding?.mode === "frontend") verifyDesign(config, itemId, route.binding.design);
+      selectedRepo = confirmedWorkProject(config.businessProjects, routeAgreement.workPlan);
+      const target = { repo: selectedRepo, workspaceSetup: config.workspaceSetup };
+      result.path = withStopFence(
+        stateDir,
+        itemId,
+        (path) => {
+          if (existsSync(path) && (!resuming || stoppedResume(stateDir, itemId)?.challenge !== generation))
+            throw new Error("Work item no longer eligible");
+          return prepareReceivedWorkspace(target, result.item, route.kind !== "agreement" || !!restoredIntentKey);
+        },
+        true,
+      );
+      protectedPaths = protectedWorkspace(result.path, stateDir);
+    }
     const verificationIntentPath = join(stateDir, "commit-intents", `${restoredIntentKey ?? turnKey}.json`);
     const verificationIntentJournal = existsSync(verificationIntentPath)
       ? readFileSync(verificationIntentPath, "utf8")
@@ -1981,11 +2030,11 @@ receiver: try {
         }
       }
     }
-    if (config.analysisCwd !== undefined && route && route.kind !== "design")
-      throw new Error("Development is unavailable for analysis-only assignments");
     preflight(
       config.developmentLauncher,
-      route && route.kind !== "design" ? "development" : "alignment",
+      selectedRepo || (config.analysisCwd === undefined && route && route.kind !== "design")
+        ? "development"
+        : "alignment",
       result.path,
       protectedPaths,
     );
@@ -2025,6 +2074,9 @@ receiver: try {
     ) => {
       if (!resuming || question.about.startsWith(`${reference}\nissue-route:`)) return question;
       const occurrence = conflictKey(question.about) ? question.about : undefined;
+      const assignmentQuestion = /\nissue-work-(role|plan):[a-f0-9]{64}$/.test(question.about)
+        ? question.about
+        : undefined;
       return {
         ...question,
         key: occurrence
@@ -2040,7 +2092,7 @@ receiver: try {
           question.options,
           undefined,
           undefined,
-          occurrence,
+          occurrence ?? assignmentQuestion,
         ),
       };
     };
@@ -3000,10 +3052,11 @@ receiver: try {
             "--name",
             `${itemId} · 开发`,
           ];
-          const agenda =
+          const agenda = `${selectedRepo ? "本轮只开发已确认工作分配中 workPlan.ready 列出的前端范围；workPlan.waiting 只用于后续联调或验收。" : ""}${
             selected.mode === "frontend"
               ? "按已配置的 Skill 开发；截图保存为非隔行 8 位 PNG 到工作目录，用 issue-screenshot 问题卡片的 about 写截图相对路径，结束本轮。"
-              : "按已配置的 Skill 开发；需要本人处理时结束本轮。";
+              : "按已配置的 Skill 开发；需要本人处理时结束本轮。"
+          }`;
           let child;
           if (config.interactiveDevelopment === true) {
             const text = await runInTerminal({
@@ -3842,7 +3895,7 @@ receiver: try {
                         snapshot: materialSnapshot,
                         reference,
                         generation,
-                        answers: recovered.context.answers,
+                        answers: workAnswers,
                       })
                     : undefined;
                 if (assignmentEnabled && !plan)

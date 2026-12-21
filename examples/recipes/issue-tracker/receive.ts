@@ -247,7 +247,14 @@ export async function receive(
   existingOnly = false,
 ) {
   const inspected = await inspectWorkItem(context, config, tracker, dependencies);
-  const { item } = inspected;
+  return { path: prepareReceivedWorkspace(config, inspected.item, existingOnly), ...inspected };
+}
+
+export function prepareReceivedWorkspace(
+  config: Pick<Config, "repo" | "workspaceSetup">,
+  item: Pick<WorkItem, "id" | "title">,
+  existingOnly = false,
+): string {
   const stateDir = workspaceStateDir(config.repo);
   const digest = createHash("sha256").update(item.id).digest("hex");
   const unlock = lockWorkspace(stateDir, item.id);
@@ -291,7 +298,7 @@ export async function receive(
         writeFileSync(marker, identity, { mode: 0o600 });
       }
     }
-    return { path, ...inspected };
+    return path;
   } finally {
     unlock();
   }

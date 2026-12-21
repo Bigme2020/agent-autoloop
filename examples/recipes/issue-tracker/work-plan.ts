@@ -20,6 +20,34 @@ export function workProjects(input: unknown) {
   return projects;
 }
 
+export function confirmedWorkProject(projects: unknown, plan: unknown) {
+  if (
+    !object(plan) ||
+    !Array.isArray(plan.projects) ||
+    plan.projects.length !== 1 ||
+    !label(plan.projects[0]) ||
+    !Array.isArray(plan.targets) ||
+    !Array.isArray(plan.ready) ||
+    plan.ready.length === 0
+  )
+    throw new Error("The confirmed assignment must select one configured development project");
+  const project = plan.projects[0];
+  const repo = workProjects(projects).get(project);
+  if (
+    !repo ||
+    JSON.stringify(plan.targets) !== JSON.stringify([[project, repo]]) ||
+    !plan.ready.every(
+      (entry: unknown) =>
+        object(entry) &&
+        entry.project === project &&
+        Array.isArray(entry.dependencies) &&
+        entry.dependencies.every((dependency: unknown) => object(dependency) && dependency.ready === true),
+    )
+  )
+    throw new Error("The confirmed project or its prerequisites changed");
+  return repo;
+}
+
 export function proposeWorkPlan(input: {
   draft: unknown;
   memberId: string;
