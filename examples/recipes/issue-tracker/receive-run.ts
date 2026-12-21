@@ -75,6 +75,7 @@ import { publishProgress, publishRealignmentProgress, retryPendingRealignmentPro
 import { readableScreenshot, readScreenshot, readScreenshotSource } from "./screenshot.ts";
 import { includedChildUnavailable, materialsChanged, unresolvedScopeExpansion } from "./material-comparison.ts";
 import { designEvidence, verifyDesign } from "./design-evidence.ts";
+import { resolveWorkRole } from "./work-role.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "issue-receiver-"));
 let reference = "";
@@ -1275,6 +1276,9 @@ receiver: try {
       !config.developmentLauncher
     )
       throw new Error("Missing trusted alignment configuration");
+    const assignmentEnabled = config.workAssignmentPolicy === "avatar-market-frontend";
+    if (config.workAssignmentPolicy !== undefined && (!assignmentEnabled || config.analysisCwd === undefined))
+      throw new Error("Invalid work assignment configuration");
     const detail = JSON.parse(
       recovered.context.events.find(
         (event: { source: string; type: string }) => event.source === "issue-tracker" && event.type === "issue.ready",
@@ -1610,6 +1614,17 @@ receiver: try {
     };
     const result = checkEligibility();
     const materialSnapshot = createHash("sha256").update(JSON.stringify(result.materials)).digest("hex");
+    const workRole = assignmentEnabled
+      ? resolveWorkRole({
+          item: result.item,
+          memberId: config.memberId,
+          materialSnapshot,
+          reference,
+          generation,
+          stateDir,
+          answers: recovered.context.answers,
+        })
+      : undefined;
     let checkedConflictEvidence: ReturnType<typeof designEvidence> | undefined;
     let checkedConflictSnapshot: string | undefined;
     const conflictSnapshot = () => {
@@ -1806,6 +1821,7 @@ receiver: try {
       materialRulings: [...materialRulings.values()],
       unresolvedMaterialConflicts: [...previousMaterialConflicts.keys()],
       ...(checkedConflictEvidence ? { designEvidence: checkedConflictEvidence } : {}),
+      ...(workRole && workRole.kind !== "clarify-role" ? { workRole } : {}),
       answers: recovered.context.answers
         .filter((answer: Parameters<typeof routeFor>[0]) => {
           const about = conflictAnswerAbout(answer);
@@ -3711,7 +3727,8 @@ receiver: try {
           );
         } else {
           const receipt = parsed.receipt ?? {};
-          const asks = Array.isArray(receipt.ask) ? receipt.ask : [];
+          const asks =
+            workRole?.kind === "clarify-role" ? [workRole.card] : Array.isArray(receipt.ask) ? receipt.ask : [];
           if (resuming && stoppedResume(stateDir, itemId)?.challenge !== generation)
             throw new Error("Stop fence changed during alignment");
           if (resuming && !asks.length) throw new Error("Resume alignment did not return a question");
@@ -3790,6 +3807,7 @@ receiver: try {
             .map((ask: unknown, index: number) => {
               if (!ask || typeof ask !== "object") throw new Error("Invalid alignment question");
               const { replaces: _replaces, ...entry } = ask as Record<string, unknown>;
+              if (workRole?.kind === "clarify-role" && ask === workRole.card) return workRole.card;
               if (entry.key === "issue-confirm") {
                 const text = entry.text;
                 if (

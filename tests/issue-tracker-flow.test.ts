@@ -2970,6 +2970,50 @@ test("opt-in A starts in the trusted analysis directory without fetching or a wo
   assert.equal(existsSync(fetchLog), false);
 });
 
+test("assignment mode asks the owner to clarify an absent role and continues the original A", async (t) => {
+  const originalConfig = readFileSync(configPath, "utf8");
+  const id = "ABC-ROLE";
+  const analysisCwd = join(home, "analysis-role");
+  mkdirSync(analysisCwd);
+  writeFileSync(
+    configPath,
+    JSON.stringify({ ...JSON.parse(originalConfig), analysisCwd, workAssignmentPolicy: "avatar-market-frontend" }),
+  );
+  writeFileSync(itemPath, JSON.stringify({ ...item, id, rootId: id, title: "头像购买" }));
+  for (const path of [piLog, launchLog, itemLaunchLog, cmuxState]) rmSync(path, { force: true });
+  t.after(() => {
+    writeFileSync(configPath, originalConfig);
+    writeFileSync(itemPath, JSON.stringify(item));
+    for (const path of [piLog, launchLog, itemLaunchLog, cmuxState]) rmSync(path, { force: true });
+  });
+  await source.event({
+    id: "assigned-role-missing",
+    type: "issue.ready",
+    subject: id,
+    summary: "ready",
+    detail: JSON.stringify({ id, excluded: [], unassigned: [] }),
+  });
+  await drain();
+  const card = (await owner.state()).cards.find((entry: { title: string }) => entry.title === "请确认工作项分工");
+  assert.ok(card);
+  assert.match(card.text, /头像购买/);
+  assert.deepEqual(card.options, ["我负责前端", "我负责后端或后台"]);
+  await owner.answer(card.id, { choice: 0 });
+  await drain();
+  const state = await owner.state();
+  assert.ok(state.cards.some((entry: { title: string }) => entry.title === "请确认"));
+  assert.equal(
+    state.cards.some((entry: { title: string }) => entry.title === "请确认工作项分工"),
+    false,
+  );
+  const phases = readFileSync(itemLaunchLog, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line).phase);
+  assert.deepEqual(phases, ["alignment", "alignment"]);
+  assert.doesNotMatch(git("worktree", "list", "--porcelain"), /ABC-ROLE/);
+});
+
 test("automatic alignment requires the launcher", () => {
   const original = readFileSync(configPath, "utf8");
   const config = JSON.parse(original);
