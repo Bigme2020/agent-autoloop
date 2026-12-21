@@ -15,6 +15,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { lockWorkspace } from "./workspace-lock.ts";
 import { analysisDirectory, preflight, protectedWorkspace } from "./launcher-preflight.ts";
 import { alignmentSession, stopWorkspace } from "./cmux.ts";
@@ -26,7 +27,7 @@ import { localInstallBlock } from "./local-install-proof.ts";
 import { conflictAgreementCurrent, conflictSnapshotForAgreement } from "./conflict-freshness.ts";
 import { includedChildUnavailable, materialsChanged, unresolvedScopeExpansion } from "./material-comparison.ts";
 import { verifyDesign } from "./design-evidence.ts";
-import { confirmedWorkProject } from "./work-plan.ts";
+import { confirmedWorkProject, projectWorkAgreement, workDevelopmentIdentity } from "./work-plan.ts";
 
 const args = process.argv.slice(2);
 const requestChallenge = args.at(-1) === "--resume-challenge" || args.at(-1) === "--resume-stopped";
@@ -125,6 +126,7 @@ try {
   let alignmentSessionId: string | undefined;
   let alignmentCwd: string | undefined;
   let projectRepo: string | undefined;
+  let projectAgreement: unknown;
   let expectedSnapshot: string | undefined;
   if (phase !== undefined) {
     if (
@@ -137,16 +139,22 @@ try {
       !workspace
     )
       throw new Error("Invalid development route");
-    const current = JSON.parse(readFileSync(join(stateDir, `${digest}.development-current.json`), "utf8"));
     const route = JSON.parse(readFileSync(join(stateDir, "agreement-routes", `${token}.json`), "utf8"));
-    const entry = JSON.parse(readFileSync(join(stateDir, `${digest}.development.json`), "utf8"));
+    if (
+      route.project !== undefined &&
+      (typeof route.project !== "string" || !route.project || route.project.length > 500)
+    )
+      throw new Error("Invalid development project");
+    const developmentDigest = createHash("sha256").update(workDevelopmentIdentity(itemId, route.project)).digest("hex");
+    const current = JSON.parse(readFileSync(join(stateDir, `${developmentDigest}.development-current.json`), "utf8"));
+    const entry = JSON.parse(readFileSync(join(stateDir, `${developmentDigest}.development.json`), "utf8"));
     const alignment = JSON.parse(readFileSync(join(stateDir, `${digest}.alignment.json`), "utf8"));
     agreementPath = join(stateDir, "agreements", `${digest}.${hash}.json`);
     const agreement = JSON.parse(readFileSync(agreementPath, "utf8"));
     if (
       current.token !== token ||
       JSON.stringify(current.route) !== JSON.stringify(route) ||
-      JSON.stringify(current.entry) !== JSON.stringify(entry) ||
+      !isDeepStrictEqual(current.entry, entry) ||
       route.itemId !== itemId ||
       route.hash !== hash ||
       readFileSync(join(stateDir, `${digest}.agreement-current.json`), "utf8") !== hash ||
@@ -170,7 +178,8 @@ try {
         typeof agreement.materialSnapshot !== "string"
       )
         throw new Error("Development state does not match the assigned work item");
-      projectRepo = confirmedWorkProject(config.businessProjects, agreement.workPlan, config);
+      projectRepo = confirmedWorkProject(config.businessProjects, agreement.workPlan, config, route.project);
+      if (route.project !== undefined) projectAgreement = projectWorkAgreement(agreement, route.project);
       expectedSnapshot = agreement.materialSnapshot;
     }
     alignmentCwd = alignment.path;
@@ -322,7 +331,19 @@ try {
     process.cwd(),
     protectedWorkspace(projectRepo || config.analysisCwd === undefined ? process.cwd() : config.repo, stateDir),
   );
-  const materialFd = openSync(agreementPath ?? materialPath, "r");
+  let materialFd: number;
+  if (projectAgreement === undefined) {
+    materialFd = openSync(agreementPath ?? materialPath, "r");
+  } else {
+    const dir = mkdtempSync(join(tmpdir(), "issue-manual-agreement-"));
+    try {
+      const path = join(dir, "agreement.json");
+      writeFileSync(path, JSON.stringify(projectAgreement), { mode: 0o600 });
+      materialFd = openSync(path, "r");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
   try {
     const launchArgs = [
       launchPhase,

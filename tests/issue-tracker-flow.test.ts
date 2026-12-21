@@ -128,7 +128,15 @@ writeFileSync(
 );
 writeFileSync(
   launcher,
-  `#!${process.execPath}\nimport {spawn,spawnSync} from 'node:child_process'; import {existsSync,readFileSync,writeFileSync,appendFileSync} from 'node:fs'; if(process.env.ISSUE_TRACKER_RECEIVER_CONFIG || process.env.ISSUE_TRACKER_SOURCE_KEY_FILE) process.exit(9); const phase=process.argv[2]; if(phase==='preflight') {console.log(JSON.stringify({uid:process.getuid()+1,writable:[]})); process.exit(0);} appendFileSync(process.env.FAKE_LAUNCH_LOG ?? ${JSON.stringify(launchLog)},phase+'\\n'); appendFileSync(${JSON.stringify(itemLaunchLog)},JSON.stringify({phase,cwd:process.cwd()})+'\\n'); const terminal=process.argv.some(a=>a.endsWith('/alignment-lifecycle.ts')); if(phase==='development' && !terminal && process.argv.includes('-p')) {writeFileSync(${JSON.stringify(join(home, "development-args.json"))},JSON.stringify(process.argv));writeFileSync(${JSON.stringify(join(home, "agreement.json"))},readFileSync(3)); writeFileSync(${JSON.stringify(developmentContext)},readFileSync(4)); if(existsSync(${JSON.stringify(developmentEdit)})) writeFileSync('file',readFileSync(${JSON.stringify(developmentEdit)})); if(existsSync(${JSON.stringify(developmentRefAction)})) {const a=JSON.parse(readFileSync(${JSON.stringify(developmentRefAction)},'utf8')); const r=spawnSync('git',['update-ref',a.ref,a.next,a.old]); if(r.status!==0) process.exit(10);}} const output=${JSON.stringify(alignmentOutput)};
+  `#!${process.execPath}\nimport {spawn,spawnSync} from 'node:child_process'; import {existsSync,fstatSync,readFileSync,readSync,writeFileSync,appendFileSync} from 'node:fs'; if(process.env.ISSUE_TRACKER_RECEIVER_CONFIG || process.env.ISSUE_TRACKER_SOURCE_KEY_FILE) process.exit(9); const phase=process.argv[2]; if(phase==='preflight') {console.log(JSON.stringify({uid:process.getuid()+1,writable:[]})); process.exit(0);} appendFileSync(process.env.FAKE_LAUNCH_LOG ?? ${JSON.stringify(launchLog)},phase+'\\n'); appendFileSync(${JSON.stringify(itemLaunchLog)},JSON.stringify({phase,cwd:process.cwd()})+'\\n'); const terminal=process.argv.some(a=>a.endsWith('/alignment-lifecycle.ts')); if(phase==='development' && !terminal && process.argv.includes('-p')) {writeFileSync(${JSON.stringify(join(home, "development-args.json"))},JSON.stringify(process.argv));writeFileSync(${JSON.stringify(join(home, "agreement.json"))},readFileSync(3)); writeFileSync(${JSON.stringify(developmentContext)},readFileSync(4)); if(existsSync(${JSON.stringify(developmentEdit)})) writeFileSync('file',readFileSync(${JSON.stringify(developmentEdit)})); if(existsSync(${JSON.stringify(developmentRefAction)})) {const a=JSON.parse(readFileSync(${JSON.stringify(developmentRefAction)},'utf8')); const r=spawnSync('git',['update-ref',a.ref,a.next,a.old]); if(r.status!==0) process.exit(10);}} const output=${JSON.stringify(alignmentOutput)};
+// Project assignment tests capture the argument actually handed to each Pi process.
+const multiProjectLog = ${JSON.stringify(join(home, "multi-project.log"))};
+if (phase === 'development' && existsSync(${JSON.stringify(`${cmuxState}.multi-development`)})) {
+  const bytes = Buffer.alloc(fstatSync(3).size);
+  readSync(3, bytes, 0, bytes.length, 0);
+  const input = JSON.parse(bytes.toString('utf8'));
+  appendFileSync(multiProjectLog, JSON.stringify({cwd:process.cwd(), session:process.argv[process.argv.indexOf('--session-id')+1], agreement:input.agreement ?? input}) + '\\n');
+}
 // Match the installed launcher's lifetime when the caller times out.
 const recover = process.argv[6] === '--recover';
 if (recover) {
@@ -210,8 +218,18 @@ try {
     state.workspaces = [{id, description: args[args.indexOf('--description') + 1]}];
     result = {workspace_id: id};
   } else if (args.includes('list-panes')) result = {panes: [{id: 'pane-1'}]};
-  else if (args.includes('list-pane-surfaces')) result = {surfaces: state.closed ? [] : [{id: 'surface-1'}, ...(fs.existsSync(path + '.pty-development') && state.ptySurface ? [{id: 'surface-2'}] : [])]};
-  else if (args.includes('new-surface')) { if (fs.existsSync(path + '.pty-development')) state.ptySurface = true; result = {surface_id: 'surface-2'}; }
+  else if (args.includes('list-pane-surfaces')) result = {surfaces: state.closed ? [] : [{id: 'surface-1'}, ...(state.multiSurfaces ?? []).map(id => ({id, type: 'terminal'})), ...(fs.existsSync(path + '.pty-development') && state.ptySurface ? [{id: 'surface-2'}] : [])]};
+  else if (args.includes('new-surface')) {
+    if (fs.existsSync(path + '.multi-development')) {
+      state.multiSurfaces ??= [];
+      const id = 'surface-' + (2 + state.multiSurfaces.length);
+      state.multiSurfaces.push(id);
+      result = {surface_id: id};
+    } else {
+      if (fs.existsSync(path + '.pty-development')) state.ptySurface = true;
+      result = {surface_id: 'surface-2'};
+    }
+  }
   fs.writeFileSync(path, JSON.stringify(state));
   if (args.includes('respawn-pane')) {
     const cmd = args[args.indexOf('--command')+1];
@@ -3178,7 +3196,7 @@ test("assignment card separates ready work and launches only the confirmed proje
   assert.equal(reopened.status, 0, reopened.stderr);
 });
 
-test.skip("one confirmation starts a separate development round for each ready project", async (t) => {
+test("one confirmation starts a separate development round for each ready project", async (t) => {
   const originalConfig = readFileSync(configPath, "utf8");
   const id = "ABC-MULTI";
   const analysisCwd = join(home, "analysis-multi");
@@ -3191,6 +3209,7 @@ test.skip("one confirmation starts a separate development round for each ready p
     JSON.stringify({
       ...JSON.parse(originalConfig),
       analysisCwd,
+      interactiveDevelopment: true,
       workAssignmentPolicy: "avatar-market-frontend",
       businessProjects: { first: { repo: first }, second: { repo: second } },
     }),
@@ -3219,11 +3238,22 @@ test.skip("one confirmation starts a separate development round for each ready p
       ],
     })}\n\`\`\``,
   );
-  for (const path of [cmuxState, piLog, launchLog, itemLaunchLog]) rmSync(path, { force: true });
+  const multiProjectLog = join(home, "multi-project.log");
+  for (const path of [cmuxState, piLog, launchLog, itemLaunchLog, multiProjectLog]) rmSync(path, { force: true });
+  writeFileSync(`${cmuxState}.multi-development`, "");
   t.after(() => {
     writeFileSync(configPath, originalConfig);
     writeFileSync(itemPath, JSON.stringify(item));
-    for (const path of [alignmentOutput, cmuxState, piLog, launchLog, itemLaunchLog]) rmSync(path, { force: true });
+    for (const path of [
+      alignmentOutput,
+      cmuxState,
+      piLog,
+      launchLog,
+      itemLaunchLog,
+      `${cmuxState}.multi-development`,
+      multiProjectLog,
+    ])
+      rmSync(path, { force: true });
   });
   const worktrees = (cwd: string) =>
     execFileSync("git", ["worktree", "list", "--porcelain"], { cwd, encoding: "utf8" });
@@ -3242,8 +3272,33 @@ test.skip("one confirmation starts a separate development round for each ready p
   assert.match(card.text, /购买联调/);
   assert.doesNotMatch(worktrees(first), /ABC-MULTI/);
   assert.doesNotMatch(worktrees(second), /ABC-MULTI/);
-  await owner.answer(card.id, { choice: 0 });
+  await owner.answer(card.id, { choice: 1 });
   await drain();
+  const confirmation = (await owner.state()).cards.find(
+    (entry: { title: string; id: number }) => entry.title === "确认需求" && entry.id !== card.id,
+  );
+  assert.ok(confirmation);
+  assert.doesNotMatch(worktrees(first), /ABC-MULTI/);
+  assert.doesNotMatch(worktrees(second), /ABC-MULTI/);
+  await owner.answer(confirmation.id, { choice: 0 });
+  try {
+    await drain(() => {
+      const launches = readFileSync(itemLaunchLog, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+      return launches.filter((entry) => entry.phase === "development").length >= 2;
+    });
+  } catch (error) {
+    const { cards } = await owner.state();
+    const state = join(repo, ".git", "issue-tracker-workspaces");
+    const receipts = readdirSync(join(state, "receipts")).map((name) =>
+      readFileSync(join(state, "receipts", name), "utf8"),
+    );
+    throw new Error(JSON.stringify({ cards, receipts, launches: readFileSync(itemLaunchLog, "utf8") }), {
+      cause: error,
+    });
+  }
   const launches = readFileSync(itemLaunchLog, "utf8")
     .trim()
     .split("\n")
@@ -3251,8 +3306,74 @@ test.skip("one confirmation starts a separate development round for each ready p
     .filter((entry) => entry.phase === "development");
   assert.deepEqual(
     launches.map((entry) => entry.cwd).sort(),
-    [join(home, "multi-first-worktree-ABC-MULTI-work"), join(home, "multi-second-worktree-ABC-MULTI-work")].sort(),
+    [first, second].map((path) => realpathSync(`${path}-worktree-ABC-MULTI-work`)).sort(),
   );
+  assert.doesNotMatch(git("worktree", "list", "--porcelain"), /ABC-MULTI/);
+  const stateDir = join(repo, ".git", "issue-tracker-workspaces");
+  const originalDigest = createHash("sha256").update(id).digest("hex");
+  const alignment = JSON.parse(readFileSync(join(stateDir, `${originalDigest}.alignment.json`), "utf8"));
+  const development = ["first", "second"].map((project) => {
+    const digest = createHash("sha256")
+      .update(JSON.stringify([id, project]))
+      .digest("hex");
+    return JSON.parse(readFileSync(join(stateDir, `${digest}.development-current.json`), "utf8"));
+  });
+  assert.equal(new Set(development.map(({ entry }) => entry.session)).size, 2);
+  assert.equal(new Set(development.map(({ entry }) => entry.surface)).size, 2);
+  assert.ok(development.every(({ entry }) => entry.workspace === alignment.entry.workspace));
+  const material = (): {
+    cwd: string;
+    session: string;
+    agreement: { workPlan: { ready: { scope: string }[]; waiting: { scope: string }[] } };
+  }[] =>
+    readFileSync(multiProjectLog, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+  const projects = new Map(material().map((launch) => [launch.cwd, launch.agreement.workPlan]));
+  const firstPlan = projects.get(realpathSync(`${first}-worktree-ABC-MULTI-work`));
+  const secondPlan = projects.get(realpathSync(`${second}-worktree-ABC-MULTI-work`));
+  assert.deepEqual(
+    firstPlan?.ready.map((work: { scope: string }) => work.scope),
+    ["头像预览"],
+  );
+  assert.deepEqual(firstPlan?.waiting, []);
+  assert.deepEqual(
+    secondPlan?.ready.map((work: { scope: string }) => work.scope),
+    ["购买入口"],
+  );
+  assert.deepEqual(
+    secondPlan?.waiting.map((work: { scope: string }) => work.scope),
+    ["购买联调"],
+  );
+  const questions = (await owner.state()).cards
+    .filter((card: { title: string; id: number }) => card.id > confirmation.id && card.title === "开发问题")
+    .sort((first: { id: number }, second: { id: number }) => first.id - second.id);
+  assert.equal(questions.length, 2);
+  const initial = material()[0];
+  await owner.answer(questions[0].id, { choice: 0 });
+  await drain(() => material().length >= 3);
+  assert.deepEqual(material().at(-1), initial, "answering one B card must resume only that project's session");
+  const [saved] = development;
+  const command = [
+    fileURLToPath(new URL("../examples/recipes/issue-tracker/open-session.ts", import.meta.url)),
+    configPath,
+    "/fake/adapter",
+    stateDir,
+    id,
+    saved.entry.session,
+    join(stateDir, "sessions"),
+    "development",
+    saved.route.hash,
+    saved.token,
+    saved.entry.window,
+    saved.entry.workspace,
+  ];
+  assert.notEqual(spawnSync(process.execPath, command, { cwd: `${second}-worktree-ABC-MULTI-work` }).status, 0);
+  const reopened = spawnSync(process.execPath, command, { cwd: `${first}-worktree-ABC-MULTI-work`, encoding: "utf8" });
+  assert.equal(reopened.status, 0, reopened.stderr);
+  assert.equal(material().at(-1)?.session, saved.entry.session);
+  assert.deepEqual(material().at(-1)?.agreement.workPlan, firstPlan);
 });
 
 test("a blocked assignment needs the owner's current prerequisite decision", async (t) => {

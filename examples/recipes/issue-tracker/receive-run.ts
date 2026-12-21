@@ -76,7 +76,14 @@ import { readableScreenshot, readScreenshot, readScreenshotSource } from "./scre
 import { includedChildUnavailable, materialsChanged, unresolvedScopeExpansion } from "./material-comparison.ts";
 import { designEvidence, verifyDesign } from "./design-evidence.ts";
 import { resolveWorkRole } from "./work-role.ts";
-import { confirmedWorkProject, proposeWorkPlan, workProjects } from "./work-plan.ts";
+import {
+  confirmedWorkProject,
+  confirmedWorkProjects,
+  projectWorkAgreement,
+  proposeWorkPlan,
+  workDevelopmentIdentity,
+  workProjects,
+} from "./work-plan.ts";
 import { prepareReceivedWorkspace } from "./receive.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "issue-receiver-"));
@@ -756,15 +763,16 @@ receiver: try {
   if (existsSync(invalidatedIntentPath)) restoredIntentKey = undefined;
   const earlyIntentPath = join(stateDir, "commit-intents", `${intentKey}.json`);
   const earlyIntent = existsSync(earlyIntentPath) ? JSON.parse(readFileSync(earlyIntentPath, "utf8")) : undefined;
-  const developmentSessionFor = (itemId: string, hash: string) => {
-    const digest = createHash("sha256").update(itemId).digest("hex");
+  const developmentSessionFor = (itemId: string, hash: string, project?: string) => {
+    const identity = workDevelopmentIdentity(itemId, project);
+    const digest = createHash("sha256").update(identity).digest("hex");
     const path = join(stateDir, `${digest}.development.json`);
     if (existsSync(path)) {
       const saved = JSON.parse(readFileSync(path, "utf8"));
       if (typeof saved.session === "string" && /^[a-f0-9-]{36}$/.test(saved.session)) return saved.session;
       throw new Error("Invalid development entry");
     }
-    return alignmentSession(`development:${itemId}:${hash}`);
+    return alignmentSession(`development:${identity}:${hash}`);
   };
   const resumeEvents = original.events.filter(
     (event: { source?: unknown; type?: unknown }) => event.source === "issue-tracker" && event.type === "issue.resume",
@@ -808,8 +816,11 @@ receiver: try {
       (!includeDiscussion && route.generation !== resumeGeneration(stateDir, itemId)) ||
       typeof route.hash !== "string" ||
       !/^[a-f0-9]{64}$/.test(route.hash) ||
-      (route.session !== developmentSessionFor(itemId, route.hash) &&
-        route.session !== alignmentSession(`development:${itemId}:${route.hash}`)) ||
+      (route.project !== undefined &&
+        (typeof route.project !== "string" || !route.project || route.project.length > 500)) ||
+      (route.session !== developmentSessionFor(itemId, route.hash, route.project) &&
+        route.session !==
+          alignmentSession(`development:${workDevelopmentIdentity(itemId, route.project)}:${route.hash}`)) ||
       route.title !== answer.title ||
       JSON.stringify(route.options) !== JSON.stringify(answer.options) ||
       !(
@@ -992,7 +1003,7 @@ receiver: try {
     const agreement = JSON.parse(readFileSync(join(stateDir, "agreements", `${digest}.${route.hash}.json`), "utf8"));
     if (createHash("sha256").update(JSON.stringify(agreement)).digest("hex") !== route.hash)
       throw new Error("Agreement content changed");
-    return confirmedWorkProject(config.businessProjects, agreement.workPlan, config);
+    return confirmedWorkProject(config.businessProjects, agreement.workPlan, config, route.project);
   };
   if (earlyIntent && existsSync(indexAttemptPath)) {
     const digest = createHash("sha256").update(stoppedItem).digest("hex");
@@ -1671,8 +1682,9 @@ receiver: try {
       return checkedConflictSnapshot;
     };
     const agreementDir = join(stateDir, "agreements");
-    const currentDevelopmentPath = join(stateDir, `${digest}.development-current.json`);
-    const previousDevelopment = existsSync(currentDevelopmentPath)
+    let developmentDigest = digest;
+    let currentDevelopmentPath = join(stateDir, `${digest}.development-current.json`);
+    let previousDevelopment = existsSync(currentDevelopmentPath)
       ? JSON.parse(readFileSync(currentDevelopmentPath, "utf8"))
       : undefined;
     const agreementConflictSnapshot = (
@@ -1791,7 +1803,7 @@ receiver: try {
     for (const card of acceptedAgreementCards)
       retryPendingRealignmentProgress(stateDir, itemId, `card:${card}`, publish);
 
-    let route = routed[0];
+    let route = routed.find((candidate: { project?: unknown }) => candidate.project !== undefined) ?? routed[0];
     if (route && routed.some((answerRoute: { hash: string }) => answerRoute.hash !== route.hash)) {
       cmuxEntry = undefined;
       throw new Error("Multiple development agreements");
@@ -1936,7 +1948,12 @@ receiver: try {
         hash,
         reference,
         itemId,
-        session: developmentSessionFor(itemId, hash),
+        session: developmentSessionFor(
+          itemId,
+          hash,
+          kind === "development" || kind === "screenshot" ? route?.project : undefined,
+        ),
+        ...((kind === "development" || kind === "screenshot") && route?.project ? { project: route.project } : {}),
         title,
         options,
         materials: kind === "design" ? result.materials : (route?.materials ?? result.materials),
@@ -1987,6 +2004,7 @@ receiver: try {
       renameSync(materialTemp, materialPath);
       route = undefined;
     }
+    let siblingProjects: string[] = [];
     if (config.analysisCwd !== undefined && route && route.kind !== "design" && !invalidDisplays.size) {
       if (!assignmentEnabled || workRole?.kind !== "frontend" || !authenticatedAgreement || !routeAgreement?.workPlan)
         throw new Error("Development is unavailable for analysis-only assignments");
@@ -2002,19 +2020,36 @@ receiver: try {
         !route.binding.skill
       )
         throw new Error("Missing isolated development launcher");
-      selectedRepo = confirmedWorkProject(config.businessProjects, routeAgreement.workPlan, config);
-      const target = { repo: selectedRepo, workspaceSetup: config.workspaceSetup };
-      result.path = withStopFence(
-        stateDir,
-        itemId,
-        (path) => {
-          if (existsSync(path) && (!resuming || stoppedResume(stateDir, itemId)?.challenge !== generation))
-            throw new Error("Work item no longer eligible");
-          return prepareReceivedWorkspace(target, result.item, route.kind !== "agreement" || !!restoredIntentKey);
-        },
-        true,
-      );
-      protectedPaths = protectedWorkspace(result.path, stateDir);
+      const targets = confirmedWorkProjects(config.businessProjects, routeAgreement.workPlan, config);
+      if (targets.size > 1) {
+        const identities = new Set([...targets.values()].map((repo) => realpathSync(dirname(workspaceStateDir(repo)))));
+        if (identities.size !== targets.size) throw new Error("Confirmed projects share a Git repository");
+      }
+      if (route.project === undefined && targets.size > 1) {
+        if (route.kind !== "agreement") throw new Error("Missing development project");
+        siblingProjects = [...targets.keys()];
+      } else {
+        selectedRepo = confirmedWorkProject(config.businessProjects, routeAgreement.workPlan, config, route.project);
+        if (route.project !== undefined) {
+          developmentDigest = createHash("sha256").update(workDevelopmentIdentity(itemId, route.project)).digest("hex");
+          currentDevelopmentPath = join(stateDir, `${developmentDigest}.development-current.json`);
+          previousDevelopment = existsSync(currentDevelopmentPath)
+            ? JSON.parse(readFileSync(currentDevelopmentPath, "utf8"))
+            : undefined;
+        }
+        const target = { repo: selectedRepo, workspaceSetup: config.workspaceSetup };
+        result.path = withStopFence(
+          stateDir,
+          itemId,
+          (path) => {
+            if (existsSync(path) && (!resuming || stoppedResume(stateDir, itemId)?.challenge !== generation))
+              throw new Error("Work item no longer eligible");
+            return prepareReceivedWorkspace(target, result.item, route.kind !== "agreement" || !!restoredIntentKey);
+          },
+          true,
+        );
+        protectedPaths = protectedWorkspace(result.path, stateDir);
+      }
     }
     const proveProjectInstall = (intent: Parameters<typeof proveLocalCommitInstall>[0]["intent"]) =>
       proveLocalCommitInstall({
@@ -2046,7 +2081,7 @@ receiver: try {
           if (error instanceof Error && error.message === "Design changed" && pending)
             throw new Error("Design changed during commit installation");
           if (!(error instanceof Error) || error.message !== "Design changed") throw error;
-          rmSync(join(stateDir, `${digest}.screenshot-current.json`), { force: true });
+          rmSync(join(stateDir, `${developmentDigest}.screenshot-current.json`), { force: true });
           route = undefined;
         }
       }
@@ -2309,7 +2344,7 @@ receiver: try {
       } else {
         writeFileSync(bindingPath, JSON.stringify(selected), { mode: 0o600, flag: "wx" });
       }
-      const developmentSession = developmentSessionFor(itemId, route.hash);
+      const developmentSession = developmentSessionFor(itemId, route.hash, route.project);
       const agreementPath = join(agreementDir, `${digest}.${route.hash}.json`);
       const agreement = JSON.parse(readFileSync(agreementPath, "utf8"));
       if (
@@ -2384,6 +2419,25 @@ receiver: try {
         );
       } else {
         publishProgress(stateDir, itemId, "agreement", `需求已确认\n${agreement.text}`, publish);
+      }
+      if (siblingProjects.length) {
+        const status = recovered.context.answers.find(
+          (answer: { about?: unknown }) => JSON.stringify(routeFor(answer, itemId)) === JSON.stringify(route),
+        );
+        if (!status || !Number.isSafeInteger(status.card)) throw new Error("Missing confirmed agreement card");
+        for (const project of siblingProjects) {
+          const token = createHash("sha256")
+            .update(JSON.stringify([status.about, project]))
+            .digest("hex");
+          const projectRoute = { ...route, project, session: developmentSessionFor(itemId, route.hash, project) };
+          durableMarker(join(routesDir, `${token}.json`), projectRoute);
+          const answer = { ...status, about: `${reference}\nissue-route:${token}` };
+          addPendingTimer(storePending(token, { reference, answer }));
+        }
+        const text = withPendingTimer("需求已确认，各项目按已确认范围开始开发。");
+        durableMarker(receiptPath, text);
+        process.stdout.write(text);
+        break receiver;
       }
       const publishCommit = (commit: string) =>
         publishProgress(
@@ -2512,7 +2566,7 @@ receiver: try {
           return value.stdout.trim();
         };
         const pinnedHead = directRef();
-        const screenshotCurrentPath = join(stateDir, `${digest}.screenshot-current.json`);
+        const screenshotCurrentPath = join(stateDir, `${developmentDigest}.screenshot-current.json`);
         const screenshotTree = (head: string) => {
           const index = join(dir, "screenshot-index");
           rmSync(index, { force: true });
@@ -3043,7 +3097,15 @@ receiver: try {
             }
           }
           const reopen = `cd ${quote(result.path)} && ${[process.execPath, fileURLToPath(new URL("open-session.ts", import.meta.url)), configPath, adapter, stateDir, itemId, developmentSession, sessions, "development", route.hash, boundToken, entry.window, entry.workspace].map(quote).join(" ")}`;
-          const development = developmentEntry(cmux, stateDir, itemId, entry, result.path, developmentSession, reopen);
+          const development = developmentEntry(
+            cmux,
+            stateDir,
+            workDevelopmentIdentity(itemId, route.project),
+            entry,
+            result.path,
+            developmentSession,
+            reopen,
+          );
           openCommand = reopen;
           cmuxEntry = development;
           const currentTemp = `${currentDevelopmentPath}.${process.pid}.tmp`;
@@ -3077,6 +3139,13 @@ receiver: try {
               ? "按已配置的 Skill 开发；截图保存为非隔行 8 位 PNG 到工作目录，用 issue-screenshot 问题卡片的 about 写截图相对路径，结束本轮。"
               : "按已配置的 Skill 开发；需要本人处理时结束本轮。"
           }`;
+          const scopedAgreement =
+            route.project === undefined ? agreement : projectWorkAgreement(agreement, route.project);
+          let launchAgreementPath = agreementPath;
+          if (scopedAgreement !== agreement) {
+            launchAgreementPath = join(dir, "development-agreement.json");
+            writeFileSync(launchAgreementPath, JSON.stringify(scopedAgreement), { mode: 0o600 });
+          }
           let child;
           if (config.interactiveDevelopment === true) {
             const text = await runInTerminal({
@@ -3091,7 +3160,7 @@ receiver: try {
                 `读取资料文件 /dev/fd/3 的 agreement（已确认的需求）和 answers（本轮资料）。${agenda}`,
               ],
               material: JSON.stringify({
-                agreement: JSON.parse(readFileSync(agreementPath, "utf8")),
+                agreement: scopedAgreement,
                 answers: JSON.parse(readFileSync(recoveredPath, "utf8")),
               }),
               identity: { itemId, stage: "development", round: turnKey, session: developmentSession },
@@ -3104,7 +3173,7 @@ receiver: try {
             }
             child = { status: 0, stdout: text, error: undefined };
           } else {
-            const agreementFd = openSync(agreementPath, "r");
+            const agreementFd = openSync(launchAgreementPath, "r");
             const answerFd = openSync(recoveredPath, "r");
             try {
               child = spawnSync(
@@ -3242,7 +3311,7 @@ receiver: try {
                 snapshotFiles.push(snapshotFile);
               }
               for (const directory of directories) chmodSync(directory, 0o555);
-              const checkAgreement = openSync(agreementPath, "r");
+              const checkAgreement = openSync(launchAgreementPath, "r");
               let check;
               try {
                 preflight(config.developmentLauncher, "check", snapshot, [

@@ -41,33 +41,82 @@ function executionBinding(value: unknown) {
   ];
 }
 
-export function confirmedWorkProject(projects: unknown, plan: unknown, execution: unknown) {
+export function confirmedWorkProjects(projects: unknown, plan: unknown, execution: unknown) {
+  const configured = workProjects(projects);
   if (
     !object(plan) ||
     !Array.isArray(plan.projects) ||
-    plan.projects.length !== 1 ||
-    !label(plan.projects[0]) ||
-    !Array.isArray(plan.targets) ||
+    !plan.projects.length ||
+    !plan.projects.every(label) ||
     !Array.isArray(plan.ready) ||
-    plan.ready.length === 0
+    !plan.ready.length ||
+    JSON.stringify(plan.execution) !== JSON.stringify(executionBinding(execution))
   )
-    throw new Error("The confirmed assignment must select one configured development project");
-  const project = plan.projects[0];
-  const repo = workProjects(projects).get(project);
-  if (
-    JSON.stringify(plan.execution) !== JSON.stringify(executionBinding(execution)) ||
-    !repo ||
-    JSON.stringify(plan.targets) !== JSON.stringify([[project, repo]]) ||
-    !plan.ready.every(
-      (entry: unknown) =>
-        object(entry) &&
-        entry.project === project &&
-        Array.isArray(entry.dependencies) &&
-        entry.dependencies.every((dependency: unknown) => object(dependency) && dependency.ready === true),
+    throw new Error("Invalid confirmed project or development configuration");
+  const readyProjects = new Set<string>();
+  for (const entry of plan.ready) {
+    if (
+      !object(entry) ||
+      !label(entry.project) ||
+      !configured.has(entry.project) ||
+      !Array.isArray(entry.dependencies) ||
+      !entry.dependencies.every((dependency: unknown) => object(dependency) && dependency.ready === true)
     )
+      throw new Error("The confirmed project or its prerequisites changed");
+    readyProjects.add(entry.project);
+  }
+  const targets = [...configured].filter(([project]) => readyProjects.has(project));
+  if (
+    JSON.stringify(plan.projects) !== JSON.stringify([...readyProjects]) ||
+    JSON.stringify(plan.targets) !== JSON.stringify(targets) ||
+    new Set(targets.map(([, repo]) => repo)).size !== targets.length
   )
-    throw new Error("The confirmed project or its prerequisites changed");
-  return repo;
+    throw new Error("The confirmed project mapping changed");
+  return new Map(targets);
+}
+
+export function workDevelopmentIdentity(itemId: string, project?: string) {
+  return project === undefined ? itemId : JSON.stringify([itemId, project]);
+}
+
+export function confirmedWorkProject(projects: unknown, plan: unknown, execution: unknown, project?: string) {
+  const targets = confirmedWorkProjects(projects, plan, execution);
+  if (project !== undefined) {
+    const repo = targets.get(project);
+    if (!repo) throw new Error("The selected project has no confirmed target");
+    return repo;
+  }
+  if (targets.size !== 1) throw new Error("The confirmed assignment must select one configured development project");
+  return [...targets.values()][0];
+}
+
+type ApprovedWorkPlan = Extract<NonNullable<ReturnType<typeof proposeWorkPlan>>, { kind: "ready" }>["plan"];
+
+export function projectWorkAgreement<T extends { text: string; workPlan: ApprovedWorkPlan }>(
+  agreement: T,
+  project: string,
+) {
+  const { workPlan } = agreement;
+  const ready = workPlan.ready.filter((entry) => entry.project === project);
+  if (!ready.length) throw new Error("The selected project has no confirmed ready scope");
+  const waiting = workPlan.waiting.filter((entry) => entry.project === project);
+  const targets = workPlan.targets.filter(([name]) => name === project);
+  if (workPlan.projects.length === 1) return agreement;
+  const waitingText = waiting.flatMap(({ scope, dependencies }) =>
+    dependencies.map(
+      ({ project, missing, reason, condition }) =>
+        `${scope}：缺少 ${project} 的 ${missing}（${reason}）。续办条件：${condition}`,
+    ),
+  );
+  return {
+    ...agreement,
+    text: [
+      `范围：${project} · ${ready.map(({ scope }) => scope).join("；")}`,
+      `验收项：${ready.map(({ acceptance }) => acceptance).join("；")}`,
+      `待验项：${waitingText.join("；") || "无"}`,
+    ].join("\n"),
+    workPlan: { ...workPlan, ready, waiting, targets, projects: [project] },
+  };
 }
 
 export function proposeWorkPlan(input: {
