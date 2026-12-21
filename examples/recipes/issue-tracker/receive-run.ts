@@ -4020,6 +4020,10 @@ receiver: try {
                         evidence: workRole.evidence,
                         projects: workProjects(config.businessProjects),
                         snapshot: materialSnapshot,
+                        pending: text
+                          .trimEnd()
+                          .split("\n")[2]
+                          .replace(/^待验项[：:]\s*/, ""),
                         reference,
                         generation,
                         answers: workAnswers,
@@ -4040,11 +4044,11 @@ receiver: try {
                   const markers = lines[0].match(/〔(?:文档范围|范围外子项|范围内子项)：[^〕]+〕/g) ?? [];
                   lines[0] = `范围：可先做：${plan.scope}${markers.join("")}`;
                   if (plan.acceptance) lines[1] = `验收项：${plan.acceptance}`;
-                  if (plan.followup) lines[2] = `待验项：联调及开工条件：${plan.followup}`;
+                  if (plan.followup) lines[2] += `；联调及开工条件：${plan.followup}`;
                 }
                 if (rulingText.length) lines[1] += `。已确认的裁定：${rulingText.join("；")}`;
                 const fullText = lines.join("\n");
-                if ([...text.trimEnd()].length > 4000) return shorterAgreementQuestion();
+                if ([...fullText].length > 4000) return shorterAgreementQuestion();
                 const rulingCheck = rulings.length
                   ? verifyRulingDraft(entry.title, text.trimEnd(), rulings)
                   : undefined;

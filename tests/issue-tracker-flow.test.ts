@@ -124,7 +124,7 @@ writeFileSync(
 );
 writeFileSync(
   pi,
-  `#!${process.execPath}\nimport {readFileSync,appendFileSync,existsSync,writeFileSync,rmSync} from 'node:fs'; import extension from ${JSON.stringify(new URL("../examples/recipes/issue-tracker/receive-extension.ts", import.meta.url).href)}; if(!process.argv.includes('rpc')) {if(!process.argv.includes('/ship-logic')) {const input=JSON.parse(readFileSync(3,'utf8')); if(input.tracker.item.description!=='requirements' && input.previousTracker?.item.description!=='requirements') process.exit(8);} appendFileSync(process.env.FAKE_PI_LOG,JSON.stringify(process.argv)+'\\n'); const output=process.argv.includes('/ship-logic') ? process.env.FAKE_DEVELOPMENT_OUTPUT ?? '需要确认开发细节\\n\\n\\x60\\x60\\x60agent-autoloop\\n{"ask":[{"title":"开发问题","text":"请选择","options":["继续","稍后"]}]}\\n\\x60\\x60\\x60' : process.env.FAKE_PI_OUTPUT ?? '范围已整理\\n\\n\\x60\\x60\\x60agent-autoloop\\n{"ask":[{"title":"请确认","text":"核对范围","options":["继续","稍后"]}]}\\n\\x60\\x60\\x60'; const lifecycle=process.argv.find(a=>a.endsWith('/alignment-lifecycle.ts')); if (lifecycle && process.argv.includes('/ship-logic')) { const data=JSON.parse(readFileSync(3,'utf8')); writeFileSync(${JSON.stringify(join(home, "agreement.json"))},JSON.stringify(data.agreement)); writeFileSync(${JSON.stringify(developmentContext)},JSON.stringify(data.answers)); } if(lifecycle && existsSync(${JSON.stringify(cmuxState)}+'.cancel-fixture')) { const {spawn}=await import('node:child_process'); const child=spawn(process.execPath,['-e','process.on(\"SIGTERM\",()=>{});setInterval(()=>{},1000)'],{stdio:'ignore'}); writeFileSync(${JSON.stringify(cmuxState)}+'.cancel-fixture.active',JSON.stringify([process.pid,child.pid,process.ppid])); await new Promise(resolve=>child.once('exit',resolve)); } if(lifecycle) { const {default: install}=await import(lifecycle); install({registerCommand(name,command){if(name==='pause' && output==='fixture-pause') command.handler('',{abort(){},shutdown(){}})},on(name,handler){if(name==='agent_settled') handler({aborted:false},{sessionManager:{getEntries:()=>[{type:'message',message:{role:'assistant',stopReason:'stop',content:[{type:'text',text:output}]}}]},shutdown(){}});}}); } else console.log(output); } else {if(existsSync(${JSON.stringify(trackerDown)})) process.exit(7); const item=JSON.parse(readFileSync(process.env.FAKE_ITEM,'utf8')); let start; extension({events:{emit(_n,r){if(r.tool==='issue_tracker_publish_activity') { appendFileSync(process.env.FAKE_PROGRESS_LOG ?? ${JSON.stringify(progressLog)},JSON.stringify(r.args)+'\\n'); const ledger=process.env.FAKE_PROGRESS_LEDGER ?? ${JSON.stringify(join(home, "progress-ledger.json"))}; const entries=existsSync(ledger)?JSON.parse(readFileSync(ledger,'utf8')):{}; entries[r.args.metadata.idempotencyKey] ??= r.args; writeFileSync(ledger,JSON.stringify(entries)); const lost=${JSON.stringify(join(home, "lose-progress"))}; if(existsSync(lost) && ((readFileSync(lost,'utf8')==='commit' && r.args.data.activity.content.startsWith('本地提交：')) || (readFileSync(lost,'utf8')==='realignment' && r.args.data.activity.content.startsWith('需求已更新')))) { rmSync(lost); r.result=Promise.resolve({ok:false,error:new Error('response lost')}); return; }} const rows=item.children ? [item,...item.children] : [item]; const offset=r.args.metadata?.page?.offset; const body=r.tool==='issue_tracker_search'?{metadata:{page:{offset,total:1,nextOffset:null}},data:{items:[item],treeItems:rows}}:{data:rows.find(row=>row.id===r.args.data.target.id)}; r.result=Promise.resolve({ok:true,result:{details:{mcpResult:{structuredContent:body}}}})}},on(_n,fn){start=fn}}); await start({}, {shutdown(){}});}`,
+  `#!${process.execPath}\nimport {readFileSync,appendFileSync,existsSync,writeFileSync,rmSync} from 'node:fs'; import extension from ${JSON.stringify(new URL("../examples/recipes/issue-tracker/receive-extension.ts", import.meta.url).href)}; if(!process.argv.includes('rpc')) {if(!process.argv.includes('/ship-logic')) {const input=JSON.parse(readFileSync(3,'utf8')); if(input.tracker.item.description!=='requirements' && input.tracker.item.description!=='负责人分工：前端' && input.previousTracker?.item.description!=='requirements') process.exit(8);} appendFileSync(process.env.FAKE_PI_LOG,JSON.stringify(process.argv)+'\\n'); const output=process.argv.includes('/ship-logic') ? process.env.FAKE_DEVELOPMENT_OUTPUT ?? '需要确认开发细节\\n\\n\\x60\\x60\\x60agent-autoloop\\n{"ask":[{"title":"开发问题","text":"请选择","options":["继续","稍后"]}]}\\n\\x60\\x60\\x60' : process.env.FAKE_PI_OUTPUT ?? '范围已整理\\n\\n\\x60\\x60\\x60agent-autoloop\\n{"ask":[{"title":"请确认","text":"核对范围","options":["继续","稍后"]}]}\\n\\x60\\x60\\x60'; const lifecycle=process.argv.find(a=>a.endsWith('/alignment-lifecycle.ts')); if (lifecycle && process.argv.includes('/ship-logic')) { const data=JSON.parse(readFileSync(3,'utf8')); writeFileSync(${JSON.stringify(join(home, "agreement.json"))},JSON.stringify(data.agreement)); writeFileSync(${JSON.stringify(developmentContext)},JSON.stringify(data.answers)); } if(lifecycle && existsSync(${JSON.stringify(cmuxState)}+'.cancel-fixture')) { const {spawn}=await import('node:child_process'); const child=spawn(process.execPath,['-e','process.on(\"SIGTERM\",()=>{});setInterval(()=>{},1000)'],{stdio:'ignore'}); writeFileSync(${JSON.stringify(cmuxState)}+'.cancel-fixture.active',JSON.stringify([process.pid,child.pid,process.ppid])); await new Promise(resolve=>child.once('exit',resolve)); } if(lifecycle) { const {default: install}=await import(lifecycle); install({registerCommand(name,command){if(name==='pause' && output==='fixture-pause') command.handler('',{abort(){},shutdown(){}})},on(name,handler){if(name==='agent_settled') handler({aborted:false},{sessionManager:{getEntries:()=>[{type:'message',message:{role:'assistant',stopReason:'stop',content:[{type:'text',text:output}]}}]},shutdown(){}});}}); } else console.log(output); } else {if(existsSync(${JSON.stringify(trackerDown)})) process.exit(7); const item=JSON.parse(readFileSync(process.env.FAKE_ITEM,'utf8')); let start; extension({events:{emit(_n,r){if(r.tool==='issue_tracker_publish_activity') { appendFileSync(process.env.FAKE_PROGRESS_LOG ?? ${JSON.stringify(progressLog)},JSON.stringify(r.args)+'\\n'); const ledger=process.env.FAKE_PROGRESS_LEDGER ?? ${JSON.stringify(join(home, "progress-ledger.json"))}; const entries=existsSync(ledger)?JSON.parse(readFileSync(ledger,'utf8')):{}; entries[r.args.metadata.idempotencyKey] ??= r.args; writeFileSync(ledger,JSON.stringify(entries)); const lost=${JSON.stringify(join(home, "lose-progress"))}; if(existsSync(lost) && ((readFileSync(lost,'utf8')==='commit' && r.args.data.activity.content.startsWith('本地提交：')) || (readFileSync(lost,'utf8')==='realignment' && r.args.data.activity.content.startsWith('需求已更新')))) { rmSync(lost); r.result=Promise.resolve({ok:false,error:new Error('response lost')}); return; }} const rows=item.children ? [item,...item.children] : [item]; const offset=r.args.metadata?.page?.offset; const body=r.tool==='issue_tracker_search'?{metadata:{page:{offset,total:1,nextOffset:null}},data:{items:[item],treeItems:rows}}:{data:rows.find(row=>row.id===r.args.data.target.id)}; r.result=Promise.resolve({ok:true,result:{details:{mcpResult:{structuredContent:body}}}})}},on(_n,fn){start=fn}}); await start({}, {shutdown(){}});}`,
   { mode: 0o700 },
 );
 writeFileSync(
@@ -3027,7 +3027,7 @@ test("assignment mode asks the owner to clarify an absent role and continues the
     configPath,
     JSON.stringify({ ...JSON.parse(originalConfig), analysisCwd, workAssignmentPolicy: "avatar-market-frontend" }),
   );
-  writeFileSync(itemPath, JSON.stringify({ ...item, id, rootId: id, title: "头像购买" }));
+  writeFileSync(itemPath, JSON.stringify({ ...item, id, rootId: id, title: "前端：核对后端接口" }));
   for (const path of [piLog, launchLog, itemLaunchLog, cmuxState]) rmSync(path, { force: true });
   t.after(() => {
     writeFileSync(configPath, originalConfig);
@@ -3044,7 +3044,7 @@ test("assignment mode asks the owner to clarify an absent role and continues the
   await drain();
   const card = (await owner.state()).cards.find((entry: { title: string }) => entry.title === "请确认工作项分工");
   assert.ok(card);
-  assert.match(card.text, /头像购买/);
+  assert.match(card.text, /前端：核对后端接口/);
   assert.deepEqual(card.options, ["我负责前端", "我负责后端或后台"]);
   await owner.answer(card.id, { choice: 0 });
   await drain();
@@ -3078,7 +3078,10 @@ test("assignment card separates ready work and launches only the confirmed proje
       businessProjects: { "other-frontend": { repo: otherRepo } },
     }),
   );
-  writeFileSync(itemPath, JSON.stringify({ ...item, id, rootId: id, title: "前端：头像购买" }));
+  writeFileSync(
+    itemPath,
+    JSON.stringify({ ...item, id, rootId: id, title: "前端：头像购买", description: "负责人分工：前端" }),
+  );
   writeFileSync(
     alignmentOutput,
     `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({
@@ -3086,7 +3089,7 @@ test("assignment card separates ready work and launches only the confirmed proje
         {
           key: "issue-confirm",
           title: "确认需求",
-          text: "范围：头像购买\n验收项：显示头像\n待验项：联调",
+          text: "范围：头像购买\n验收项：显示头像\n待验项：真机验证",
           options: ["确认整份约定", "继续讨论"],
           work: [
             { project: "other-frontend", scope: "头像预览", acceptance: "预览显示头像", dependencies: [] },
@@ -3129,6 +3132,7 @@ test("assignment card separates ready work and launches only the confirmed proje
   assert.doesNotMatch(card.text, /范围：头像购买|验收项：显示头像/);
   assert.match(card.text, /购买联调/);
   assert.match(card.text, /购买接口/);
+  assert.match(card.text, /真机验证/);
   assert.match(card.text, /没有接口无法购买/);
   assert.match(card.text, /接口可用/);
   await owner.answer(card.id, { choice: 1 });
@@ -3152,6 +3156,7 @@ test("assignment card separates ready work and launches only the confirmed proje
   const developmentAgreement = JSON.parse(readFileSync(join(home, "agreement.json"), "utf8"));
   assert.match(developmentAgreement.text, /范围：可先做：other-frontend · 头像预览/);
   assert.match(developmentAgreement.text, /验收项：预览显示头像/);
+  assert.match(developmentAgreement.text, /真机验证/);
   assert.doesNotMatch(developmentAgreement.text, /范围：头像购买|验收项：显示头像/);
   assert.equal(developmentAgreement.workPlan.ready[0].acceptance, "预览显示头像");
   assert.equal(developmentAgreement.workPlan.waiting[0].scope, "购买联调");
@@ -3219,7 +3224,10 @@ async function multiProjectFlow(t: TestContext, stopBeforeLaunch: boolean) {
       businessProjects: { first: { repo: first }, second: { repo: second } },
     }),
   );
-  writeFileSync(itemPath, JSON.stringify({ ...item, id, rootId: id, title: "前端：头像购买" }));
+  writeFileSync(
+    itemPath,
+    JSON.stringify({ ...item, id, rootId: id, title: "前端：头像购买", description: "负责人分工：前端" }),
+  );
   writeFileSync(
     alignmentOutput,
     `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({
@@ -3504,7 +3512,7 @@ test("a blocked assignment needs the owner's current prerequisite decision", asy
       businessProjects: { hasaki: { repo } },
     }),
   );
-  const current = { ...item, id, rootId: id, title: "前端：头像购买" };
+  const current = { ...item, id, rootId: id, title: "前端：头像购买", description: "负责人分工：前端" };
   writeFileSync(itemPath, JSON.stringify(current));
   const work = [
     {

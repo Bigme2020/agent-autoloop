@@ -62,6 +62,7 @@ test("all confirmed targets validate together and B only gets the chosen project
     evidence: ["frontend"],
     projects: workProjects(projects),
     snapshot: "current",
+    pending: "真机验证",
     reference: "item",
     generation: undefined,
     answers: [],
@@ -89,7 +90,7 @@ test("all confirmed targets validate together and B only gets the chosen project
   );
   const agreement = {
     title: "confirmed",
-    text: `范围：${proposal.scope}\n验收项：${proposal.acceptance}\n待验项：${proposal.followup}`,
+    text: `范围：${proposal.scope}\n验收项：${proposal.acceptance}\n待验项：真机验证；${proposal.followup}`,
     workPlan: proposal.plan,
   };
   const first = assignment.projectWorkAgreement(agreement, "first");
@@ -100,6 +101,7 @@ test("all confirmed targets validate together and B only gets the chosen project
   );
   assert.deepEqual(first.workPlan.waiting, []);
   assert.match(first.text, /shows previews/);
+  assert.match(first.text, /真机验证/);
   assert.doesNotMatch(first.text, /purchase|integration/);
   assert.deepEqual(
     second.workPlan.ready.map(({ scope }) => scope),
@@ -110,6 +112,7 @@ test("all confirmed targets validate together and B only gets the chosen project
     ["backend integration"],
   );
   assert.match(second.text, /opens purchase/);
+  assert.match(second.text, /真机验证/);
   assert.doesNotMatch(second.text, /previews|completed purchase/);
   assert.equal(agreement.workPlan.ready.length, 2, "the saved agreement still records the entire scope");
 });

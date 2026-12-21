@@ -25,17 +25,17 @@ test("the frontend policy only applies to an explicit current-item frontend assi
   );
 });
 
-test("role evidence comes from a role label on the assigned work item", () => {
-  assert.deepEqual(explicitAvatarMarketRoles({ title: "头像购买前端", description: "需要后端补 API" }), []);
-  assert.deepEqual(explicitAvatarMarketRoles({ title: "前端：头像购买", description: "需要后端补 API" }), [
-    { role: "frontend", evidence: "前端：头像购买" },
+test("role evidence must explicitly assign responsibility to the current owner", () => {
+  assert.deepEqual(explicitAvatarMarketRoles({ title: "前端：核对后端接口", description: "需要后端补 API" }), []);
+  assert.deepEqual(explicitAvatarMarketRoles({ title: "前端：me" }, "me"), [
+    { role: "frontend", evidence: "前端：me" },
   ]);
-  assert.deepEqual(explicitAvatarMarketRoles({ title: "头像购买", description: "分工：后端\n前端等接口联调" }), [
-    { role: "backend", evidence: "分工：后端" },
+  assert.deepEqual(explicitAvatarMarketRoles({ title: "前端：someone-else" }, "me"), []);
+  assert.deepEqual(explicitAvatarMarketRoles({ title: "头像购买", description: "负责人分工：前端" }), [
+    { role: "frontend", evidence: "负责人分工：前端" },
   ]);
-  assert.deepEqual(explicitAvatarMarketRoles({ title: "【后端】购买", description: "角色：前端" }), [
-    { role: "backend", evidence: "【后端】购买" },
-    { role: "frontend", evidence: "角色：前端" },
+  assert.deepEqual(explicitAvatarMarketRoles({ title: "头像购买", description: "负责人负责：后端" }), [
+    { role: "backend", evidence: "负责人负责：后端" },
   ]);
 });
 
