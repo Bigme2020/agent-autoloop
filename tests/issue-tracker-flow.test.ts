@@ -1,3 +1,4 @@
+// Failure mode: partially blocked work hides dependencies or offers the wrong scope for confirmation.
 // Failure mode: opt-in analysis creates or fetches a development worktree before A starts.
 // Failure modes: a production screenshot question never reaches its original interactive development terminal, or a losing terminal answer repeats a card-first approval.
 // Failure mode: an old agreement answered during replacement publication starts development after the new agreement is published.
@@ -3012,6 +3013,82 @@ test("assignment mode asks the owner to clarify an absent role and continues the
     .map((line) => JSON.parse(line).phase);
   assert.deepEqual(phases, ["alignment", "alignment"]);
   assert.doesNotMatch(git("worktree", "list", "--porcelain"), /ABC-ROLE/);
+});
+
+test("assignment card separates ready work from waiting dependencies", async (t) => {
+  const originalConfig = readFileSync(configPath, "utf8");
+  const id = "ABC-PARTIAL";
+  const analysisCwd = join(home, "analysis-partial");
+  mkdirSync(analysisCwd);
+  writeFileSync(
+    configPath,
+    JSON.stringify({
+      ...JSON.parse(originalConfig),
+      analysisCwd,
+      workAssignmentPolicy: "avatar-market-frontend",
+      businessProjects: { hasaki: { repo } },
+    }),
+  );
+  writeFileSync(itemPath, JSON.stringify({ ...item, id, rootId: id, title: "前端：头像购买" }));
+  writeFileSync(
+    alignmentOutput,
+    `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({
+      ask: [
+        {
+          key: "issue-confirm",
+          title: "确认需求",
+          text: "范围：头像购买\n验收项：显示头像\n待验项：联调",
+          options: ["确认整份约定", "继续讨论"],
+          work: [
+            { project: "hasaki", scope: "头像预览", dependencies: [] },
+            {
+              project: "hasaki",
+              scope: "购买联调",
+              dependencies: [
+                {
+                  project: "backend",
+                  missing: "购买接口",
+                  reason: "没有接口无法购买",
+                  condition: "接口可用",
+                  ready: false,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    })}\n\`\`\``,
+  );
+  t.after(() => {
+    writeFileSync(configPath, originalConfig);
+    writeFileSync(itemPath, JSON.stringify(item));
+    rmSync(alignmentOutput, { force: true });
+  });
+  await source.event({
+    id: "assigned-partial",
+    type: "issue.ready",
+    subject: id,
+    summary: "ready",
+    detail: JSON.stringify({ id, excluded: [], unassigned: [] }),
+  });
+  await drain();
+  const card = (await owner.state()).cards.find((entry: { title: string }) => entry.title === "确认需求");
+  assert.ok(card);
+  assert.match(card.text, /头像预览/);
+  assert.match(card.text, /购买联调/);
+  assert.match(card.text, /购买接口/);
+  assert.match(card.text, /没有接口无法购买/);
+  assert.match(card.text, /接口可用/);
+  await owner.answer(card.id, { choice: 1 });
+  await drain();
+  const confirmation = (await owner.state()).cards.find(
+    (entry: { title: string; id: number }) => entry.title === "确认需求" && entry.id !== card.id,
+  );
+  assert.ok(confirmation);
+  assert.match(confirmation.text, /前端分工依据/);
+  assert.match(confirmation.text, /可先做：hasaki · 头像预览/);
+  assert.match(confirmation.text, /联调及开工条件.*购买接口/);
+  assert.doesNotMatch(git("worktree", "list", "--porcelain"), /ABC-PARTIAL/);
 });
 
 test("automatic alignment requires the launcher", () => {
