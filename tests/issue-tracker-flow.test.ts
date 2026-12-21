@@ -3203,13 +3203,17 @@ test("assignment card separates ready work and launches only the confirmed proje
   assert.equal(reopened.status, 0, reopened.stderr);
 });
 
-test("one confirmation starts a separate development round for each ready project", (t) => multiProjectFlow(t, false));
+test("one confirmation starts a separate development round for each ready project", (t) =>
+  multiProjectFlow(t, "start"));
 test("loss of eligibility stops a timer-driven project and fences the queued sibling", (t) =>
-  multiProjectFlow(t, true));
+  multiProjectFlow(t, "stop"));
+test("retrying a project commit preserves a coalesced sibling from the same confirmation card", (t) =>
+  multiProjectFlow(t, "retry"));
 
-async function multiProjectFlow(t: TestContext, stopBeforeLaunch: boolean) {
+async function multiProjectFlow(t: TestContext, scenario: "start" | "stop" | "retry") {
   const originalConfig = readFileSync(configPath, "utf8");
-  const id = stopBeforeLaunch ? "ABC-MULTI-STOP" : "ABC-MULTI";
+  const stopBeforeLaunch = scenario === "stop";
+  const id = `ABC-MULTI-${scenario.toUpperCase()}`;
   const analysisCwd = join(home, `analysis-${id}`);
   const first = join(home, `multi-first-${id}`);
   const second = join(home, `multi-second-${id}`);
@@ -3342,14 +3346,14 @@ async function multiProjectFlow(t: TestContext, stopBeforeLaunch: boolean) {
   const confirmationRun = hub.claimNext("receiver", "retry-project-confirmation", Date.now() + 1_000);
   assert.ok(confirmationRun);
   const context = join(home, "retry-project-confirmation.json");
-  writeFileSync(context, JSON.stringify(confirmationRun.context));
-  const invoke = () => {
+  const invoke = (job: { context: unknown; run: number }) => {
+    writeFileSync(context, JSON.stringify(job.context));
     const result = spawnSync(
       process.execPath,
       [join(dirname(fileURLToPath(import.meta.url)), "../examples/recipes/issue-tracker/receive-run.ts")],
       {
         cwd: repo,
-        env: { ...process.env, AGENT_AUTOLOOP_CONTEXT: context, AGENT_AUTOLOOP_RUN: String(confirmationRun.run) },
+        env: { ...process.env, AGENT_AUTOLOOP_CONTEXT: context, AGENT_AUTOLOOP_RUN: String(job.run) },
         encoding: "utf8",
       },
     );
@@ -3357,12 +3361,34 @@ async function multiProjectFlow(t: TestContext, stopBeforeLaunch: boolean) {
     return result.stdout;
   };
   try {
-    const firstReceipt = invoke();
-    const replay = invoke();
+    const firstReceipt = invoke(confirmationRun);
+    const replay = invoke(confirmationRun);
     assert.equal(replay, firstReceipt, "confirmation replay must return both saved project timers");
     const { result } = resultFrom(readMessage(replay), {});
     assert.equal(result.later?.length, 2);
     hub.finish(confirmationRun.run, confirmationRun.token, result, Date.now());
+    if (scenario === "retry") {
+      writeFileSync(developmentOutput, "完成开发");
+      writeFileSync(developmentEdit, "verified edit");
+      const now = Date.now() + 1_000;
+      hub.tick(now);
+      const work = hub.claimNext("receiver", "retry-coalesced-projects", now);
+      assert.ok(work);
+      assert.equal(work.context.timers.length, 2);
+      const before = resultFrom(readMessage(invoke(work)), {});
+      assert.equal(before.result.outcome, "done");
+      assert.equal(before.result.later?.length, 1, JSON.stringify(before));
+      const after = resultFrom(readMessage(invoke(work)), {});
+      assert.deepEqual(
+        after.result.later?.map(({ key }) => key),
+        before.result.later?.map(({ key }) => key),
+      );
+      hub.finish(work.run, work.token, after.result, Date.now());
+      await drain(() => [first, second].every((path) => worktrees(path).includes(`worktree-${id}-work`)));
+      const resumed = readFileSync(multiProjectLog, "utf8").trim().split("\n");
+      assert.equal(resumed.length, 2, "each project must run exactly once");
+      return;
+    }
   } finally {
     rmSync(context, { force: true });
   }
