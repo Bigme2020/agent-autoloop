@@ -265,7 +265,7 @@ export function developmentEntry(
   cwd: string,
   session: string,
   openCommand: string,
-): Entry {
+): Entry & { openCommand: string } {
   const hash = createHash("sha256").update(itemId).digest("hex");
   const path = join(stateDir, `${hash}.development.json`);
   const call = (...args: string[]) => {
@@ -351,7 +351,7 @@ export function developmentEntry(
           throw new Error(`Development surface creation pending: ${pendingPath}`);
         rmSync(pendingPath);
       }
-      return { window: saved.window, workspace: saved.workspace, surface: saved.surface, session };
+      return { window: saved.window, workspace: saved.workspace, surface: saved.surface, session, openCommand };
     }
   }
   if (existsSync(pendingPath)) {

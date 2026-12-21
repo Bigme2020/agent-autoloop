@@ -1,3 +1,4 @@
+// Failure mode: reusing B drops the protected reopen command from the entry recorded for manual continuation.
 // Failure modes: cmux creates a workspace but acknowledges it in plain text, retry steals focus or duplicates entries, reopening loses its Pi session, a naturally exited B leaves a stale surface, an uncertain B creation is duplicated, or browser tabs and legacy markers block safe recovery.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -40,7 +41,7 @@ fs.writeFileSync(p,JSON.stringify(s)); console.log(JSON.stringify(out));`,
     writeFileSync(state, JSON.stringify(added));
     const recovered = open();
     assert.equal(recovered.surface, "b");
-    assert.equal(open().surface, "b");
+    assert.deepEqual(open(), recovered);
     assert.equal(
       JSON.parse(readFileSync(state, "utf8")).calls.filter((a: string[]) => a.includes("new-surface")).length,
       1,

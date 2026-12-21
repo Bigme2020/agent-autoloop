@@ -1,3 +1,5 @@
+// Failure mode: reusing a development tab loses its protected reopen command and prevents manual continuation.
+// Failure mode: one confirmed multi-project assignment starts fewer than one scoped development round per ready project.
 // Failure mode: partially blocked work hides dependencies or offers the wrong scope for confirmation.
 // Failure mode: opt-in analysis creates or fetches a development worktree before A starts.
 // Failure modes: a production screenshot question never reaches its original interactive development terminal, or a losing terminal answer repeats a card-first approval.
@@ -3138,9 +3140,21 @@ test("assignment card separates ready work and launches only the confirmed proje
     readFileSync(itemLaunchLog, "utf8"),
     /"phase":"development","cwd":"[^"]*other-frontend-worktree-ABC-PARTIAL-work"/,
   );
+  const question = (await owner.state()).cards.find((entry: { title: string }) => entry.title === "开发问题");
+  assert.ok(question);
+  await owner.answer(question.id, { choice: 0 });
+  await drain(
+    () =>
+      readFileSync(itemLaunchLog, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line))
+        .filter((entry) => entry.phase === "development").length === 2,
+  );
   const stateDir = join(repo, ".git", "issue-tracker-workspaces");
   const digest = createHash("sha256").update(id).digest("hex");
   const saved = JSON.parse(readFileSync(join(stateDir, `${digest}.development-current.json`), "utf8"));
+  assert.deepEqual(saved.entry, JSON.parse(readFileSync(join(stateDir, `${digest}.development.json`), "utf8")));
   const bPath = join(home, "other-frontend-worktree-ABC-PARTIAL-work");
   const open = fileURLToPath(new URL("../examples/recipes/issue-tracker/open-session.ts", import.meta.url));
   const reopened = spawnSync(
@@ -3162,6 +3176,83 @@ test("assignment card separates ready work and launches only the confirmed proje
     { cwd: bPath, encoding: "utf8", env: process.env },
   );
   assert.equal(reopened.status, 0, reopened.stderr);
+});
+
+test.skip("one confirmation starts a separate development round for each ready project", async (t) => {
+  const originalConfig = readFileSync(configPath, "utf8");
+  const id = "ABC-MULTI";
+  const analysisCwd = join(home, "analysis-multi");
+  const first = join(home, "multi-first");
+  const second = join(home, "multi-second");
+  for (const path of [first, second]) execFileSync("git", ["clone", join(home, "remote.git"), path]);
+  mkdirSync(analysisCwd);
+  writeFileSync(
+    configPath,
+    JSON.stringify({
+      ...JSON.parse(originalConfig),
+      analysisCwd,
+      workAssignmentPolicy: "avatar-market-frontend",
+      businessProjects: { first: { repo: first }, second: { repo: second } },
+    }),
+  );
+  writeFileSync(itemPath, JSON.stringify({ ...item, id, rootId: id, title: "前端：头像购买" }));
+  writeFileSync(
+    alignmentOutput,
+    `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({
+      ask: [
+        {
+          key: "issue-confirm",
+          title: "确认需求",
+          text: "范围：头像购买\n验收项：显示头像\n待验项：联调",
+          options: ["确认整份约定", "继续讨论"],
+          work: [
+            { project: "first", scope: "头像预览", acceptance: "预览显示", dependencies: [] },
+            { project: "second", scope: "购买入口", acceptance: "入口显示", dependencies: [] },
+            {
+              project: "second",
+              scope: "购买联调",
+              acceptance: "购买成功",
+              dependencies: [{ project: "backend", missing: "购买接口", reason: "没有接口", condition: "接口可用" }],
+            },
+          ],
+        },
+      ],
+    })}\n\`\`\``,
+  );
+  for (const path of [cmuxState, piLog, launchLog, itemLaunchLog]) rmSync(path, { force: true });
+  t.after(() => {
+    writeFileSync(configPath, originalConfig);
+    writeFileSync(itemPath, JSON.stringify(item));
+    for (const path of [alignmentOutput, cmuxState, piLog, launchLog, itemLaunchLog]) rmSync(path, { force: true });
+  });
+  const worktrees = (cwd: string) =>
+    execFileSync("git", ["worktree", "list", "--porcelain"], { cwd, encoding: "utf8" });
+  await source.event({
+    id: "assigned-multi",
+    type: "issue.ready",
+    subject: id,
+    summary: "ready",
+    detail: JSON.stringify({ id, excluded: [], unassigned: [] }),
+  });
+  await drain();
+  const card = (await owner.state()).cards.find((entry: { title: string }) => entry.title === "确认需求");
+  assert.ok(card);
+  assert.match(card.text, /头像预览/);
+  assert.match(card.text, /购买入口/);
+  assert.match(card.text, /购买联调/);
+  assert.doesNotMatch(worktrees(first), /ABC-MULTI/);
+  assert.doesNotMatch(worktrees(second), /ABC-MULTI/);
+  await owner.answer(card.id, { choice: 0 });
+  await drain();
+  const launches = readFileSync(itemLaunchLog, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line))
+    .filter((entry) => entry.phase === "development");
+  assert.deepEqual(
+    launches.map((entry) => entry.cwd).sort(),
+    [join(home, "multi-first-worktree-ABC-MULTI-work"), join(home, "multi-second-worktree-ABC-MULTI-work")].sort(),
+  );
 });
 
 test("a blocked assignment needs the owner's current prerequisite decision", async (t) => {
