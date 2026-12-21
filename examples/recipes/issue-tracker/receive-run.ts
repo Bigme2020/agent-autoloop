@@ -2074,7 +2074,10 @@ receiver: try {
     if (config.analysisCwd !== undefined && route && route.kind !== "design" && !invalidDisplays.size) {
       if (!assignmentEnabled || workRole?.kind !== "frontend" || !authenticatedAgreement || !routeAgreement?.workPlan)
         throw new Error("Development is unavailable for analysis-only assignments");
-      if (routeAgreement.materialSnapshot !== materialSnapshot || previousMaterialConflicts.size > 0)
+      if (
+        (currentAgreement !== route.hash && routeAgreement.materialSnapshot !== materialSnapshot) ||
+        previousMaterialConflicts.size > 0
+      )
         throw new Error("Development agreement is no longer current");
       if (route.binding?.mode === "frontend") verifyDesign(config, itemId, route.binding.design);
       if (

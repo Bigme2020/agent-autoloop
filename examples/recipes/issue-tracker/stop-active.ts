@@ -25,6 +25,7 @@ import {
 } from "./stop-fence.ts";
 import { resumeEventId, resumeGeneration, resumeSubject, stoppedResume, validChallenge } from "./stopped-resume.ts";
 import { lockStopNotification } from "./stop-notification.ts";
+import { resumeDispatch } from "./resume.ts";
 import {
   availabilityOptions,
   availabilityTitle,
@@ -134,7 +135,34 @@ function projectAnswerItem(stateDirectory: string, answer: Record<string, unknow
     // Missing or unreadable receiver state does not prove the identity of this claim.
   }
 }
-function projectEventItem(stateDirectory: string, rule: string, event: Record<string, unknown>, facts: Fact[]) {
+function readyItem(event: Record<string, unknown>) {
+  if (event.source !== "issue-tracker" || event.type !== "issue.ready" || typeof event.detail !== "string") return;
+  try {
+    const detail = object(JSON.parse(event.detail));
+    if (
+      typeof detail?.id === "string" &&
+      detail.id &&
+      Array.isArray(detail.excluded) &&
+      detail.excluded.every((id: unknown) => typeof id === "string") &&
+      Array.isArray(detail.unassigned) &&
+      detail.unassigned.every((id: unknown) => typeof id === "string")
+    )
+      return detail.id;
+  } catch {
+    return;
+  }
+}
+
+function claimEventItem(
+  stateDirectory: string,
+  rule: string,
+  event: Record<string, unknown>,
+  facts: Fact[],
+): { id: string; project?: true } | undefined {
+  if (event.type === "issue.ready") {
+    const id = readyItem(event);
+    return id ? { id } : undefined;
+  }
   if (typeof event.key !== "string") return;
   const latest = (table: string, key: string) =>
     object(
@@ -154,7 +182,16 @@ function projectEventItem(stateDirectory: string, rule: string, event: Record<st
     )
       return;
     try {
-      return projectAnswerItem(stateDirectory, { ...card, options: JSON.parse(card.options) });
+      const id = projectAnswerItem(stateDirectory, { ...card, options: JSON.parse(card.options) });
+      if (id) return { id, project: true };
+      const reference = typeof card.about === "string" && ordinaryAbout.exec(card.about)?.[1];
+      if (!reference) return;
+      const saved = resumeDispatch<Parameters<typeof resumeDispatch>[0]>(
+        { events: [], answers: [{ about: reference }] },
+        join(stateDirectory, "dispatches"),
+      );
+      const item = readyItem(saved.context.events[0]);
+      if (item) return { id: item };
     } catch {
       return;
     }
@@ -180,13 +217,17 @@ function projectEventItem(stateDirectory: string, rule: string, event: Record<st
       JSON.parse(readFileSync(join(stateDirectory, "pending-dispatches", `${pendingKey}.json`), "utf8")),
     );
     const answer = object(pending?.answer);
-    if (answer && typeof pending?.reference === "string")
-      return projectAnswerItem(stateDirectory, answer, pending.reference);
+    if (answer && typeof pending?.reference === "string") {
+      const id = projectAnswerItem(stateDirectory, answer, pending.reference);
+      if (id) return { id, project: true };
+    }
   } catch {
     // Missing or unreadable receiver state does not prove the identity of this claim.
   }
 }
+const ordinaryAbout = /^(issue-tracker-dispatch:[a-f0-9]{64})\n核对资料后继续需求对齐。$/;
 const projectWake = (type: unknown) => type === "timer.due" || type === "card.answered";
+const claimWake = (type: unknown) => projectWake(type) || type === "issue.ready";
 
 function runEventBinding(
   run: { id: number; events?: RunEvent[] },
@@ -241,29 +282,19 @@ function runEventBinding(
       : [];
   });
   if (resumes.length) return resumes.length === 1 ? resumes[0] : null;
-  if (timerBinding && members.length && members.every((event) => projectWake(event?.type))) {
+  if (
+    timerBinding &&
+    members.some((event) => projectWake(event?.type)) &&
+    members.every((event) => claimWake(event?.type))
+  ) {
     const items = members.map(
-      (event) => event && projectEventItem(timerBinding.stateDirectory, timerBinding.rule, event, facts),
+      (event) => event && claimEventItem(timerBinding.stateDirectory, timerBinding.rule, event, facts),
     );
-    const id = items[0];
-    return id && items.every((item) => item === id) ? { id } : null;
+    const id = items.find((item) => item?.project)?.id;
+    return id && items.every((item) => item?.id === id) ? { id } : null;
   }
-  const event = members.length === 1 ? members[0] : undefined;
-  if (event?.source !== "issue-tracker" || event.type !== "issue.ready") return null;
-  try {
-    const detail = object(JSON.parse(String(event.detail)));
-    if (!detail || typeof detail.id !== "string" || !detail.id) return null;
-    if (
-      !Array.isArray(detail.excluded) ||
-      !detail.excluded.every((id) => typeof id === "string") ||
-      !Array.isArray(detail.unassigned) ||
-      !detail.unassigned.every((id) => typeof id === "string")
-    )
-      return null;
-    return { id: detail.id };
-  } catch {
-    return null;
-  }
+  const id = members.length === 1 && members[0] && readyItem(members[0]);
+  return id ? { id } : null;
 }
 function cancelCondition(value: unknown): CancelCondition | null {
   const condition = object(value);
@@ -561,7 +592,8 @@ export async function stopActiveRuns(
       run.events.length === 1
         ? trackerEvent(run.events[0])
         : run.events.some((event) => event.source === "issue-tracker" && event.type === "issue.resume");
-    const canBeProjectTimer = run.events.length > 0 && run.events.every((event) => projectWake(event.type));
+    const canBeProjectTimer =
+      run.events.some((event) => projectWake(event.type)) && run.events.every((event) => claimWake(event.type));
     if (!relevant && !canBeProjectTimer && run.events.length < 20) continue;
     const condition = cancelCondition(run.cancelCondition);
     if (!condition) {

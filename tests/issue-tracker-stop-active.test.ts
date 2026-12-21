@@ -202,14 +202,25 @@ test("a timer driving confirmed development is stopped by its protected project 
   assert.deepEqual(calls, [`cancel:${run.id}`, `notice:${item.id}:${item.title}`]);
 });
 
-for (const wakeKind of ["card", "continuation", "continuation-only"] as const) {
+for (const wakeKind of ["card", "continuation", "continuation-only", "dispatch", "ordinary"] as const) {
   test(`an authenticated sibling ${wakeKind} can stop project work`, async (t) => {
     const directory = mkdtempSync(join(tmpdir(), "issue-stop-mixed-project-"));
     t.after(() => rmSync(directory, { recursive: true, force: true }));
     const { dependencies, calls } = deps(directory, async () => ({ ...item, status: "CANCELLED" }));
     const token = "a".repeat(64);
     const cardToken = "d".repeat(64);
-    const reference = `issue-tracker-dispatch:${"b".repeat(64)}`;
+    const dispatchDir = join(directory, "dispatches");
+    mkdirSync(dispatchDir);
+    const ready = { source: "issue-tracker", type: "issue.ready", id: "new-dispatch" };
+    const detail = (id: string) => JSON.stringify({ id, excluded: [], unassigned: [] });
+    const remember = (id: string) => {
+      const text = JSON.stringify({ ...ready, detail: detail(id) });
+      const key = createHash("sha256").update(text).digest("hex");
+      writeFileSync(join(dispatchDir, `${key}.json`), text);
+      return `issue-tracker-dispatch:${key}`;
+    };
+    const reference = remember(item.id);
+    let extraItem = item.id;
     const wake = `issue-pending:${token}`;
     const pending = join(directory, "pending-dispatches");
     const routes = join(directory, "agreement-routes");
@@ -227,19 +238,52 @@ for (const wakeKind of ["card", "continuation", "continuation-only"] as const) {
     );
     const due = { source: "issue-tracker", type: "timer.due" };
     const answered = { source: "issue-tracker", type: "card.answered" };
+    const extraEvent = wakeKind === "dispatch" ? ready : wakeKind === "ordinary" ? answered : due;
     const condition = {
       issued: run.cancelCondition.issued,
       events: wakeKind === "continuation-only" ? [79] : [78, 79],
     };
     dependencies.state = async () => ({
       runs: [
-        { ...run, events: wakeKind === "continuation-only" ? [answered] : [answered, due], cancelCondition: condition },
+        {
+          ...run,
+          events: wakeKind === "continuation-only" ? [answered] : [answered, extraEvent],
+          cancelCondition: condition,
+        },
       ],
     });
     dependencies.why = async () => [
       {
         changes: [
-          { table: "events", key: "78", row: { ...due, id: 78, key: "timer:12", subject: "preview" } },
+          {
+            table: "events",
+            key: "78",
+            row: {
+              ...extraEvent,
+              id: 78,
+              subject: "preview",
+              key: wakeKind === "dispatch" ? ready.id : wakeKind === "ordinary" ? "card:4" : "timer:12",
+              ...(wakeKind === "dispatch" ? { detail: detail(extraItem) } : {}),
+            },
+          },
+          ...(wakeKind === "ordinary"
+            ? [
+                {
+                  table: "cards",
+                  key: "4",
+                  row: {
+                    id: 4,
+                    rule: run.rule,
+                    lane: "preview",
+                    answer_event: 78,
+                    title: "普通问题",
+                    choice: 0,
+                    options: '["继续"]',
+                    about: `${remember(extraItem)}\n核对资料后继续需求对齐。`,
+                  },
+                },
+              ]
+            : []),
           {
             table: "timers",
             key: "12",
@@ -291,6 +335,12 @@ for (const wakeKind of ["card", "continuation", "continuation-only"] as const) {
       assert.deepEqual(calls, []);
     }
     writeFileSync(routePath, JSON.stringify({ ...route, kind: "development", project: "two" }));
+    if (wakeKind === "dispatch" || wakeKind === "ordinary") {
+      extraItem = "another";
+      await stopActiveRuns(dependencies);
+      assert.deepEqual(calls, [], "a different item in the claim must never be cancelled");
+      extraItem = item.id;
+    }
     assert.deepEqual(await stopActiveRuns(dependencies), { stopped: [item.id], paused: [] });
     assert.deepEqual(calls, [`cancel:${run.id}`, `notice:${item.id}:${item.title}`]);
   });

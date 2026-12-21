@@ -129,7 +129,6 @@ try {
   let alignmentCwd: string | undefined;
   let projectRepo: string | undefined;
   let projectAgreement: unknown;
-  let expectedSnapshot: string | undefined;
   if (phase !== undefined) {
     if (
       phase !== "development" ||
@@ -189,7 +188,6 @@ try {
         throw new Error("Development state does not match the assigned work item");
       projectRepo = confirmedWorkProject(config.businessProjects, agreement.workPlan, config, route.project);
       if (route.project !== undefined) projectAgreement = projectWorkAgreement(agreement, route.project);
-      expectedSnapshot = agreement.materialSnapshot;
     }
     alignmentCwd = alignment.path;
     previousMaterials = route.materials;
@@ -296,9 +294,7 @@ try {
     const context = JSON.parse(readFileSync(materialPath, "utf8"));
     const changed =
       agreementPath &&
-      ((expectedSnapshot !== undefined &&
-        createHash("sha256").update(JSON.stringify(result.materials)).digest("hex") !== expectedSnapshot) ||
-        includedChildUnavailable(result.materials, agreementText) ||
+      (includedChildUnavailable(result.materials, agreementText) ||
         unresolvedScopeExpansion(result.scopeExpansion, agreementText) ||
         !previousMaterials ||
         materialsChanged(previousMaterials, result.materials, agreementText) ||

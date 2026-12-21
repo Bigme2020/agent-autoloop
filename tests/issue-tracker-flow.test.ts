@@ -3213,7 +3213,22 @@ test("retrying a project commit preserves a coalesced sibling from the same conf
 async function multiProjectFlow(t: TestContext, scenario: "start" | "stop" | "retry") {
   const originalConfig = readFileSync(configPath, "utf8");
   const stopBeforeLaunch = scenario === "stop";
-  const id = `ABC-MULTI-${scenario.toUpperCase()}`;
+  const id = scenario === "start" ? "ABC-MULTI" : `ABC-MULTI-${scenario.toUpperCase()}`;
+  const originalPi = readFileSync(pi, "utf8");
+  const assignedItem = {
+    ...item,
+    id,
+    rootId: id,
+    title: "前端：头像购买",
+    description: "负责人分工：前端\n\n#  Preview",
+  };
+  writeFileSync(
+    pi,
+    originalPi.replace(
+      "input.tracker.item.description!=='负责人分工：前端'",
+      "!input.tracker.item.description.startsWith('负责人分工：前端')",
+    ),
+  );
   const analysisCwd = join(home, `analysis-${id}`);
   const first = join(home, `multi-first-${id}`);
   const second = join(home, `multi-second-${id}`);
@@ -3229,10 +3244,7 @@ async function multiProjectFlow(t: TestContext, scenario: "start" | "stop" | "re
       businessProjects: { first: { repo: first }, second: { repo: second } },
     }),
   );
-  writeFileSync(
-    itemPath,
-    JSON.stringify({ ...item, id, rootId: id, title: "前端：头像购买", description: "负责人分工：前端" }),
-  );
+  writeFileSync(itemPath, JSON.stringify(assignedItem));
   writeFileSync(
     alignmentOutput,
     `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({
@@ -3261,6 +3273,7 @@ async function multiProjectFlow(t: TestContext, scenario: "start" | "stop" | "re
   for (const path of [cmuxState, piLog, launchLog, itemLaunchLog, multiProjectLog]) rmSync(path, { force: true });
   writeFileSync(`${cmuxState}.multi-development`, "");
   t.after(() => {
+    writeFileSync(pi, originalPi);
     writeFileSync(configPath, originalConfig);
     writeFileSync(itemPath, JSON.stringify(item));
     for (const path of [
@@ -3468,6 +3481,10 @@ async function multiProjectFlow(t: TestContext, scenario: "start" | "stop" | "re
     .sort((first: { id: number }, second: { id: number }) => first.id - second.id);
   assert.equal(questions.length, 2);
   const initial = material()[0];
+  writeFileSync(
+    itemPath,
+    JSON.stringify({ ...assignedItem, description: assignedItem.description.replace("#  Preview", "# Preview") }),
+  );
   await owner.answer(questions[0].id, { choice: 0 });
   await drain(() => material().length >= 3);
   assert.deepEqual(material().at(-1), initial, "answering one B card must resume only that project's session");
