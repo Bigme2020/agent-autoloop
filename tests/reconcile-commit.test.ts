@@ -22,101 +22,100 @@ const script = resolve("examples/recipes/issue-tracker/reconcile-commit.ts");
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 
 // Failure mode: recovery for one project's attempted installation verifies or revokes its sibling's evidence.
-test("project reconciliation selects the saved target repository and its screenshot", () => {
-  const root = mkdtempSync(join(tmpdir(), "reconcile-project-"));
-  const analysis = join(root, "analysis");
-  const repo = join(root, "project");
-  mkdirSync(analysis);
-  mkdirSync(repo);
-  const run = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
-  try {
-    for (const directory of [analysis, repo]) {
-      run(directory, "init", "-q", "-b", "master");
-      run(directory, "config", "user.name", "Test");
-      run(directory, "config", "user.email", "test@example.com");
-      writeFileSync(join(directory, "file"), "base");
-      run(directory, "add", "file");
-      run(directory, "commit", "-qm", "base");
+for (const multiple of [true, false]) {
+  test(`project reconciliation selects the saved ${multiple ? "sibling" : "single alternate"} repository and screenshot`, () => {
+    const root = mkdtempSync(join(tmpdir(), "reconcile-project-"));
+    const analysis = join(root, "analysis");
+    const repo = join(root, "project");
+    mkdirSync(analysis);
+    mkdirSync(repo);
+    const run = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+    try {
+      for (const directory of [analysis, repo]) {
+        run(directory, "init", "-q", "-b", "master");
+        run(directory, "config", "user.name", "Test");
+        run(directory, "config", "user.email", "test@example.com");
+        writeFileSync(join(directory, "file"), "base");
+        run(directory, "add", "file");
+        run(directory, "commit", "-qm", "base");
+      }
+      const id = "ITEM";
+      const digest = hash(id);
+      const state = join(analysis, ".git", "issue-tracker-workspaces");
+      const projectState = join(repo, ".git", "issue-tracker-workspaces");
+      const suffix = "ITEM-work";
+      const worktree = join(dirname(repo), `${basename(repo)}-worktree-${suffix}`);
+      const ref = `refs/heads/feature/jy/${suffix}`;
+      run(repo, "worktree", "add", "-qb", ref.slice("refs/heads/".length), worktree);
+      const head = run(worktree, "rev-parse", "HEAD");
+      writeFileSync(join(worktree, "file"), "change");
+      run(worktree, "add", "file");
+      const tree = run(worktree, "write-tree");
+      const receipt = "completed";
+      const commit = run(
+        worktree,
+        "commit-tree",
+        tree,
+        "-p",
+        head,
+        "-m",
+        `Complete ${id}\n\nReceipt-SHA256: ${hash(receipt)}`,
+      );
+      run(worktree, "update-ref", ref, commit, head);
+      run(worktree, "update-ref", ref, head, commit);
+      run(worktree, "read-tree", head);
+      mkdirSync(join(state, "agreements"), { recursive: true });
+      mkdirSync(join(state, "commit-intents"));
+      mkdirSync(projectState, { recursive: true });
+      writeFileSync(join(projectState, `${digest}.json`), JSON.stringify({ id, key: "ITEM", slug: "work" }));
+      writeFileSync(join(projectState, `owner-${hash(suffix)}`), digest);
+      const agreement = {
+        workPlan: {
+          targets: [["first", repo], ...(multiple ? [["second", analysis]] : [])],
+        },
+      };
+      const agreementHash = hash(JSON.stringify(agreement));
+      writeFileSync(join(state, "agreements", `${digest}.${agreementHash}.json`), JSON.stringify(agreement));
+      writeFileSync(join(state, `${digest}.agreement-current.json`), agreementHash);
+      writeFileSync(join(state, `${digest}.alignment.json`), JSON.stringify({ path: analysis }));
+      const screenshot = { approval: "first" };
+      const projectDigest = multiple ? hash(JSON.stringify([id, "first"])) : digest;
+      const approval = join(state, `${projectDigest}.screenshot-current.json`);
+      const siblingApproval = join(state, `${hash(JSON.stringify([id, "second"]))}.screenshot-current.json`);
+      writeFileSync(approval, JSON.stringify(screenshot));
+      writeFileSync(siblingApproval, "sibling");
+      const key = "a".repeat(64);
+      const intent = {
+        itemId: id,
+        ...(multiple ? { project: "first" } : {}),
+        reference: `issue-tracker-dispatch:${"c".repeat(64)}`,
+        answers: [],
+        path: worktree,
+        ref,
+        head,
+        commit,
+        tree,
+        agreement: agreementHash,
+        installState: "attempted",
+        receipt,
+        screenshot,
+      };
+      const intentPath = join(state, "commit-intents", `${key}.json`);
+      writeFileSync(intentPath, JSON.stringify({ ...intent, path: analysis }));
+      const invoke = () => spawnSync(process.execPath, [script, key], { cwd: analysis, encoding: "utf8" });
+      assert.notEqual(invoke().status, 0, "sibling worktree must not be accepted");
+      assert.ok(existsSync(approval));
+      writeFileSync(intentPath, JSON.stringify(intent));
+      const result = invoke();
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(readFileSync(siblingApproval, "utf8"), "sibling");
+      assert.equal(run(worktree, "rev-parse", "HEAD"), head);
+      assert.ok(!existsSync(approval));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
     }
-    const id = "ITEM";
-    const digest = hash(id);
-    const state = join(analysis, ".git", "issue-tracker-workspaces");
-    const projectState = join(repo, ".git", "issue-tracker-workspaces");
-    const suffix = "ITEM-work";
-    const worktree = join(dirname(repo), `${basename(repo)}-worktree-${suffix}`);
-    const ref = `refs/heads/feature/jy/${suffix}`;
-    run(repo, "worktree", "add", "-qb", ref.slice("refs/heads/".length), worktree);
-    const head = run(worktree, "rev-parse", "HEAD");
-    writeFileSync(join(worktree, "file"), "change");
-    run(worktree, "add", "file");
-    const tree = run(worktree, "write-tree");
-    const receipt = "completed";
-    const commit = run(
-      worktree,
-      "commit-tree",
-      tree,
-      "-p",
-      head,
-      "-m",
-      `Complete ${id}\n\nReceipt-SHA256: ${hash(receipt)}`,
-    );
-    run(worktree, "update-ref", ref, commit, head);
-    run(worktree, "update-ref", ref, head, commit);
-    run(worktree, "read-tree", head);
-    mkdirSync(join(state, "agreements"), { recursive: true });
-    mkdirSync(join(state, "commit-intents"));
-    mkdirSync(projectState, { recursive: true });
-    writeFileSync(join(projectState, `${digest}.json`), JSON.stringify({ id, key: "ITEM", slug: "work" }));
-    writeFileSync(join(projectState, `owner-${hash(suffix)}`), digest);
-    const agreement = {
-      workPlan: {
-        targets: [
-          ["first", repo],
-          ["second", analysis],
-        ],
-      },
-    };
-    const agreementHash = hash(JSON.stringify(agreement));
-    writeFileSync(join(state, "agreements", `${digest}.${agreementHash}.json`), JSON.stringify(agreement));
-    writeFileSync(join(state, `${digest}.agreement-current.json`), agreementHash);
-    writeFileSync(join(state, `${digest}.alignment.json`), JSON.stringify({ path: analysis }));
-    const screenshot = { approval: "first" };
-    const projectDigest = hash(JSON.stringify([id, "first"]));
-    const approval = join(state, `${projectDigest}.screenshot-current.json`);
-    const siblingApproval = join(state, `${hash(JSON.stringify([id, "second"]))}.screenshot-current.json`);
-    writeFileSync(approval, JSON.stringify(screenshot));
-    writeFileSync(siblingApproval, "sibling");
-    const key = "a".repeat(64);
-    const intent = {
-      itemId: id,
-      project: "first",
-      reference: `issue-tracker-dispatch:${"c".repeat(64)}`,
-      answers: [],
-      path: worktree,
-      ref,
-      head,
-      commit,
-      tree,
-      agreement: agreementHash,
-      installState: "attempted",
-      receipt,
-      screenshot,
-    };
-    const intentPath = join(state, "commit-intents", `${key}.json`);
-    writeFileSync(intentPath, JSON.stringify({ ...intent, path: analysis }));
-    const invoke = () => spawnSync(process.execPath, [script, key], { cwd: analysis, encoding: "utf8" });
-    assert.notEqual(invoke().status, 0, "sibling worktree must not be accepted");
-    assert.ok(existsSync(approval));
-    writeFileSync(intentPath, JSON.stringify(intent));
-    const result = invoke();
-    assert.equal(result.status, 0, result.stderr);
-    assert.equal(readFileSync(siblingApproval, "utf8"), "sibling");
-    assert.equal(run(worktree, "rev-parse", "HEAD"), head);
-    assert.ok(!existsSync(approval));
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
+  });
+}
 
 test("reconciliation retries revoked approval and preserves repository contents during verification", () => {
   const repo = mkdtempSync(join(tmpdir(), "reconcile-"));

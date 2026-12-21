@@ -3379,6 +3379,12 @@ async function multiProjectFlow(t: TestContext, stopBeforeLaunch: boolean) {
   assert.equal(new Set(development.map(({ entry }) => entry.session)).size, 2);
   assert.equal(new Set(development.map(({ entry }) => entry.surface)).size, 2);
   assert.ok(development.every(({ entry }) => entry.workspace === alignment.entry.workspace));
+  assert.ok(
+    (await owner.state()).runs.some(
+      (run: { events: { type: string }[] }) => run.events.filter(({ type }) => type === "timer.due").length === 2,
+    ),
+    "both project timers must be delivered in the same claim",
+  );
   const material = (): {
     cwd: string;
     session: string;
@@ -3487,6 +3493,7 @@ async function multiProjectFlow(t: TestContext, stopBeforeLaunch: boolean) {
   ];
   const reopenedSibling = spawnSync(process.execPath, siblingCommand, { cwd: secondPath, encoding: "utf8" });
   assert.equal(reopenedSibling.status, 0, reopenedSibling.stderr);
+  writeFileSync(join(home, "lose-progress"), "commit");
   await owner.answer(questions[1].id, { choice: 0 });
   await drain();
   assert.notEqual(
@@ -3495,8 +3502,19 @@ async function multiProjectFlow(t: TestContext, stopBeforeLaunch: boolean) {
     "sibling must still install its own commit",
   );
   const secondCommit = execFileSync("git", ["rev-parse", "HEAD"], { cwd: secondPath, encoding: "utf8" }).trim();
+  const secondRetry = (await owner.state()).cards.find(
+    (entry: { title: string; id: number; state: string }) =>
+      entry.id > retry.id && entry.title === retry.title && entry.state === "open",
+  );
+  assert.ok(secondRetry, "each project needs its own recovery card");
   await owner.answer(retry.id, { choice: 0 });
-  await drain();
+  await owner.answer(secondRetry.id, { choice: 0 });
+  await drain(async () =>
+    (await owner.state()).cards.every(
+      (entry: { id: number; state: string }) =>
+        ![retry.id, secondRetry.id].includes(entry.id) || entry.state === "done",
+    ),
+  );
   assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: secondPath, encoding: "utf8" }).trim(), secondCommit);
   assert.equal(
     material()
@@ -3514,9 +3532,14 @@ async function multiProjectFlow(t: TestContext, stopBeforeLaunch: boolean) {
     .split("\n")
     .map((line) => JSON.parse(line))
     .filter((entry) => entry.data.target.id === id && entry.data.activity.content.startsWith("本地提交："));
-  assert.equal(commits.length, 3);
-  assert.deepEqual(commits[0], commits[2], "lost ACK must retry its original writeback");
+  assert.equal(commits.length, 4);
   assert.equal(new Set(commits.map((entry) => entry.metadata.idempotencyKey)).size, 2);
+  for (const original of commits.slice(0, 2)) {
+    assert.deepEqual(
+      commits.filter((entry) => entry.metadata.idempotencyKey === original.metadata.idempotencyKey),
+      [original, original],
+    );
+  }
 }
 
 test("a blocked assignment needs the owner's current prerequisite decision", async (t) => {

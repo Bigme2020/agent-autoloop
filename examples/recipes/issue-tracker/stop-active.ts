@@ -57,40 +57,21 @@ const object = (value: unknown): Record<string, unknown> | null =>
 function trackerEvent(event: RunEvent): boolean {
   return event.source === "issue-tracker" && ["issue.ready", "issue.resume"].includes(event.type);
 }
-function projectTimerItem(stateDirectory: string, rule: string, event: Record<string, unknown>, facts: Fact[]) {
-  if (event.type !== "timer.due" || typeof event.key !== "string") return;
-  const timerId = /^timer:([1-9][0-9]*)$/.exec(event.key)?.[1];
-  if (!timerId) return;
-  const timer = object(
-    facts.flatMap(({ changes }) => changes).findLast((change) => change.table === "timers" && change.key === timerId)
-      ?.row,
-  );
-  if (
-    !timer ||
-    String(timer.id) !== timerId ||
-    timer.event_id !== event.id ||
-    timer.rule !== rule ||
-    timer.lane !== event.subject ||
-    timer.source !== event.source ||
-    typeof timer.about !== "string"
-  )
-    return;
-  const pendingKey = /^issue-pending:([a-f0-9]{64})$/.exec(timer.about)?.[1];
-  if (!pendingKey) return;
+function projectAnswerItem(stateDirectory: string, answer: Record<string, unknown>, expectedReference?: unknown) {
+  if (typeof answer.about !== "string") return;
+  const match = /^(issue-tracker-dispatch:[a-f0-9]{64})\nissue-route:([a-f0-9]{64})$/.exec(answer.about);
+  if (!match || (expectedReference !== undefined && expectedReference !== match[1])) return;
   try {
-    const pending = object(
-      JSON.parse(readFileSync(join(stateDirectory, "pending-dispatches", `${pendingKey}.json`), "utf8")),
-    );
-    const answer = object(pending?.answer);
-    if (typeof answer?.about !== "string" || answer.choice !== 0) return;
-    const match = /^(issue-tracker-dispatch:[a-f0-9]{64})\nissue-route:([a-f0-9]{64})$/.exec(answer.about);
-    if (!match || pending?.reference !== match[1]) return;
     const route = object(
       JSON.parse(readFileSync(join(stateDirectory, "agreement-routes", `${match[2]}.json`), "utf8")),
     );
     if (
       !route ||
-      route.kind !== "agreement" ||
+      !(
+        (route.kind === "agreement" && answer.choice === 0) ||
+        route.kind === "development" ||
+        (route.kind === "screenshot" && (answer.choice === 0 || answer.choice === 1))
+      ) ||
       route.reference !== match[1] ||
       typeof route.hash !== "string" ||
       !/^[a-f0-9]{64}$/.test(route.hash) ||
@@ -108,6 +89,59 @@ function projectTimerItem(stateDirectory: string, rule: string, event: Record<st
     // Missing or unreadable receiver state does not prove the identity of this claim.
   }
 }
+function projectEventItem(stateDirectory: string, rule: string, event: Record<string, unknown>, facts: Fact[]) {
+  if (typeof event.key !== "string") return;
+  const latest = (table: string, key: string) =>
+    object(
+      facts.flatMap(({ changes }) => changes).findLast((change) => change.table === table && change.key === key)?.row,
+    );
+  if (event.type === "card.answered") {
+    const cardId = /^card:([1-9][0-9]*)(?::[1-9][0-9]*)?$/.exec(event.key)?.[1];
+    if (!cardId) return;
+    const card = latest("cards", cardId);
+    if (
+      !card ||
+      String(card.id) !== cardId ||
+      card.answer_event !== event.id ||
+      card.rule !== rule ||
+      card.lane !== event.subject ||
+      typeof card.options !== "string"
+    )
+      return;
+    try {
+      return projectAnswerItem(stateDirectory, { ...card, options: JSON.parse(card.options) });
+    } catch {
+      return;
+    }
+  }
+  if (event.type !== "timer.due") return;
+  const timerId = /^timer:([1-9][0-9]*)$/.exec(event.key)?.[1];
+  if (!timerId) return;
+  const timer = latest("timers", timerId);
+  if (
+    !timer ||
+    String(timer.id) !== timerId ||
+    timer.event_id !== event.id ||
+    timer.rule !== rule ||
+    timer.lane !== event.subject ||
+    timer.source !== event.source ||
+    typeof timer.about !== "string"
+  )
+    return;
+  const pendingKey = /^issue-pending:([a-f0-9]{64})$/.exec(timer.about)?.[1];
+  if (!pendingKey) return;
+  try {
+    const pending = object(
+      JSON.parse(readFileSync(join(stateDirectory, "pending-dispatches", `${pendingKey}.json`), "utf8")),
+    );
+    const answer = object(pending?.answer);
+    if (answer && typeof pending?.reference === "string")
+      return projectAnswerItem(stateDirectory, answer, pending.reference);
+  } catch {
+    // Missing or unreadable receiver state does not prove the identity of this claim.
+  }
+}
+const projectWake = (type: unknown) => type === "timer.due" || type === "card.answered";
 
 function runEventBinding(
   run: { id: number; events?: RunEvent[] },
@@ -162,9 +196,9 @@ function runEventBinding(
       : [];
   });
   if (resumes.length) return resumes.length === 1 ? resumes[0] : null;
-  if (timerBinding && members.length && members.every((event) => event?.type === "timer.due")) {
+  if (timerBinding && members.length && members.every((event) => projectWake(event?.type))) {
     const items = members.map(
-      (event) => event && projectTimerItem(timerBinding.stateDirectory, timerBinding.rule, event, facts),
+      (event) => event && projectEventItem(timerBinding.stateDirectory, timerBinding.rule, event, facts),
     );
     const id = items[0];
     return id && items.every((item) => item === id) ? { id } : null;
@@ -482,7 +516,7 @@ export async function stopActiveRuns(
       run.events.length === 1
         ? trackerEvent(run.events[0])
         : run.events.some((event) => event.source === "issue-tracker" && event.type === "issue.resume");
-    const canBeProjectTimer = run.events.length > 0 && run.events.every((event) => event.type === "timer.due");
+    const canBeProjectTimer = run.events.length > 0 && run.events.every((event) => projectWake(event.type));
     if (!relevant && !canBeProjectTimer && run.events.length < 20) continue;
     const condition = cancelCondition(run.cancelCondition);
     if (!condition) {

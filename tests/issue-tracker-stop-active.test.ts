@@ -202,6 +202,75 @@ test("a timer driving confirmed development is stopped by its protected project 
   assert.deepEqual(calls, [`cancel:${run.id}`, `notice:${item.id}:${item.title}`]);
 });
 
+test("a project timer coalesced with an authenticated sibling card can be stopped", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "issue-stop-mixed-project-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const { dependencies, calls } = deps(directory, async () => ({ ...item, status: "CANCELLED" }));
+  const token = "a".repeat(64);
+  const cardToken = "d".repeat(64);
+  const reference = `issue-tracker-dispatch:${"b".repeat(64)}`;
+  const wake = `issue-pending:${token}`;
+  const pending = join(directory, "pending-dispatches");
+  const routes = join(directory, "agreement-routes");
+  mkdirSync(pending);
+  mkdirSync(routes);
+  const question = { title: "继续开发", options: ["继续", "稍后"] };
+  const route = { ...question, reference, itemId: item.id, kind: "agreement", project: "one", hash: "c".repeat(64) };
+  writeFileSync(join(routes, `${token}.json`), JSON.stringify(route));
+  writeFileSync(
+    join(pending, `${token}.json`),
+    JSON.stringify({ reference, answer: { ...question, choice: 0, about: `${reference}\nissue-route:${token}` } }),
+  );
+  const due = { source: "issue-tracker", type: "timer.due" };
+  const answered = { source: "issue-tracker", type: "card.answered" };
+  const condition = { issued: run.cancelCondition.issued, events: [78, 79] };
+  dependencies.state = async () => ({ runs: [{ ...run, events: [answered, due], cancelCondition: condition }] });
+  dependencies.why = async () => [
+    {
+      changes: [
+        { table: "events", key: "78", row: { ...due, id: 78, key: "timer:12", subject: "preview" } },
+        {
+          table: "timers",
+          key: "12",
+          row: { id: 12, event_id: 78, rule: run.rule, lane: "preview", source: due.source, key: wake, about: wake },
+        },
+        { table: "events", key: "79", row: { ...answered, id: 79, key: "card:5", subject: "preview" } },
+        {
+          table: "cards",
+          key: "5",
+          row: {
+            ...question,
+            options: JSON.stringify(question.options),
+            id: 5,
+            rule: run.rule,
+            lane: "preview",
+            answer_event: 79,
+            choice: 0,
+            about: `${reference}\nissue-route:${cardToken}`,
+          },
+        },
+        { table: "run_events", key: "41:78", row: { run_id: 41, event_id: 78 } },
+        { table: "run_events", key: "41:79", row: { run_id: 41, event_id: 79 } },
+        { table: "runs", key: "41", row: { id: 41 } },
+      ],
+    },
+  ];
+  dependencies.cancel = async (id, actual) => {
+    assert.deepEqual(actual, condition);
+    assert.ok(existsSync(stopFencePath(directory, item.id)));
+    calls.push(`cancel:${id}`);
+  };
+  writeFileSync(
+    join(routes, `${cardToken}.json`),
+    JSON.stringify({ ...route, kind: "development", project: "two", itemId: "another" }),
+  );
+  await stopActiveRuns(dependencies);
+  assert.deepEqual(calls, []);
+  writeFileSync(join(routes, `${cardToken}.json`), JSON.stringify({ ...route, kind: "development", project: "two" }));
+  assert.deepEqual(await stopActiveRuns(dependencies), { stopped: [item.id], paused: [] });
+  assert.deepEqual(calls, [`cancel:${run.id}`, `notice:${item.id}:${item.title}`]);
+});
+
 test("mid-launch reassignment cancels only the run linked to the current stopped resume event", async () => {
   const dir = mkdtempSync(join(tmpdir(), "issue-stop-resume-"));
   try {

@@ -238,9 +238,15 @@ const pauseStage = (title: unknown) =>
 const availabilityOptions = ["已恢复，继续", "稍后再说"];
 const pausedOptions = ["继续需求对齐", "保持暂停"];
 const developmentPausedOptions = ["继续开发", "保持暂停"];
-const continuationScope = (reference: string, challenge?: string, stage?: "alignment" | "development") =>
+const continuationScope = (
+  reference: string,
+  challenge?: string,
+  stage?: "alignment" | "development",
+  project?: string,
+) =>
   createHash("sha256")
     .update(reference + (challenge ? `:${challenge}` : "") + (stage === "development" ? ":development" : ""))
+    .update(project === undefined ? "" : `\n${JSON.stringify(project)}`)
     .digest("hex");
 class AlignmentPaused extends Error {
   readonly receiptPath?: string;
@@ -253,7 +259,8 @@ class AlignmentPaused extends Error {
   }
   readonly challenge?: string;
 }
-let continuation: { answers: unknown[]; reference: string; stateDir: string; intentKey?: string } | undefined;
+let continuation:
+  { answers: unknown[]; reference: string; stateDir: string; intentKey?: string; project?: string } | undefined;
 let resumeRetry = false;
 const cmux = process.env.ISSUE_TRACKER_CMUX ?? "cmux";
 receiver: try {
@@ -642,7 +649,12 @@ receiver: try {
     if (saved.answer !== undefined) {
       if (typeof saved.answer.about !== "string" || saved.answer.about.split("\n", 1)[0] !== saved.reference)
         throw new Error("Invalid pending answer route");
-      if (!original.answers.some((answer: { card?: number }) => answer.card === saved.answer.card))
+      if (
+        !original.answers.some(
+          (answer: { card?: number; about?: string }) =>
+            answer.card === saved.answer.card && answer.about === saved.answer.about,
+        )
+      )
         original.answers.push(saved.answer);
     } else {
       const restored = resumeDispatch({ ...original, events: [], answers: [{ about: saved.reference }] }, dispatchDir);
@@ -669,6 +681,7 @@ receiver: try {
   let restoredIntentKey: string | undefined;
   let hasContinuation = false;
   let continuationReference: string | undefined;
+  let continuationProject: string | undefined;
   const deferredContinuations = new Set<unknown>();
   let deferred = false;
   let deferredPause: ReturnType<typeof pauseStage>;
@@ -708,7 +721,10 @@ receiver: try {
     const challenge: unknown = saved.pauseChallenge;
     if (challenge !== undefined && (!stage || !validChallenge(challenge)))
       throw new Error("Invalid paused recovery challenge");
-    const indexPath = join(continuationDir, `${continuationScope(match[1], challenge, stage)}.open`);
+    const project: unknown = saved.project;
+    if (project !== undefined && (typeof project !== "string" || !project || project.length > 500))
+      throw new Error("Invalid continuation project");
+    const indexPath = join(continuationDir, `${continuationScope(match[1], challenge, stage, project)}.open`);
     if (existsSync(indexPath) && readFileSync(indexPath, "utf8") === match[2]) rmSync(indexPath);
     if (challenge !== undefined) {
       const dispatch = resumeDispatch<Parameters<typeof resumeDispatch>[0]>(
@@ -726,13 +742,14 @@ receiver: try {
         continue;
       }
     }
-    if (continuationReference && continuationReference !== match[1]) {
+    if (continuationReference && (continuationReference !== match[1] || continuationProject !== project)) {
       const token = createHash("sha256").update(`${turnKey}:continuation:${answer.card}`).digest("hex");
       addPendingTimer(storePending(token, { reference: match[1], answer }));
       deferredContinuations.add(answer);
       continue;
     }
     continuationReference = match[1];
+    continuationProject = project;
     hasContinuation = true;
     if (challenge !== undefined) pauseChallenge = challenge;
     if (answer.choice === 1) {
@@ -965,6 +982,22 @@ receiver: try {
   const recoveredDetail = JSON.parse(recovered.context.events.find(trackerDispatch).detail);
   if (typeof recoveredDetail?.id !== "string" || !recoveredDetail.id) throw new Error("Invalid tracker dispatch");
   stoppedItem = recoveredDetail.id;
+  const selectedProject = recovered.context.answers
+    .map((answer: Parameters<typeof routeFor>[0]) => routeFor(answer, stoppedItem))
+    .find((route: { project?: unknown } | undefined) => typeof route?.project === "string")?.project;
+  if (selectedProject !== undefined && !earlyIntent) {
+    recovered.context.answers = recovered.context.answers.filter(
+      (answer: Parameters<typeof routeFor>[0] & { card?: number }) => {
+        const route = routeFor(answer, stoppedItem);
+        if (route?.project === undefined || route.project === selectedProject) return true;
+        const token = createHash("sha256")
+          .update(JSON.stringify([turnKey, answer.card, answer.about]))
+          .digest("hex");
+        addPendingTimer(storePending(token, { reference: route.reference, answer }));
+        return false;
+      },
+    );
+  }
   stoppedPath = join(stateDir, `${createHash("sha256").update(stoppedItem).digest("hex")}.stopped.json`);
   const indexAttemptsDir = join(stateDir, "index-attempts");
   const indexAttemptPath = join(indexAttemptsDir, `${intentKey}.json`);
@@ -1187,13 +1220,15 @@ receiver: try {
     }
     throw new Error("Work item no longer eligible");
   }
-  const rejectDelivered = () => {
-    const target = recovered.context.answers
+  const projectRoute = () =>
+    recovered.context.answers
       .map((answer: { about?: unknown }) => routeFor(answer, stoppedItem))
       .find(
         (candidate: { project?: unknown; hash?: unknown } | undefined) =>
           typeof candidate?.project === "string" && typeof candidate.hash === "string",
       );
+  const rejectDelivered = () => {
+    const target = projectRoute();
     const blocked = localInstallBlock(
       stateDir,
       stoppedItem,
@@ -1208,7 +1243,7 @@ receiver: try {
     "continuations",
     `item-${createHash("sha256").update(recoveredDetail.id).digest("hex")}`,
   );
-  continuation = { answers: recovered.context.answers, reference, stateDir };
+  continuation = { answers: recovered.context.answers, reference, stateDir, project: projectRoute()?.project };
   for (const { path, pending } of pendingClaims) {
     const temporary = `${path}.${process.pid}.tmp`;
     writeFileSync(temporary, JSON.stringify({ ...pending, claimed: turnKey }), { mode: 0o600 });
@@ -2445,6 +2480,7 @@ receiver: try {
           (answer: { about?: unknown }) => JSON.stringify(routeFor(answer, itemId)) === JSON.stringify(route),
         );
         if (!status || !Number.isSafeInteger(status.card)) throw new Error("Missing confirmed agreement card");
+        const at = new Date().toISOString();
         for (const project of siblingProjects) {
           const token = createHash("sha256")
             .update(JSON.stringify([status.about, project]))
@@ -2452,9 +2488,10 @@ receiver: try {
           const projectRoute = { ...route, project, session: developmentSessionFor(itemId, route.hash, project) };
           durableMarker(join(routesDir, `${token}.json`), projectRoute);
           const answer = { ...status, about: `${reference}\nissue-route:${token}` };
-          addPendingTimer(storePending(token, { reference, answer }));
+          addPendingTimer({ ...storePending(token, { reference, answer }), at });
         }
         const text = withPendingTimer("需求已确认，各项目按已确认范围开始开发。");
+        saveInventory(true);
         durableMarker(receiptPath, text);
         process.stdout.write(text);
         break receiver;
@@ -4296,7 +4333,8 @@ receiver: try {
     let about = reference ? `${reference}\n重新核对工作项并继续需求对齐。` : "重新核对工作项并继续需求对齐。";
     const challenge = error instanceof AlignmentPaused ? error.challenge : undefined;
     const scope =
-      continuation && continuationScope(continuation.reference, challenge, paused ? error.stage : undefined);
+      continuation &&
+      continuationScope(continuation.reference, challenge, paused ? error.stage : undefined, continuation.project);
     if (continuation && scope) {
       const directory = join(continuation.stateDir, "continuations");
       mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -4329,6 +4367,7 @@ receiver: try {
         temporary,
         JSON.stringify({
           reference: continuation.reference,
+          ...(continuation.project === undefined ? {} : { project: continuation.project }),
           answers,
           ...(error instanceof AlignmentPaused && error.challenge ? { pauseChallenge: error.challenge } : {}),
           ...(pendingOperations.length ? { pendingOperations } : {}),

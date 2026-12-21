@@ -26,9 +26,9 @@ try {
       let expectedPath = saved.path;
       let expectedCommon = resolve(stateDir, "..");
       let screenshotDigest = digest;
-      if (intent.project !== undefined) {
+      if (intent.project !== undefined || intent.path !== saved.path) {
         if (
-          typeof intent.project !== "string" ||
+          (intent.project !== undefined && typeof intent.project !== "string") ||
           typeof intent.agreement !== "string" ||
           !/^[a-f0-9]{64}$/.test(intent.agreement)
         )
@@ -41,11 +41,14 @@ try {
           !Array.isArray(agreement.workPlan?.targets)
         )
           throw new Error("Invalid project agreement");
-        const matches = agreement.workPlan.targets.filter(
+        const targets = agreement.workPlan.targets;
+        if (intent.project === undefined && targets.length !== 1) throw new Error("Missing project identity");
+        const matches = targets.filter(
           (target: unknown) =>
             Array.isArray(target) &&
             target.length === 2 &&
-            target[0] === intent.project &&
+            typeof target[0] === "string" &&
+            (intent.project === undefined || target[0] === intent.project) &&
             typeof target[1] === "string",
         );
         if (matches.length !== 1) throw new Error("Invalid project target");
@@ -69,9 +72,11 @@ try {
           throw new Error("Invalid workspace ownership");
         expectedPath = join(dirname(resolve(repo)), `${basename(resolve(repo))}-worktree-${suffix}`);
         expectedCommon = dirname(projectState);
-        screenshotDigest = createHash("sha256")
-          .update(JSON.stringify([initial.itemId, intent.project]))
-          .digest("hex");
+        if (intent.project !== undefined) {
+          screenshotDigest = createHash("sha256")
+            .update(JSON.stringify([initial.itemId, intent.project]))
+            .digest("hex");
+        }
       }
       if (
         intent.itemId !== initial.itemId ||
