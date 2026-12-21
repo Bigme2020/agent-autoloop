@@ -26,7 +26,7 @@ export function resolveWorkRole(input: {
     .digest("hex");
   const about = `${reference}\nissue-work-role:${identity}`;
   const file = join(stateDir, `role-${identity}.json`);
-  const assignments = explicitAvatarMarketRoles(item).map((entry) => ({ memberId, ...entry }));
+  const assignments = explicitAvatarMarketRoles(item, memberId).map((entry) => ({ memberId, ...entry }));
   const explicitRole = assignAvatarMarket({ memberId, assignments, work: [] });
   if (explicitRole.kind !== "clarify-role")
     return { kind: explicitRole.kind, evidence: assignments.map((entry) => entry.evidence) };

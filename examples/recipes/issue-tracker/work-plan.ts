@@ -108,12 +108,13 @@ export function projectWorkAgreement<T extends { text: string; workPlan: Approve
         `${scope}：缺少 ${project} 的 ${missing}（${reason}）。续办条件：${condition}`,
     ),
   );
+  const pending = workPlan.pending ?? /^待验项[：:]\s*(.+)$/m.exec(agreement.text)?.[1];
   return {
     ...agreement,
     text: [
       `范围：${project} · ${ready.map(({ scope }) => scope).join("；")}`,
       `验收项：${ready.map(({ acceptance }) => acceptance).join("；")}`,
-      `待验项：${waitingText.join("；") || "无"}`,
+      `待验项：${[pending, ...waitingText].filter(Boolean).join("；") || "无"}`,
     ].join("\n"),
     workPlan: { ...workPlan, ready, waiting, targets, projects: [project] },
   };
@@ -126,6 +127,7 @@ export function proposeWorkPlan(input: {
   evidence: readonly string[];
   projects: ReadonlyMap<string, string>;
   snapshot: string;
+  pending?: string;
   reference: string;
   generation: string | undefined;
   answers: { about?: unknown; title?: unknown; options?: unknown; choice?: unknown; supersededBy?: unknown }[];
@@ -216,6 +218,7 @@ export function proposeWorkPlan(input: {
       execution,
       ready,
       waiting,
+      pending: input.pending,
       projects,
       targets: [...input.projects].filter(([project]) => projects.includes(project)),
       ...(verified ? { prerequisites: identity } : {}),
