@@ -25,6 +25,13 @@ import {
 } from "./stop-fence.ts";
 import { resumeEventId, resumeGeneration, resumeSubject, stoppedResume, validChallenge } from "./stopped-resume.ts";
 import { lockStopNotification } from "./stop-notification.ts";
+import {
+  availabilityOptions,
+  availabilityTitle,
+  continuationAbout,
+  developmentPausedOptions,
+  developmentPausedTitle,
+} from "./continuation-card.ts";
 
 type RunEvent = { source: string; type: string };
 type CancelCondition = { issued: number; events: number[] };
@@ -57,7 +64,7 @@ const object = (value: unknown): Record<string, unknown> | null =>
 function trackerEvent(event: RunEvent): boolean {
   return event.source === "issue-tracker" && ["issue.ready", "issue.resume"].includes(event.type);
 }
-function projectAnswerItem(stateDirectory: string, answer: Record<string, unknown>, expectedReference?: unknown) {
+function projectRoute(stateDirectory: string, answer: Record<string, unknown>, expectedReference?: string) {
   if (typeof answer.about !== "string") return;
   const match = /^(issue-tracker-dispatch:[a-f0-9]{64})\nissue-route:([a-f0-9]{64})$/.exec(answer.about);
   if (!match || (expectedReference !== undefined && expectedReference !== match[1])) return;
@@ -84,7 +91,45 @@ function projectAnswerItem(stateDirectory: string, answer: Record<string, unknow
       route.generation !== resumeGeneration(stateDirectory, route.itemId)
     )
       return;
-    return route.itemId;
+    return { id: route.itemId, project: route.project };
+  } catch {
+    // Missing or unreadable receiver state does not prove the identity of this claim.
+  }
+}
+function projectAnswerItem(stateDirectory: string, answer: Record<string, unknown>, expectedReference?: string) {
+  if (typeof answer.about !== "string") return;
+  const match = continuationAbout.exec(answer.about);
+  if (!match) return projectRoute(stateDirectory, answer, expectedReference)?.id;
+  if ((expectedReference !== undefined && expectedReference !== match[1]) || answer.choice !== 0) return;
+  const options =
+    answer.title === developmentPausedTitle
+      ? developmentPausedOptions
+      : answer.title === availabilityTitle
+        ? availabilityOptions
+        : undefined;
+  if (!options || JSON.stringify(answer.options) !== JSON.stringify(options)) return;
+  try {
+    const saved = object(JSON.parse(readFileSync(join(stateDirectory, "continuations", `${match[2]}.json`), "utf8")));
+    if (!saved || saved.reference !== match[1] || typeof saved.project !== "string" || !Array.isArray(saved.answers))
+      return;
+    const routes = saved.answers.flatMap((entry: unknown) => {
+      const candidate = object(entry);
+      const route = candidate && projectRoute(stateDirectory, candidate, match[1]);
+      return route ? [route] : [];
+    });
+    const first = routes[0];
+    if (!first || !routes.every(({ id, project }) => id === first.id && project === saved.project)) return;
+    if (saved.pauseChallenge !== undefined) {
+      const binding = stoppedResume(stateDirectory, first.id);
+      if (
+        answer.title !== developmentPausedTitle ||
+        !validChallenge(saved.pauseChallenge) ||
+        binding?.challenge !== saved.pauseChallenge ||
+        binding.reference !== match[1]
+      )
+        return;
+    }
+    return first.id;
   } catch {
     // Missing or unreadable receiver state does not prove the identity of this claim.
   }

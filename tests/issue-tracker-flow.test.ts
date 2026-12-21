@@ -3339,6 +3339,33 @@ async function multiProjectFlow(t: TestContext, stopBeforeLaunch: boolean) {
     assert.equal([first, second].filter((cwd) => worktrees(cwd).includes(`worktree-${id}-work`)).length, 1);
     return;
   }
+  const confirmationRun = hub.claimNext("receiver", "retry-project-confirmation", Date.now() + 1_000);
+  assert.ok(confirmationRun);
+  const context = join(home, "retry-project-confirmation.json");
+  writeFileSync(context, JSON.stringify(confirmationRun.context));
+  const invoke = () => {
+    const result = spawnSync(
+      process.execPath,
+      [join(dirname(fileURLToPath(import.meta.url)), "../examples/recipes/issue-tracker/receive-run.ts")],
+      {
+        cwd: repo,
+        env: { ...process.env, AGENT_AUTOLOOP_CONTEXT: context, AGENT_AUTOLOOP_RUN: String(confirmationRun.run) },
+        encoding: "utf8",
+      },
+    );
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout;
+  };
+  try {
+    const firstReceipt = invoke();
+    const replay = invoke();
+    assert.equal(replay, firstReceipt, "confirmation replay must return both saved project timers");
+    const { result } = resultFrom(readMessage(replay), {});
+    assert.equal(result.later?.length, 2);
+    hub.finish(confirmationRun.run, confirmationRun.token, result, Date.now());
+  } finally {
+    rmSync(context, { force: true });
+  }
   try {
     await drain(() => {
       const launches = readFileSync(itemLaunchLog, "utf8")
@@ -4416,6 +4443,7 @@ async function materialConflictFlow(
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
     assert.ok(shortening);
+    const checkedDraft = join(home, "ruling-checked-draft.txt");
     writeFileSync(alignmentOutput, agreementOutput.replace("待验项：无", `待验项：${"真机验证".repeat(980)}`));
     writeFileSync(
       pi,
@@ -4430,6 +4458,7 @@ async function materialConflictFlow(
           const input = JSON.parse(readFileSync(3, 'utf8'));
           if (input.prd?.text !== 'PRD 原要求：显示所有头像。' || !input.rulings[0].comparison.includes('PRD 要求显示所有头像')) process.exit(20);
           if (!input.draft.includes('头像预览') || input.rulings.length !== 2) process.exit(19);
+          writeFileSync(${JSON.stringify(checkedDraft)}, input.draft);
           console.log(input.digest);
           process.exit(0);
         } if(!process.argv.includes('rpc'))`,
@@ -4445,10 +4474,23 @@ async function materialConflictFlow(
       if (agreement && worker.entries().length === 0) break;
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
-    assert.ok(agreement);
+    assert.ok(
+      agreement,
+      JSON.stringify(
+        (await owner.state()).cards
+          .filter((card: { state: string }) => card.state === "open")
+          .map((card: { title: string; text: string }) => card.title),
+      ),
+    );
     const fullProposalPath = agreement.text.match(/完整约定文件：([^\n]+)/)?.[1];
     assert.ok(fullProposalPath);
     const fullProposal = readFileSync(fullProposalPath, "utf8");
+    assert.equal(
+      fullProposal,
+      `${readFileSync(checkedDraft, "utf8")}\n`,
+      "verify the agreement that is actually published",
+    );
+    rmSync(checkedDraft);
     assert.match(fullProposal, /工单、PRD 和设计稿的验收要求不一致：按 PRD/);
     assert.match(fullProposal, /工单和设计稿的范围不一致：只做头像预览/);
     assert.deepEqual(agreement.options, ["有设计稿", "没有设计稿", "继续讨论"]);

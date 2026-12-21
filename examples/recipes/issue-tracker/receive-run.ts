@@ -33,6 +33,16 @@ import {
   stopWorkspace,
 } from "./cmux.ts";
 import { resumeDispatch } from "./resume.ts";
+import {
+  availabilityOptions,
+  availabilityTitle,
+  continuationAbout,
+  developmentPausedOptions,
+  developmentPausedTitle,
+  pausedOptions,
+  pausedTitle,
+  pauseStage,
+} from "./continuation-card.ts";
 import { prepareWorkspace, workspaceStateDir } from "./workspace.ts";
 import {
   resumeEventId,
@@ -230,14 +240,6 @@ const withPendingTimer = (text: string, cached = false) => {
   if (resultFrom(readMessage(output), {}).problem) throw new Error("Invalid pending dispatch receipt");
   return output;
 };
-const availabilityTitle = "请核对工作项和访问权限";
-const pausedTitle = "需求对齐已暂停";
-const developmentPausedTitle = "开发已暂停";
-const pauseStage = (title: unknown) =>
-  title === pausedTitle ? "alignment" : title === developmentPausedTitle ? "development" : undefined;
-const availabilityOptions = ["已恢复，继续", "稍后再说"];
-const pausedOptions = ["继续需求对齐", "保持暂停"];
-const developmentPausedOptions = ["继续开发", "保持暂停"];
 const continuationScope = (
   reference: string,
   challenge?: string,
@@ -389,9 +391,12 @@ receiver: try {
     answers: original.answers.map((answer: { card: number }) => answer.card),
     timers: (original.timers ?? []).map((timer: { key: string }) => timer.key),
   };
-  const saveInventory = (durable = false) => {
+  const saveInventory = (durable = false, fanoutReceipt?: string) => {
     if (durable) {
-      durableMarker(inventoryPath, inventory);
+      durableMarker(inventoryPath, {
+        ...inventory,
+        ...(fanoutReceipt === undefined ? {} : { fanoutReceipt }),
+      });
       return;
     }
     const temporary = `${inventoryPath}.${process.pid}.tmp`;
@@ -706,7 +711,7 @@ receiver: try {
   };
   for (const answer of original.answers) {
     if (typeof answer.about !== "string") continue;
-    const match = /^(issue-tracker-dispatch:[a-f0-9]{64})\nissue-continuation:([a-f0-9]{64})$/.exec(answer.about);
+    const match = continuationAbout.exec(answer.about);
     if (!match) continue;
     const stage = pauseStage(answer.title);
     const options = stage === "development" ? developmentPausedOptions : stage ? pausedOptions : availabilityOptions;
@@ -902,19 +907,26 @@ receiver: try {
     for (const event of fresh) deferDispatch(event);
     original.events = original.events.filter((event: { source?: unknown; type?: unknown }) => !trackerDispatch(event));
   }
+  const routedAnswerKey = (answer: { card?: unknown; about?: unknown }) => JSON.stringify([answer.card, answer.about]);
+  const deferAnswer = (answer: { card?: unknown; about?: unknown }, reference: string) => {
+    const token = createHash("sha256")
+      .update(`${turnKey}:${routedAnswerKey(answer)}`)
+      .digest("hex");
+    addPendingTimer(storePending(token, { reference, answer }));
+  };
   let recoveryContext = { ...original, answers: [...restoredAnswers, ...original.answers] };
   if (earlyIntent) {
     if (typeof earlyIntent.reference !== "string" || !Array.isArray(earlyIntent.answers))
       throw new Error("Invalid commit intent route");
-    const handledCards = new Set(earlyIntent.answers.map((answer: { card?: number }) => answer.card));
+    const handledAnswers = new Set(earlyIntent.answers.map(routedAnswerKey));
     for (const answer of [...restoredAnswers, ...original.answers]) {
-      if (!Number.isSafeInteger(answer?.card) || handledCards.has(answer.card) || typeof answer.about !== "string")
-        continue;
+      if (!Number.isSafeInteger(answer?.card) || typeof answer.about !== "string") continue;
+      const key = routedAnswerKey(answer);
+      if (handledAnswers.has(key)) continue;
       const match = /^(issue-tracker-dispatch:[a-f0-9]{64})(?:\n|$)/.exec(answer.about);
       if (!match || /\nissue-continuation:/.test(answer.about)) continue;
-      const token = createHash("sha256").update(`${intentKey}:answer:${answer.card}`).digest("hex");
-      addPendingTimer(storePending(token, { reference: match[1], answer }));
-      handledCards.add(answer.card);
+      deferAnswer(answer, match[1]);
+      handledAnswers.add(key);
     }
     const fresh = original.events.filter(
       (event: { source?: unknown; type?: unknown }) => event.source === "issue-tracker" && event.type === "issue.ready",
@@ -990,10 +1002,7 @@ receiver: try {
       (answer: Parameters<typeof routeFor>[0] & { card?: number }) => {
         const route = routeFor(answer, stoppedItem);
         if (route?.project === undefined || route.project === selectedProject) return true;
-        const token = createHash("sha256")
-          .update(JSON.stringify([turnKey, answer.card, answer.about]))
-          .digest("hex");
-        addPendingTimer(storePending(token, { reference: route.reference, answer }));
+        deferAnswer(answer, route.reference);
         return false;
       },
     );
@@ -1263,9 +1272,11 @@ receiver: try {
   if (existsSync(receiptPath) && !earlyIntent && readMessage(readFileSync(receiptPath, "utf8")).outcome !== "failed") {
     const savedReceipt = readFileSync(receiptPath, "utf8");
     const cached = readMessage(savedReceipt);
+    const fanoutReceipt = JSON.parse(readFileSync(inventoryPath, "utf8")).fanoutReceipt;
     if (
       restoredIntentKey ||
-      (cached.outcome === "done" &&
+      (fanoutReceipt !== createHash("sha256").update(savedReceipt).digest("hex") &&
+        cached.outcome === "done" &&
         !(Array.isArray(cached.receipt?.ask) && cached.receipt.ask.length) &&
         recovered.context.answers.some(
           (answer: { about?: unknown }) =>
@@ -2491,7 +2502,7 @@ receiver: try {
           addPendingTimer({ ...storePending(token, { reference, answer }), at });
         }
         const text = withPendingTimer("需求已确认，各项目按已确认范围开始开发。");
-        saveInventory(true);
+        saveInventory(true, createHash("sha256").update(text).digest("hex"));
         durableMarker(receiptPath, text);
         process.stdout.write(text);
         break receiver;
@@ -4085,10 +4096,8 @@ receiver: try {
                 }
                 if (rulingText.length) lines[1] += `。已确认的裁定：${rulingText.join("；")}`;
                 const fullText = lines.join("\n");
-                if ([...fullText].length > 4000) return shorterAgreementQuestion();
-                const rulingCheck = rulings.length
-                  ? verifyRulingDraft(entry.title, text.trimEnd(), rulings)
-                  : undefined;
+                if ([...(plan ? fullText : text.trimEnd())].length > 4000) return shorterAgreementQuestion();
+                const rulingCheck = rulings.length ? verifyRulingDraft(entry.title, fullText, rulings) : undefined;
                 if (rulings.length && !rulingCheck)
                   return alignmentRetry(
                     "请核对约定和裁定",
