@@ -70,7 +70,7 @@ import {
   proveLocalCommitInstall,
   readReflogTransitions,
 } from "./local-install-proof.ts";
-import { preflight, protectedWorkspace } from "./launcher-preflight.ts";
+import { analysisDirectory, preflight, protectedWorkspace } from "./launcher-preflight.ts";
 import { publishProgress, publishRealignmentProgress, retryPendingRealignmentProgress } from "./progress.ts";
 import { readableScreenshot, readScreenshot, readScreenshotSource } from "./screenshot.ts";
 import { includedChildUnavailable, materialsChanged, unresolvedScopeExpansion } from "./material-comparison.ts";
@@ -824,6 +824,7 @@ receiver: try {
           includeDiscussion &&
           (Number.isSafeInteger(answer.choice) ||
             (typeof route.conflictAbout === "string" && answer.choice === null))) ||
+        (route.kind === "assignment" && includeDiscussion && Number.isSafeInteger(answer.choice)) ||
         (route.kind === "screenshot" && (answer.choice === 0 || answer.choice === 1))
       )
     )
@@ -1115,7 +1116,12 @@ receiver: try {
           intent.installed === undefined &&
           /^[a-f0-9]{64}$/.test(intent.indexDigest ?? "") &&
           readFileSync(identityPath, "utf8") === JSON.stringify(identity) &&
-          proveLocalCommitInstall({ cwd: workspace, stateDirectory: stateDir, intent }).kind === "repairable"
+          proveLocalCommitInstall({
+            cwd: workspace,
+            stateDirectory: stateDir,
+            gitCommonDirectory: dirname(gitState),
+            intent,
+          }).kind === "repairable"
         );
       };
       if (authenticated()) {
@@ -1490,7 +1496,7 @@ receiver: try {
             (staleConflict
               ? !key || previousMaterialConflicts.get(key) !== route.conflictAbout
               : (route.conflictGeneration ?? 0) !== conflictGeneration) ||
-            (route.kind !== "realign" && previousMaterialConflicts.size > 0) ||
+            (route.kind !== "realign" && route.kind !== "assignment" && previousMaterialConflicts.size > 0) ||
             ((route.kind === "development" || route.kind === "screenshot") &&
               currentAgreement &&
               currentAgreement !== route.hash) ||
@@ -1635,8 +1641,8 @@ receiver: try {
     const workAnswers = assignmentEnabled
       ? recovered.context.answers.map((answer: Parameters<typeof routeFor>[0]) => {
           const candidate = routeFor(answer, itemId, true);
-          const about = candidate?.conflictAbout;
-          return candidate?.kind === "realign" &&
+          const about = candidate?.assignmentAbout;
+          return candidate?.kind === "assignment" &&
             candidate.generation === generation &&
             typeof about === "string" &&
             /\nissue-work-(role|plan):[a-f0-9]{64}$/.test(about)
@@ -1717,7 +1723,7 @@ receiver: try {
       typeof result?.item?.id !== "string" ||
       typeof result?.item?.title !== "string" ||
       result.item.id !== itemId ||
-      (config.analysisCwd !== undefined && realpathSync(result.path) !== realpathSync(config.analysisCwd))
+      (config.analysisCwd !== undefined && realpathSync(result.path) !== analysisDirectory(config.analysisCwd))
     )
       throw new Error("Receiver verification failed");
     const routed = recovered.context.answers.flatMap(
@@ -1952,7 +1958,7 @@ receiver: try {
           : {}),
         ...(binding ? { binding } : {}),
         ...(screenshot ? { screenshot, developmentOrigin } : {}),
-        ...(conflictAbout ? { conflictAbout } : {}),
+        ...(conflictAbout ? (kind === "assignment" ? { assignmentAbout: conflictAbout } : { conflictAbout }) : {}),
       };
       if (resuming) durableMarker(path, payload);
       else writeFileSync(path, JSON.stringify(payload), { mode: 0o600, flag: "wx" });
@@ -2001,6 +2007,13 @@ receiver: try {
       );
       protectedPaths = protectedWorkspace(result.path, stateDir);
     }
+    const proveProjectInstall = (intent: Parameters<typeof proveLocalCommitInstall>[0]["intent"]) =>
+      proveLocalCommitInstall({
+        cwd: result.path,
+        stateDirectory: stateDir,
+        gitCommonDirectory: selectedRepo ? dirname(workspaceStateDir(selectedRepo)) : undefined,
+        intent,
+      });
     const verificationIntentPath = join(stateDir, "commit-intents", `${restoredIntentKey ?? turnKey}.json`);
     const verificationIntentJournal = existsSync(verificationIntentPath)
       ? readFileSync(verificationIntentPath, "utf8")
@@ -2009,8 +2022,7 @@ receiver: try {
     const markerlessInstallJournal =
       verificationIntent &&
       verificationIntent.installed !== verificationIntent.commit &&
-      proveLocalCommitInstall({ cwd: result.path, stateDirectory: stateDir, intent: verificationIntent }).kind ===
-        "installed"
+      proveProjectInstall(verificationIntent).kind === "installed"
         ? verificationIntentJournal
         : undefined;
     const installedProof =
@@ -2086,7 +2098,7 @@ receiver: try {
           : key,
         once: true,
         about: issueRoute(
-          "realign",
+          assignmentQuestion ? "assignment" : "realign",
           createHash("sha256").update(JSON.stringify(question)).digest("hex"),
           question.title,
           question.options,
@@ -2861,7 +2873,7 @@ receiver: try {
           const latestProof =
             markerlessInstallJournal !== undefined ||
             (intent.installed !== intent.commit && operationCurrent === intent.commit)
-              ? proveLocalCommitInstall({ cwd: result.path, stateDirectory: stateDir, intent })
+              ? proveProjectInstall(intent)
               : undefined;
           const operation = classifyCommitInstallOperation({
             markerlessIntentJournal: markerlessInstallJournal,
@@ -2958,12 +2970,11 @@ receiver: try {
             currentRef: directRef,
             advanceRef: (expected: string, next: string) => refTransaction(expected, next),
             validateRecoveryIndex: () => {
-              if (proveLocalCommitInstall({ cwd: result.path, stateDirectory: stateDir, intent }).kind !== "repairable")
+              if (proveProjectInstall(intent).kind !== "repairable")
                 throw new Error("Workspace index changed during recovery");
             },
             proveInstalled: () =>
-              intent.installed === intent.commit ||
-              proveLocalCommitInstall({ cwd: result.path, stateDirectory: stateDir, intent }).kind === "installed",
+              intent.installed === intent.commit || proveProjectInstall(intent).kind === "installed",
             markInstalled,
             persistIndexAttempt,
             freshIndex,

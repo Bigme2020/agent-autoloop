@@ -85,6 +85,7 @@ export function classifyCommitInstallOperation(input: {
 export function proveLocalCommitInstall(input: {
   cwd: string;
   stateDirectory: string;
+  gitCommonDirectory?: string;
   intent: CommitIntent;
 }): LocalInstallProof {
   try {
@@ -139,7 +140,7 @@ export function proveLocalCommitInstall(input: {
     };
     if (
       realpathSync(resolve(cwd, output("rev-parse", "--git-common-dir"))) !==
-      realpathSync(resolve(stateDirectory, ".."))
+      realpathSync(input.gitCommonDirectory ?? resolve(stateDirectory, ".."))
     )
       return { kind: "none" };
     const validRef = command("check-ref-format", intent.ref);

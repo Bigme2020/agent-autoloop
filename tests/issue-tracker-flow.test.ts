@@ -434,10 +434,10 @@ function makeLegacyApproval(id: string, retainRouteMaterials: boolean | "no-chil
       }
     }
 }
-async function drain() {
+async function drain(finished: () => boolean | Promise<boolean> = () => existsSync(piLog)) {
   for (let i = 0; i < 150; i++) {
     await worker.tick();
-    if (existsSync(piLog) && worker.entries().length === 0) return;
+    if (worker.entries().length === 0 && (await finished())) return;
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
   throw new Error("worker did not finish");
@@ -2969,6 +2969,32 @@ test("opt-in A starts in the trusted analysis directory without fetching or a wo
   assert.notEqual(development.status, 0);
   assert.match(development.stderr, /Development is unavailable/);
   assert.equal(existsSync(fetchLog), false);
+});
+
+test("analysis preflight rejects an analysis directory in another Git checkout", async (t) => {
+  const originalConfig = readFileSync(configPath, "utf8");
+  const id = "ABC-ANALYSIS-CHECKOUT";
+  const unsafe = join(home, "analysis-checkout");
+  execFileSync("git", ["init", "-q", unsafe]);
+  writeFileSync(configPath, JSON.stringify({ ...JSON.parse(originalConfig), analysisCwd: unsafe }));
+  writeFileSync(itemPath, JSON.stringify({ ...item, id, rootId: id }));
+  rmSync(itemLaunchLog, { force: true });
+  t.after(() => {
+    writeFileSync(configPath, originalConfig);
+    writeFileSync(itemPath, JSON.stringify(item));
+    for (const path of [piLog, launchLog, itemLaunchLog, cmuxState]) rmSync(path, { force: true });
+  });
+  await source.event({
+    id: "unsafe-analysis-cwd",
+    type: "issue.ready",
+    subject: id,
+    summary: "ready",
+    detail: JSON.stringify({ id, excluded: [], unassigned: [] }),
+  });
+  await drain(async () =>
+    (await owner.state()).cards.some((card: { title: string }) => card.title === "请核对工作项和访问权限"),
+  );
+  assert.equal(existsSync(itemLaunchLog), false);
 });
 
 test("assignment mode asks the owner to clarify an absent role and continues the original A", async (t) => {

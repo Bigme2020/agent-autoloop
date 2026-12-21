@@ -16,7 +16,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { lockWorkspace } from "./workspace-lock.ts";
-import { preflight, protectedWorkspace } from "./launcher-preflight.ts";
+import { analysisDirectory, preflight, protectedWorkspace } from "./launcher-preflight.ts";
 import { alignmentSession, stopWorkspace } from "./cmux.ts";
 import { stopFencePath, stopFencePending, withStopFence } from "./stop-fence.ts";
 import { issueResumeChallenge, resumeGeneration } from "./stopped-resume.ts";
@@ -113,7 +113,7 @@ try {
       alignment.entry?.session !== session ||
       session !== alignmentSession(itemId) ||
       realpathSync(alignment.path) !== realpathSync(process.cwd()) ||
-      realpathSync(config.analysisCwd) !== realpathSync(process.cwd())
+      analysisDirectory(config.analysisCwd) !== realpathSync(process.cwd())
     )
       throw new Error("原工作区或会话不匹配。");
   }

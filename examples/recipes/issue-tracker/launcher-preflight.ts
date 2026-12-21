@@ -1,6 +1,19 @@
 import { spawnSync } from "node:child_process";
-import { lstatSync } from "node:fs";
-import { isAbsolute, resolve } from "node:path";
+import { existsSync, lstatSync, realpathSync, statSync } from "node:fs";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+
+export function analysisDirectory(value: unknown): string {
+  if (typeof value !== "string" || !isAbsolute(value)) throw new Error("Invalid analysis directory");
+  const path = realpathSync(value);
+  if (!statSync(path).isDirectory()) throw new Error("Invalid analysis directory");
+  for (let ancestor = path; ; ancestor = dirname(ancestor)) {
+    if (existsSync(join(ancestor, ".git"))) throw new Error("Analysis directory must be outside Git checkouts");
+    if (dirname(ancestor) === ancestor) break;
+  }
+  const git = spawnSync("git", ["rev-parse", "--git-dir"], { cwd: path, stdio: "ignore" });
+  if (git.error || git.status !== 128) throw new Error("Cannot verify a non-Git analysis directory");
+  return path;
+}
 
 // The launcher must run this probe with exactly the same credentials and restrictions as the requested phase.
 const probe = `const fs = require('node:fs');

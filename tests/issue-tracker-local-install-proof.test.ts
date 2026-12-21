@@ -44,12 +44,17 @@ test("local install proof distinguishes complete and index-only installation wit
     git("read-tree", head);
     const beforeRepair = state();
     assert.deepEqual(proveLocalCommitInstall(input), { kind: "repairable" });
+    const intakeState = mkdtempSync(join(repo, "intake-state-"));
+    const alternate = { ...input, stateDirectory: intakeState, gitCommonDirectory: join(repo, ".git") };
+    assert.deepEqual(proveLocalCommitInstall(alternate), { kind: "repairable" });
+    assert.deepEqual(proveLocalCommitInstall({ ...alternate, gitCommonDirectory: repo }), { kind: "none" });
     assert.deepEqual(state(), beforeRepair, "proof must not change ref or index");
 
     git("read-tree", commit);
     const beforeInstalled = state();
     const initialProof = proveLocalCommitInstall(input);
     assert.deepEqual(initialProof, { kind: "installed" });
+    assert.deepEqual(proveLocalCommitInstall(alternate), { kind: "installed" });
     assert.deepEqual(state(), beforeInstalled);
 
     git("update-ref", ref, head, commit);
