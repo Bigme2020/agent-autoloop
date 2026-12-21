@@ -3,7 +3,12 @@ import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
 
-export function localInstallBlock(stateDirectory: string, itemId: string, recoveringKey?: string): Error | undefined {
+export function localInstallBlock(
+  stateDirectory: string,
+  itemId: string,
+  recoveringKey?: string,
+  target?: { project: string; agreement: string },
+): Error | undefined {
   const directory = join(stateDirectory, "commit-intents");
   if (!existsSync(directory)) return;
   let confirmed = false;
@@ -12,6 +17,13 @@ export function localInstallBlock(stateDirectory: string, itemId: string, recove
     if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
     const intent = JSON.parse(readFileSync(join(directory, name), "utf8"));
     if (intent.itemId !== itemId || !/^[a-f0-9]{40,64}$/.test(intent.commit)) continue;
+    if (
+      target &&
+      intent.agreement === target.agreement &&
+      typeof intent.project === "string" &&
+      intent.project !== target.project
+    )
+      continue;
     if (intent.installed === intent.commit) confirmed = true;
     else if (intent.installState === "attempted") attempted = true;
     else continue;

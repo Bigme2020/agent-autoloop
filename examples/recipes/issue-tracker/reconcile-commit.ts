@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { readMessage, resultFrom } from "../../../worker/contract.ts";
 import { workspaceStateDir } from "./workspace.ts";
 import { lockWorkspace } from "./workspace-lock.ts";
@@ -23,13 +23,63 @@ try {
       const intent = JSON.parse(readFileSync(path, "utf8"));
       const digest = createHash("sha256").update(initial.itemId).digest("hex");
       const saved = JSON.parse(readFileSync(join(stateDir, `${digest}.alignment.json`), "utf8"));
+      let expectedPath = saved.path;
+      let expectedCommon = resolve(stateDir, "..");
+      let screenshotDigest = digest;
+      if (intent.project !== undefined) {
+        if (
+          typeof intent.project !== "string" ||
+          typeof intent.agreement !== "string" ||
+          !/^[a-f0-9]{64}$/.test(intent.agreement)
+        )
+          throw new Error("Invalid project intent");
+        const agreement = JSON.parse(
+          readFileSync(join(stateDir, "agreements", `${digest}.${intent.agreement}.json`), "utf8"),
+        );
+        if (
+          createHash("sha256").update(JSON.stringify(agreement)).digest("hex") !== intent.agreement ||
+          !Array.isArray(agreement.workPlan?.targets)
+        )
+          throw new Error("Invalid project agreement");
+        const matches = agreement.workPlan.targets.filter(
+          (target: unknown) =>
+            Array.isArray(target) &&
+            target.length === 2 &&
+            target[0] === intent.project &&
+            typeof target[1] === "string",
+        );
+        if (matches.length !== 1) throw new Error("Invalid project target");
+        const repo = matches[0][1];
+        const projectState = workspaceStateDir(repo);
+        const identity = JSON.parse(readFileSync(join(projectState, `${digest}.json`), "utf8"));
+        if (
+          identity.id !== initial.itemId ||
+          typeof identity.key !== "string" ||
+          !/^[A-Za-z0-9_-]+$/.test(identity.key) ||
+          typeof identity.slug !== "string" ||
+          !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(identity.slug)
+        )
+          throw new Error("Invalid workspace identity");
+        const suffix = `${identity.key}-${identity.slug}`;
+        if (
+          readFileSync(join(projectState, `owner-${createHash("sha256").update(suffix).digest("hex")}`), "utf8") !==
+            digest ||
+          intent.ref !== `refs/heads/feature/jy/${suffix}`
+        )
+          throw new Error("Invalid workspace ownership");
+        expectedPath = join(dirname(resolve(repo)), `${basename(resolve(repo))}-worktree-${suffix}`);
+        expectedCommon = dirname(projectState);
+        screenshotDigest = createHash("sha256")
+          .update(JSON.stringify([initial.itemId, intent.project]))
+          .digest("hex");
+      }
       if (
         intent.itemId !== initial.itemId ||
         typeof intent.reference !== "string" ||
         !/^issue-tracker-dispatch:[a-f0-9]{64}$/.test(intent.reference) ||
         !Array.isArray(intent.answers) ||
         typeof intent.path !== "string" ||
-        intent.path !== saved.path ||
+        intent.path !== expectedPath ||
         typeof intent.ref !== "string" ||
         !intent.ref.startsWith("refs/heads/feature/jy/") ||
         ![intent.head, intent.commit, intent.tree, intent.agreement].every(
@@ -68,7 +118,7 @@ try {
       };
       const common = git("rev-parse", "--git-common-dir");
       if (
-        realpathSync(resolve(intent.path, common)) !== realpathSync(resolve(stateDir, "..")) ||
+        realpathSync(resolve(intent.path, common)) !== realpathSync(expectedCommon) ||
         realpathSync(git("rev-parse", "--show-toplevel")) !== realpathSync(intent.path) ||
         command("check-ref-format", intent.ref).status !== 0
       )
@@ -110,7 +160,7 @@ try {
       }
       if (readFileSync(join(stateDir, `${digest}.agreement-current.json`), "utf8") !== intent.agreement)
         throw new Error("Agreement changed");
-      const screenshot = join(stateDir, `${digest}.screenshot-current.json`);
+      const screenshot = join(stateDir, `${screenshotDigest}.screenshot-current.json`);
       const archive = join(stateDir, "commit-intents-invalidated");
       mkdirSync(archive, { recursive: true, mode: 0o700 });
       const archived = join(archive, `${key}.json`);

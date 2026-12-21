@@ -990,8 +990,10 @@ receiver: try {
     recovered.context.answers
       .map((answer: { about?: unknown }) => routeFor(answer, stoppedItem))
       .find(
-        (candidate: { reference?: unknown; hash?: unknown } | undefined) =>
-          candidate?.reference === reference && candidate.hash === earlyIntent?.agreement,
+        (candidate: { reference?: unknown; hash?: unknown; project?: unknown } | undefined) =>
+          candidate?.reference === reference &&
+          candidate.hash === earlyIntent?.agreement &&
+          (earlyIntent?.project === undefined || candidate.project === earlyIntent.project),
       );
   const intentRepo = () => {
     const config = configPath ? JSON.parse(readFileSync(configPath, "utf8")) : undefined;
@@ -1186,7 +1188,18 @@ receiver: try {
     throw new Error("Work item no longer eligible");
   }
   const rejectDelivered = () => {
-    const blocked = localInstallBlock(stateDir, stoppedItem, intentKey);
+    const target = recovered.context.answers
+      .map((answer: { about?: unknown }) => routeFor(answer, stoppedItem))
+      .find(
+        (candidate: { project?: unknown; hash?: unknown } | undefined) =>
+          typeof candidate?.project === "string" && typeof candidate.hash === "string",
+      );
+    const blocked = localInstallBlock(
+      stateDir,
+      stoppedItem,
+      intentKey,
+      target && { project: target.project, agreement: target.hash },
+    );
     if (blocked) throw blocked;
   };
   rejectDelivered();
@@ -1803,7 +1816,14 @@ receiver: try {
     for (const card of acceptedAgreementCards)
       retryPendingRealignmentProgress(stateDir, itemId, `card:${card}`, publish);
 
-    let route = routed.find((candidate: { project?: unknown }) => candidate.project !== undefined) ?? routed[0];
+    let route = earlyIntent
+      ? routed.find(
+          (candidate: { hash?: unknown; project?: unknown; reference?: unknown }) =>
+            candidate.hash === earlyIntent.agreement &&
+            (earlyIntent.project === undefined || candidate.project === earlyIntent.project) &&
+            candidate.reference === earlyIntent.reference,
+        )
+      : (routed.find((candidate: { project?: unknown }) => candidate.project !== undefined) ?? routed[0]);
     if (route && routed.some((answerRoute: { hash: string }) => answerRoute.hash !== route.hash)) {
       cmuxEntry = undefined;
       throw new Error("Multiple development agreements");
@@ -2439,11 +2459,25 @@ receiver: try {
         process.stdout.write(text);
         break receiver;
       }
+      const completeProjects = () => {
+        if (route.project === undefined || (verificationIntent && verificationIntent.project === undefined))
+          return true;
+        const targets = confirmedWorkProjects(config.businessProjects, agreement.workPlan, config);
+        return [...targets.keys()].every((project) => {
+          const key = createHash("sha256")
+            .update(JSON.stringify([itemId, `commit:${JSON.stringify([route.hash, project])}`]))
+            .digest("hex");
+          const checkpoint = join(stateDir, "progress", `${key}.json`);
+          return existsSync(checkpoint) && JSON.parse(readFileSync(checkpoint, "utf8")).acknowledged === true;
+        });
+      };
       const publishCommit = (commit: string) =>
         publishProgress(
           stateDir,
           itemId,
-          "commit",
+          route.project === undefined || (verificationIntent && verificationIntent.project === undefined)
+            ? "commit"
+            : `commit:${JSON.stringify([route.hash, route.project])}`,
           `本地提交：${commit}\n已验证：开发检查通过\n${agreement.text}`,
           publish,
         );
@@ -2784,6 +2818,7 @@ receiver: try {
               pending.reference !== reference ||
               pending.itemId !== itemId ||
               pending.agreement !== route.hash ||
+              (pending.project !== undefined && pending.project !== route.project) ||
               pending.path !== result.path ||
               pending.ref !== pinnedRef ||
               !/^[a-f0-9]{40,64}$/.test(pending.head) ||
@@ -2857,6 +2892,7 @@ receiver: try {
             intent.reference !== reference ||
             intent.itemId !== itemId ||
             intent.agreement !== route.hash ||
+            (intent.project !== undefined && intent.project !== route.project) ||
             intent.path !== result.path ||
             intent.ref !== pinnedRef ||
             !/^[a-f0-9]{40,64}$/.test(intent.head) ||
@@ -3061,7 +3097,7 @@ receiver: try {
           if (stoppedRepair) throw new Error("Stopped commit index repaired");
           publishCommit(intent.commit);
           refTransaction(intent.commit);
-          completeWorkspace(cmux, entry, `${itemId} · ${result.item.title}`);
+          if (completeProjects()) completeWorkspace(cmux, entry, `${itemId} · ${result.item.title}`);
           const temporary = `${receiptPath}.${process.pid}.tmp`;
           const recoveredReceipt = withPendingTimer(`检查通过，本地提交 ${intent.commit}；${intent.receipt}`);
           writeFileSync(temporary, recoveredReceipt, { mode: 0o600 });
@@ -3392,6 +3428,7 @@ receiver: try {
                     answers: recovered.context.answers,
                     itemId,
                     agreement: route.hash,
+                    ...(route.project !== undefined ? { project: route.project } : {}),
                     path: result.path,
                     ref: pinnedRef,
                     head,
@@ -3467,7 +3504,7 @@ receiver: try {
                 if (stoppedRepair) throw new Error("Stopped commit index repaired");
                 publishCommit(commit);
                 refTransaction(commit);
-                completeWorkspace(cmux, entry, `${itemId} · ${result.item.title}`);
+                if (completeProjects()) completeWorkspace(cmux, entry, `${itemId} · ${result.item.title}`);
                 verifiedCommit = commit;
                 verified = true;
               }

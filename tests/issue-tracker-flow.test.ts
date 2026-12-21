@@ -3252,6 +3252,9 @@ test("one confirmation starts a separate development round for each ready projec
       itemLaunchLog,
       `${cmuxState}.multi-development`,
       multiProjectLog,
+      developmentOutput,
+      developmentEdit,
+      join(home, "lose-progress"),
     ])
       rmSync(path, { force: true });
   });
@@ -3374,6 +3377,71 @@ test("one confirmation starts a separate development round for each ready projec
   assert.equal(reopened.status, 0, reopened.stderr);
   assert.equal(material().at(-1)?.session, saved.entry.session);
   assert.deepEqual(material().at(-1)?.agreement.workPlan, firstPlan);
+
+  // One project's lost writeback must not consume or block the sibling's delivery.
+  writeFileSync(developmentOutput, "已完成开发");
+  writeFileSync(developmentEdit, "verified edit");
+  writeFileSync(join(home, "lose-progress"), "commit");
+  const resumedQuestion = (await owner.state()).cards
+    .filter(
+      (entry: { title: string; id: number; state: string }) =>
+        entry.title === "开发问题" && entry.state === "open" && entry.id !== questions[1].id,
+    )
+    .at(-1);
+  assert.ok(resumedQuestion);
+  const firstPath = `${first}-worktree-ABC-MULTI-work`;
+  const secondPath = `${second}-worktree-ABC-MULTI-work`;
+  const originalSecond = execFileSync("git", ["rev-parse", "HEAD"], { cwd: secondPath, encoding: "utf8" }).trim();
+  await owner.answer(resumedQuestion.id, { choice: 0 });
+  await drain();
+  assert.notEqual(
+    execFileSync("git", ["rev-parse", "HEAD"], { cwd: firstPath, encoding: "utf8" }).trim(),
+    originalSecond,
+  );
+  assert.ok(
+    !JSON.parse(readFileSync(cmuxState, "utf8")).calls.some(
+      (args: string[]) => args[0] === "rename-workspace" && args.at(-1)?.includes("已完成"),
+    ),
+    "item must remain open while the sibling has not finished",
+  );
+  assert.equal(
+    execFileSync("git", ["rev-parse", "HEAD"], { cwd: secondPath, encoding: "utf8" }).trim(),
+    originalSecond,
+  );
+  const retry = (await owner.state()).cards.find(
+    (entry: { title: string; state: string }) => entry.title === "请核对工作项和访问权限" && entry.state === "open",
+  );
+  assert.ok(retry, "lost ACK must offer recovery");
+  await owner.answer(questions[1].id, { choice: 0 });
+  await drain();
+  assert.notEqual(
+    execFileSync("git", ["rev-parse", "HEAD"], { cwd: secondPath, encoding: "utf8" }).trim(),
+    originalSecond,
+    "sibling must still install its own commit",
+  );
+  const secondCommit = execFileSync("git", ["rev-parse", "HEAD"], { cwd: secondPath, encoding: "utf8" }).trim();
+  await owner.answer(retry.id, { choice: 0 });
+  await drain();
+  assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: secondPath, encoding: "utf8" }).trim(), secondCommit);
+  assert.equal(
+    material()
+      .filter((entry) => entry.cwd === realpathSync(firstPath))
+      .at(-1)?.session,
+    initial.session,
+  );
+  assert.ok(
+    JSON.parse(readFileSync(cmuxState, "utf8")).calls.some(
+      (args: string[]) => args[0] === "rename-workspace" && args.at(-1)?.includes("已完成"),
+    ),
+  );
+  const commits = readFileSync(progressLog, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line))
+    .filter((entry) => entry.data.activity.content.startsWith("本地提交："));
+  assert.equal(commits.length, 3);
+  assert.deepEqual(commits[0], commits[2], "lost ACK must retry its original writeback");
+  assert.equal(new Set(commits.map((entry) => entry.metadata.idempotencyKey)).size, 2);
 });
 
 test("a blocked assignment needs the owner's current prerequisite decision", async (t) => {

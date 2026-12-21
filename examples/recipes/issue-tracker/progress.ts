@@ -16,7 +16,7 @@ type Request = { id: string; key: string; content: string };
 export function publishProgress(
   stateDir: string,
   id: string,
-  milestone: "agreement" | "commit" | `realignment:${string}`,
+  milestone: "agreement" | "commit" | `commit:${string}` | `realignment:${string}`,
   content: string,
   publish: (request: Request) => void,
   checkpointKind?: "realignment",
