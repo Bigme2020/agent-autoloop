@@ -25,7 +25,12 @@ import { resumeDispatch } from "./resume.ts";
 import { prepareWorkspace, workspaceStateDir } from "./workspace.ts";
 import { localInstallBlock } from "./local-install-proof.ts";
 import { conflictAgreementCurrent, conflictSnapshotForAgreement } from "./conflict-freshness.ts";
-import { includedChildUnavailable, materialsChanged, unresolvedScopeExpansion } from "./material-comparison.ts";
+import {
+  includedChildUnavailable,
+  materialLineage,
+  materialsChanged,
+  unresolvedScopeExpansion,
+} from "./material-comparison.ts";
 import { verifyDesign } from "./design-evidence.ts";
 import { confirmedWorkProject, projectWorkAgreement, workDevelopmentIdentity } from "./work-plan.ts";
 
@@ -297,6 +302,7 @@ try {
       (includedChildUnavailable(result.materials, agreementText) ||
         unresolvedScopeExpansion(result.scopeExpansion, agreementText) ||
         !previousMaterials ||
+        (projectRepo && !isDeepStrictEqual(materialLineage(previousMaterials), materialLineage(result.materials))) ||
         materialsChanged(previousMaterials, result.materials, agreementText) ||
         !conflictCurrent?.(result.materials));
     const temp = `${materialPath}.${process.pid}.tmp`;

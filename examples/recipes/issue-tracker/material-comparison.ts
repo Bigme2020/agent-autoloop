@@ -1,4 +1,11 @@
-type MaterialItem = { title: string; description: string; titleDocumentUrl?: string | null };
+type MaterialItem = {
+  id?: string;
+  parentId?: string | null;
+  rootId?: string;
+  title: string;
+  description: string;
+  titleDocumentUrl?: string | null;
+};
 type Materials = {
   item: MaterialItem;
   parents: MaterialItem[];
@@ -67,6 +74,10 @@ export function materialContent(materials: Materials) {
         )
       : materials.documents,
   };
+}
+
+export function materialLineage({ item, parents }: Materials) {
+  return [item, ...parents].map(({ id, parentId, rootId }) => [id, parentId, rootId]);
 }
 
 export function documentUrls(items: MaterialItem[]) {

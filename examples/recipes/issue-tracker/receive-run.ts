@@ -86,6 +86,7 @@ import { readableScreenshot, readScreenshot, readScreenshotSource } from "./scre
 import {
   includedChildUnavailable,
   materialContent,
+  materialLineage,
   materialsChanged,
   unresolvedScopeExpansion,
 } from "./material-comparison.ts";
@@ -1725,12 +1726,13 @@ receiver: try {
             : answer;
         })
       : [];
-    const workRole = assignmentEnabled
+    const roleMaterials = assignmentEnabled ? materialContent(result.materials) : undefined;
+    const workRole = roleMaterials
       ? resolveWorkRole({
           item: result.item,
           memberId: config.memberId,
           materialSnapshot: createHash("sha256")
-            .update(JSON.stringify(materialContent(result.materials)))
+            .update(JSON.stringify([materialLineage(result.materials), roleMaterials.item, roleMaterials.parents]))
             .digest("hex"),
           reference,
           generation,
@@ -2066,6 +2068,8 @@ receiver: try {
       (!route.materials ||
         includedChildUnavailable(result.materials, authenticatedAgreement) ||
         unresolvedScopeExpansion(result.scopeExpansion, authenticatedAgreement) ||
+        (assignmentEnabled &&
+          !isDeepStrictEqual(materialLineage(route.materials), materialLineage(result.materials))) ||
         materialsChanged(route.materials, result.materials, authenticatedAgreement) ||
         (route.kind !== "design" && !authenticatedAgreement))
     ) {
@@ -2760,6 +2764,8 @@ receiver: try {
           route?.materials &&
           createHash("sha256").update(JSON.stringify(route.materials)).digest("hex") === agreement.materialSnapshot &&
           !includedChildUnavailable(fresh.materials, agreement.text) &&
+          (!assignmentEnabled ||
+            isDeepStrictEqual(materialLineage(route.materials), materialLineage(fresh.materials))) &&
           !materialsChanged(route.materials, fresh.materials, agreement.text);
         const verifyUninstalledIntent = (intent: { head: string; commit: string }) => {
           refTransaction(intent.head);
