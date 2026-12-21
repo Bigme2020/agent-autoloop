@@ -1,4 +1,4 @@
-// Failure modes: an unclaimed, stale, or reassigned tracker item creates a worktree; retries lose changes; the launcher receives an unprepared task worktree.
+// Failure modes: analysis creates a worktree before the project is confirmed; an unclaimed, stale, or reassigned item creates a worktree; retries lose changes; the launcher receives an unprepared worktree.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { workspaceStateDir } from "../examples/recipes/issue-tracker/workspace.ts";
-import { IneligibleItem, receive } from "../examples/recipes/issue-tracker/receive.ts";
+import { IneligibleItem, inspectWorkItem, receive } from "../examples/recipes/issue-tracker/receive.ts";
 import type { WorkItem } from "../examples/recipes/issue-tracker/eligibility.ts";
 
 test("confirmed loss on a relevant ancestor stops the child; unreadable detail stays recoverable", async () => {
@@ -107,6 +107,56 @@ test("intake rejects stale parent scope before creating a workspace", async () =
     child = { ...child, ownerId: "me" };
     await assert.rejects(receive(context, config, tracker), /scope changed/);
     assert.equal(existsSync(join(home, "repo-worktree-root-root")), false);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("analysis reads the current work item without fetching or creating a development worktree", async () => {
+  const home = mkdtempSync(join(tmpdir(), "issue-analysis-"));
+  try {
+    const repo = join(home, "repo");
+    execFileSync("git", ["init", repo]);
+    const item: WorkItem & { treeVersion: number } = {
+      id: "A-1",
+      rootId: "A-1",
+      parentId: null,
+      title: "Avatar frontend",
+      type: "ITEM",
+      categoryId: "avatar",
+      ownerId: "me",
+      collaborators: [],
+      description: "Implement the frontend entry",
+      status: "TODO",
+      deletedAt: null,
+      treeVersion: 1,
+    };
+    const tracker = {
+      async detail() {
+        return { data: item };
+      },
+      async search() {
+        return {
+          metadata: { page: { offset: 0, total: 1, nextOffset: null } },
+          data: { items: [item], treeItems: [] },
+        };
+      },
+    };
+    const context = {
+      events: [
+        {
+          source: "issue-tracker",
+          type: "issue.ready",
+          detail: JSON.stringify({ id: item.id, excluded: [], unassigned: [] }),
+        },
+      ],
+      answers: [],
+    };
+    const inspected = await inspectWorkItem(context, { repo, categoryId: "avatar", memberId: "me" }, tracker);
+    assert.equal(inspected.item.id, item.id);
+    assert.equal(inspected.materials.item.description, item.description);
+    assert.equal(existsSync(workspaceStateDir(repo)), false);
+    assert.equal(existsSync(join(home, "repo-worktree-A-1-avatar-frontend")), false);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
