@@ -1,6 +1,6 @@
 type Assignment = { memberId: string; role: "frontend" | "backend"; evidence: string };
 type Dependency = { project: string; missing: string; reason: string; condition: string; ready: boolean };
-type Work = { project: string; scope: string; dependencies: Dependency[] };
+type Work = { project: string; scope: string; acceptance?: string; dependencies: Dependency[] };
 type Facts = { memberId: string; assignments: Assignment[]; work: Work[] };
 
 export function explicitAvatarMarketRoles(item: { title: string; description?: string | null }) {

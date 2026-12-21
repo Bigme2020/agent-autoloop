@@ -126,7 +126,7 @@ writeFileSync(
 );
 writeFileSync(
   launcher,
-  `#!${process.execPath}\nimport {spawn,spawnSync} from 'node:child_process'; import {existsSync,readFileSync,writeFileSync,appendFileSync} from 'node:fs'; if(process.env.ISSUE_TRACKER_RECEIVER_CONFIG || process.env.ISSUE_TRACKER_SOURCE_KEY_FILE) process.exit(9); const phase=process.argv[2]; if(phase==='preflight') {console.log(JSON.stringify({uid:process.getuid()+1,writable:[]})); process.exit(0);} appendFileSync(process.env.FAKE_LAUNCH_LOG ?? ${JSON.stringify(launchLog)},phase+'\\n'); appendFileSync(${JSON.stringify(itemLaunchLog)},JSON.stringify({phase,cwd:process.cwd()})+'\\n'); const terminal=process.argv.some(a=>a.endsWith('/alignment-lifecycle.ts')); if(phase==='development' && !terminal && process.argv.includes('-p')) {writeFileSync(${JSON.stringify(join(home, "agreement.json"))},readFileSync(3)); writeFileSync(${JSON.stringify(developmentContext)},readFileSync(4)); if(existsSync(${JSON.stringify(developmentEdit)})) writeFileSync('file',readFileSync(${JSON.stringify(developmentEdit)})); if(existsSync(${JSON.stringify(developmentRefAction)})) {const a=JSON.parse(readFileSync(${JSON.stringify(developmentRefAction)},'utf8')); const r=spawnSync('git',['update-ref',a.ref,a.next,a.old]); if(r.status!==0) process.exit(10);}} const output=${JSON.stringify(alignmentOutput)};
+  `#!${process.execPath}\nimport {spawn,spawnSync} from 'node:child_process'; import {existsSync,readFileSync,writeFileSync,appendFileSync} from 'node:fs'; if(process.env.ISSUE_TRACKER_RECEIVER_CONFIG || process.env.ISSUE_TRACKER_SOURCE_KEY_FILE) process.exit(9); const phase=process.argv[2]; if(phase==='preflight') {console.log(JSON.stringify({uid:process.getuid()+1,writable:[]})); process.exit(0);} appendFileSync(process.env.FAKE_LAUNCH_LOG ?? ${JSON.stringify(launchLog)},phase+'\\n'); appendFileSync(${JSON.stringify(itemLaunchLog)},JSON.stringify({phase,cwd:process.cwd()})+'\\n'); const terminal=process.argv.some(a=>a.endsWith('/alignment-lifecycle.ts')); if(phase==='development' && !terminal && process.argv.includes('-p')) {writeFileSync(${JSON.stringify(join(home, "development-args.json"))},JSON.stringify(process.argv));writeFileSync(${JSON.stringify(join(home, "agreement.json"))},readFileSync(3)); writeFileSync(${JSON.stringify(developmentContext)},readFileSync(4)); if(existsSync(${JSON.stringify(developmentEdit)})) writeFileSync('file',readFileSync(${JSON.stringify(developmentEdit)})); if(existsSync(${JSON.stringify(developmentRefAction)})) {const a=JSON.parse(readFileSync(${JSON.stringify(developmentRefAction)},'utf8')); const r=spawnSync('git',['update-ref',a.ref,a.next,a.old]); if(r.status!==0) process.exit(10);}} const output=${JSON.stringify(alignmentOutput)};
 // Match the installed launcher's lifetime when the caller times out.
 const recover = process.argv[6] === '--recover';
 if (recover) {
@@ -3068,10 +3068,11 @@ test("assignment card separates ready work and launches only the confirmed proje
           text: "范围：头像购买\n验收项：显示头像\n待验项：联调",
           options: ["确认整份约定", "继续讨论"],
           work: [
-            { project: "other-frontend", scope: "头像预览", dependencies: [] },
+            { project: "other-frontend", scope: "头像预览", acceptance: "预览显示头像", dependencies: [] },
             {
               project: "other-frontend",
               scope: "购买联调",
+              acceptance: "购买成功",
               dependencies: [
                 {
                   project: "backend",
@@ -3103,6 +3104,8 @@ test("assignment card separates ready work and launches only the confirmed proje
   const card = (await owner.state()).cards.find((entry: { title: string }) => entry.title === "确认需求");
   assert.ok(card);
   assert.match(card.text, /头像预览/);
+  assert.match(card.text, /预览显示头像/);
+  assert.doesNotMatch(card.text, /范围：头像购买|验收项：显示头像/);
   assert.match(card.text, /购买联调/);
   assert.match(card.text, /购买接口/);
   assert.match(card.text, /没有接口无法购买/);
@@ -3123,6 +3126,14 @@ test("assignment card separates ready work and launches only the confirmed proje
   await drain();
   assert.doesNotMatch(git("worktree", "list", "--porcelain"), /ABC-PARTIAL/);
   assert.match(otherWorktrees(), /other-frontend-worktree-ABC-PARTIAL-work/);
+  const developmentArgs: string[] = JSON.parse(readFileSync(join(home, "development-args.json"), "utf8"));
+  assert.equal(developmentArgs[developmentArgs.indexOf("--tools") + 1], "read,write,bash");
+  const developmentAgreement = JSON.parse(readFileSync(join(home, "agreement.json"), "utf8"));
+  assert.match(developmentAgreement.text, /范围：可先做：other-frontend · 头像预览/);
+  assert.match(developmentAgreement.text, /验收项：预览显示头像/);
+  assert.doesNotMatch(developmentAgreement.text, /范围：头像购买|验收项：显示头像/);
+  assert.equal(developmentAgreement.workPlan.ready[0].acceptance, "预览显示头像");
+  assert.equal(developmentAgreement.workPlan.waiting[0].scope, "购买联调");
   assert.match(
     readFileSync(itemLaunchLog, "utf8"),
     /"phase":"development","cwd":"[^"]*other-frontend-worktree-ABC-PARTIAL-work"/,

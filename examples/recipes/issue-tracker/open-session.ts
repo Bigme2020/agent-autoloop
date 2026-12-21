@@ -170,7 +170,7 @@ try {
         typeof agreement.materialSnapshot !== "string"
       )
         throw new Error("Development state does not match the assigned work item");
-      projectRepo = confirmedWorkProject(config.businessProjects, agreement.workPlan);
+      projectRepo = confirmedWorkProject(config.businessProjects, agreement.workPlan, config);
       expectedSnapshot = agreement.materialSnapshot;
     }
     alignmentCwd = alignment.path;

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { isAbsolute } from "node:path";
+import { accessSync, constants, lstatSync } from "node:fs";
 import { assignAvatarMarket } from "../avatar-market/work-assignment.ts";
 
 type DraftWork = Parameters<typeof assignAvatarMarket>[0]["work"][number];
@@ -20,7 +21,27 @@ export function workProjects(input: unknown) {
   return projects;
 }
 
-export function confirmedWorkProject(projects: unknown, plan: unknown) {
+function executionBinding(value: unknown) {
+  if (!object(value) || !label(value.developmentTools)) throw new Error("Missing development configuration");
+  if (value.workspaceSetup !== undefined) {
+    if (typeof value.workspaceSetup !== "string" || !isAbsolute(value.workspaceSetup))
+      throw new Error("Untrusted workspace setup");
+    accessSync(value.workspaceSetup, constants.X_OK);
+    const setup = lstatSync(value.workspaceSetup);
+    if (!setup.isFile() || (setup.uid !== 0 && setup.uid !== process.getuid?.()) || setup.mode & 0o022)
+      throw new Error("Untrusted workspace setup");
+  }
+  return [
+    value.workspaceSetup ?? null,
+    value.developmentTools,
+    value.developmentSkill ?? null,
+    value.frontendSkill ?? null,
+    value.developmentLauncher ?? null,
+    value.developmentSessionDir ?? null,
+  ];
+}
+
+export function confirmedWorkProject(projects: unknown, plan: unknown, execution: unknown) {
   if (
     !object(plan) ||
     !Array.isArray(plan.projects) ||
@@ -34,6 +55,7 @@ export function confirmedWorkProject(projects: unknown, plan: unknown) {
   const project = plan.projects[0];
   const repo = workProjects(projects).get(project);
   if (
+    JSON.stringify(plan.execution) !== JSON.stringify(executionBinding(execution)) ||
     !repo ||
     JSON.stringify(plan.targets) !== JSON.stringify([[project, repo]]) ||
     !plan.ready.every(
@@ -49,6 +71,7 @@ export function confirmedWorkProject(projects: unknown, plan: unknown) {
 }
 
 export function proposeWorkPlan(input: {
+  execution: unknown;
   draft: unknown;
   memberId: string;
   evidence: readonly string[];
@@ -58,7 +81,8 @@ export function proposeWorkPlan(input: {
   generation: string | undefined;
   answers: { about?: unknown; title?: unknown; options?: unknown; choice?: unknown; supersededBy?: unknown }[];
 }) {
-  const work: DraftWork[] = [];
+  const execution = executionBinding(input.execution);
+  const work: (DraftWork & { acceptance?: string })[] = [];
   if (!Array.isArray(input.draft) || input.draft.length === 0 || input.draft.length > 8) return undefined;
   for (const value of input.draft) {
     if (
@@ -66,6 +90,7 @@ export function proposeWorkPlan(input: {
       !label(value.project) ||
       !input.projects.has(value.project) ||
       !label(value.scope) ||
+      (value.acceptance !== undefined && !label(value.acceptance)) ||
       !Array.isArray(value.dependencies) ||
       value.dependencies.length > 8
     )
@@ -83,7 +108,12 @@ export function proposeWorkPlan(input: {
       const { project, missing, reason, condition } = dependency;
       dependencies.push({ project, missing, reason, condition, ready: false });
     }
-    work.push({ project: value.project, scope: value.scope, dependencies });
+    work.push({
+      project: value.project,
+      scope: value.scope,
+      dependencies,
+      ...(value.acceptance ? { acceptance: value.acceptance } : {}),
+    });
   }
   const assignments = input.evidence.map((evidence) => ({
     memberId: input.memberId,
@@ -128,17 +158,23 @@ export function proposeWorkPlan(input: {
         ...entry,
         dependencies: entry.dependencies.map((dependency) => ({ ...dependency, ready: true })),
       }));
+  if (work.length > 1 && ready.some((entry) => !entry.acceptance)) return undefined;
   const waiting = plan.ready.length ? plan.waiting : [];
   const projects = [...new Set(ready.map((entry) => entry.project))];
   return {
     kind: "ready" as const,
     plan: {
+      execution,
       ready,
       waiting,
       projects,
       targets: [...input.projects].filter(([project]) => projects.includes(project)),
       ...(verified ? { prerequisites: identity } : {}),
     },
+    acceptance: ready
+      .map((entry) => entry.acceptance)
+      .filter(Boolean)
+      .join("；"),
     scope: `${ready.map((entry) => `${entry.project} · ${entry.scope}`).join("；")}。前端分工依据：${evidence}`,
     followup: waiting.length
       ? waitingLines.join("；")
