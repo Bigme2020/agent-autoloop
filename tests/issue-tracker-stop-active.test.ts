@@ -141,6 +141,67 @@ function deps(directory: string, detail: (id: string) => Promise<unknown>, cance
   return { dependencies, calls };
 }
 
+test("a timer driving confirmed development is stopped by its protected project route", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "issue-stop-project-timer-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const { dependencies, calls } = deps(directory, async () => ({ ...item, status: "CANCELLED" }));
+  const token = "a".repeat(64);
+  const reference = `issue-tracker-dispatch:${"b".repeat(64)}`;
+  const wake = `issue-pending:${token}`;
+  const event = { source: "issue-tracker", type: "timer.due" };
+  const pending = join(directory, "pending-dispatches");
+  const routes = join(directory, "agreement-routes");
+  mkdirSync(pending);
+  mkdirSync(routes);
+  const answer = { card: 2, title: "确认需求", options: ["确认", "继续讨论"], choice: 0 };
+  writeFileSync(
+    join(pending, `${token}.json`),
+    JSON.stringify({ reference, answer: { ...answer, about: `${reference}\nissue-route:${token}` } }),
+  );
+  const route = {
+    reference,
+    itemId: item.id,
+    kind: "agreement",
+    project: "preview",
+    hash: "c".repeat(64),
+    title: answer.title,
+    options: answer.options,
+  };
+  const facts = (eventId: number) => [
+    {
+      changes: [
+        { table: "events", key: "78", row: { ...event, id: 78, key: "timer:12", subject: "preview" } },
+        {
+          table: "timers",
+          key: "12",
+          row: {
+            id: 12,
+            event_id: eventId,
+            rule: run.rule,
+            lane: "preview",
+            source: event.source,
+            key: wake,
+            about: wake,
+          },
+        },
+        { table: "run_events", key: "41:78", row: { run_id: 41, event_id: 78 } },
+        { table: "runs", key: "41", row: { id: 41 } },
+      ],
+    },
+  ];
+  dependencies.state = async () => ({ runs: [{ ...run, events: [event] }] });
+  dependencies.why = async () => facts(78);
+  await stopActiveRuns(dependencies);
+  assert.deepEqual(calls, [], "the timer alone cannot identify an item to stop");
+  writeFileSync(join(routes, `${token}.json`), JSON.stringify(route));
+  dependencies.why = async () => facts(77);
+  await stopActiveRuns(dependencies);
+  assert.deepEqual(calls, [], "the route must belong to this exact event");
+  dependencies.why = async () => facts(78);
+  assert.deepEqual(await stopActiveRuns(dependencies), { stopped: [item.id], paused: [] });
+  assert.deepEqual(calls, [`cancel:${run.id}`, `notice:${item.id}:${item.title}`]);
+});
+
 test("mid-launch reassignment cancels only the run linked to the current stopped resume event", async () => {
   const dir = mkdtempSync(join(tmpdir(), "issue-stop-resume-"));
   try {

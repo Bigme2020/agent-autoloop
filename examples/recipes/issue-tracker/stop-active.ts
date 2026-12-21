@@ -23,7 +23,7 @@ import {
   withStopFence,
   withStopFenceAsync,
 } from "./stop-fence.ts";
-import { resumeEventId, resumeSubject, stoppedResume, validChallenge } from "./stopped-resume.ts";
+import { resumeEventId, resumeGeneration, resumeSubject, stoppedResume, validChallenge } from "./stopped-resume.ts";
 import { lockStopNotification } from "./stop-notification.ts";
 
 type RunEvent = { source: string; type: string };
@@ -57,11 +57,64 @@ const object = (value: unknown): Record<string, unknown> | null =>
 function trackerEvent(event: RunEvent): boolean {
   return event.source === "issue-tracker" && ["issue.ready", "issue.resume"].includes(event.type);
 }
+function projectTimerItem(stateDirectory: string, rule: string, event: Record<string, unknown>, facts: Fact[]) {
+  if (event.type !== "timer.due" || typeof event.key !== "string") return;
+  const timerId = /^timer:([1-9][0-9]*)$/.exec(event.key)?.[1];
+  if (!timerId) return;
+  const timer = object(
+    facts.flatMap(({ changes }) => changes).findLast((change) => change.table === "timers" && change.key === timerId)
+      ?.row,
+  );
+  if (
+    !timer ||
+    String(timer.id) !== timerId ||
+    timer.event_id !== event.id ||
+    timer.rule !== rule ||
+    timer.lane !== event.subject ||
+    timer.source !== event.source ||
+    typeof timer.about !== "string"
+  )
+    return;
+  const pendingKey = /^issue-pending:([a-f0-9]{64})$/.exec(timer.about)?.[1];
+  if (!pendingKey) return;
+  try {
+    const pending = object(
+      JSON.parse(readFileSync(join(stateDirectory, "pending-dispatches", `${pendingKey}.json`), "utf8")),
+    );
+    const answer = object(pending?.answer);
+    if (typeof answer?.about !== "string" || answer.choice !== 0) return;
+    const match = /^(issue-tracker-dispatch:[a-f0-9]{64})\nissue-route:([a-f0-9]{64})$/.exec(answer.about);
+    if (!match || pending?.reference !== match[1]) return;
+    const route = object(
+      JSON.parse(readFileSync(join(stateDirectory, "agreement-routes", `${match[2]}.json`), "utf8")),
+    );
+    if (
+      !route ||
+      route.kind !== "agreement" ||
+      route.reference !== match[1] ||
+      typeof route.hash !== "string" ||
+      !/^[a-f0-9]{64}$/.test(route.hash) ||
+      typeof route.project !== "string" ||
+      !route.project ||
+      typeof route.itemId !== "string" ||
+      !route.itemId ||
+      route.title !== answer.title ||
+      JSON.stringify(route.options) !== JSON.stringify(answer.options) ||
+      route.generation !== resumeGeneration(stateDirectory, route.itemId)
+    )
+      return;
+    return route.itemId;
+  } catch {
+    // Missing or unreadable receiver state does not prove the identity of this claim.
+  }
+}
+
 function runEventBinding(
   run: { id: number; events?: RunEvent[] },
   facts: Fact[],
   condition: CancelCondition,
   currentChallenge: (id: string) => string | undefined,
+  timerBinding?: { stateDirectory: string; rule: string },
 ): { id: string; challenge?: string } | null {
   const linked = new Set<number>();
   let hasRun = false;
@@ -109,6 +162,13 @@ function runEventBinding(
       : [];
   });
   if (resumes.length) return resumes.length === 1 ? resumes[0] : null;
+  if (timerBinding && members.length && members.every((event) => event?.type === "timer.due")) {
+    const items = members.map(
+      (event) => event && projectTimerItem(timerBinding.stateDirectory, timerBinding.rule, event, facts),
+    );
+    const id = items[0];
+    return id && items.every((item) => item === id) ? { id } : null;
+  }
   const event = members.length === 1 ? members[0] : undefined;
   if (event?.source !== "issue-tracker" || event.type !== "issue.ready") return null;
   try {
@@ -422,7 +482,8 @@ export async function stopActiveRuns(
       run.events.length === 1
         ? trackerEvent(run.events[0])
         : run.events.some((event) => event.source === "issue-tracker" && event.type === "issue.resume");
-    if (!relevant && run.events.length < 20) continue;
+    const canBeProjectTimer = run.events.length > 0 && run.events.every((event) => event.type === "timer.due");
+    if (!relevant && !canBeProjectTimer && run.events.length < 20) continue;
     const condition = cancelCondition(run.cancelCondition);
     if (!condition) {
       paused.push(String(run.id));
@@ -434,7 +495,9 @@ export async function stopActiveRuns(
       facts,
       condition,
       (id) => stoppedResume(deps.stateDirectory, id, undefined, true)?.challenge,
+      { stateDirectory: deps.stateDirectory, rule: deps.rule },
     );
+    if (!item && !relevant && canBeProjectTimer) continue;
     if (item && pendingItems.has(item.id)) continue;
     if (!item || (item.challenge && stoppedResume(deps.stateDirectory, item.id)?.challenge !== item.challenge)) {
       paused.push(String(run.id));

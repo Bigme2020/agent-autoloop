@@ -4044,7 +4044,7 @@ receiver: try {
                 }
                 if (rulingText.length) lines[1] += `。已确认的裁定：${rulingText.join("；")}`;
                 const fullText = lines.join("\n");
-                if ([...fullText].length > 4000) return shorterAgreementQuestion();
+                if ([...text.trimEnd()].length > 4000) return shorterAgreementQuestion();
                 const rulingCheck = rulings.length
                   ? verifyRulingDraft(entry.title, text.trimEnd(), rulings)
                   : undefined;

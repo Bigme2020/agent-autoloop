@@ -34,7 +34,7 @@ import {
 } from "node:fs";
 import { basename, join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { after, test } from "node:test";
+import { after, test, type TestContext } from "node:test";
 import { setup } from "./helpers.ts";
 import { screenshotReaderFixture } from "./screenshot-reader-fixture.ts";
 import { hubClient } from "../protocol/client.ts";
@@ -45,6 +45,7 @@ import { poll } from "../examples/recipes/issue-tracker/poll.ts";
 import { proveLocalCommitInstall } from "../examples/recipes/issue-tracker/local-install-proof.ts";
 import { publishRealignmentProgress } from "../examples/recipes/issue-tracker/progress.ts";
 import { resumeDispatch } from "../examples/recipes/issue-tracker/resume.ts";
+import { stopActiveRuns } from "../examples/recipes/issue-tracker/stop-active.ts";
 import { stopFencePath } from "../examples/recipes/issue-tracker/stop-fence.ts";
 
 const screenshotReader = screenshotReaderFixture();
@@ -3196,12 +3197,16 @@ test("assignment card separates ready work and launches only the confirmed proje
   assert.equal(reopened.status, 0, reopened.stderr);
 });
 
-test("one confirmation starts a separate development round for each ready project", async (t) => {
+test("one confirmation starts a separate development round for each ready project", (t) => multiProjectFlow(t, false));
+test("loss of eligibility stops a timer-driven project and fences the queued sibling", (t) =>
+  multiProjectFlow(t, true));
+
+async function multiProjectFlow(t: TestContext, stopBeforeLaunch: boolean) {
   const originalConfig = readFileSync(configPath, "utf8");
-  const id = "ABC-MULTI";
-  const analysisCwd = join(home, "analysis-multi");
-  const first = join(home, "multi-first");
-  const second = join(home, "multi-second");
+  const id = stopBeforeLaunch ? "ABC-MULTI-STOP" : "ABC-MULTI";
+  const analysisCwd = join(home, `analysis-${id}`);
+  const first = join(home, `multi-first-${id}`);
+  const second = join(home, `multi-second-${id}`);
   for (const path of [first, second]) execFileSync("git", ["clone", join(home, "remote.git"), path]);
   mkdirSync(analysisCwd);
   writeFileSync(
@@ -3239,6 +3244,7 @@ test("one confirmation starts a separate development round for each ready projec
     })}\n\`\`\``,
   );
   const multiProjectLog = join(home, "multi-project.log");
+  const deferred = `${cmuxState}.cancel-fixture`;
   for (const path of [cmuxState, piLog, launchLog, itemLaunchLog, multiProjectLog]) rmSync(path, { force: true });
   writeFileSync(`${cmuxState}.multi-development`, "");
   t.after(() => {
@@ -3252,6 +3258,8 @@ test("one confirmation starts a separate development round for each ready projec
       itemLaunchLog,
       `${cmuxState}.multi-development`,
       multiProjectLog,
+      `${deferred}.defer`,
+      `${deferred}.command`,
       developmentOutput,
       developmentEdit,
       join(home, "lose-progress"),
@@ -3261,7 +3269,7 @@ test("one confirmation starts a separate development round for each ready projec
   const worktrees = (cwd: string) =>
     execFileSync("git", ["worktree", "list", "--porcelain"], { cwd, encoding: "utf8" });
   await source.event({
-    id: "assigned-multi",
+    id: `assigned-${id}`,
     type: "issue.ready",
     subject: id,
     summary: "ready",
@@ -3273,17 +3281,55 @@ test("one confirmation starts a separate development round for each ready projec
   assert.match(card.text, /头像预览/);
   assert.match(card.text, /购买入口/);
   assert.match(card.text, /购买联调/);
-  assert.doesNotMatch(worktrees(first), /ABC-MULTI/);
-  assert.doesNotMatch(worktrees(second), /ABC-MULTI/);
+  assert.doesNotMatch(worktrees(first), /-worktree-ABC-MULTI/);
+  assert.doesNotMatch(worktrees(second), /-worktree-ABC-MULTI/);
   await owner.answer(card.id, { choice: 1 });
   await drain();
   const confirmation = (await owner.state()).cards.find(
     (entry: { title: string; id: number }) => entry.title === "确认需求" && entry.id !== card.id,
   );
   assert.ok(confirmation);
-  assert.doesNotMatch(worktrees(first), /ABC-MULTI/);
-  assert.doesNotMatch(worktrees(second), /ABC-MULTI/);
+  assert.doesNotMatch(worktrees(first), /-worktree-ABC-MULTI/);
+  assert.doesNotMatch(worktrees(second), /-worktree-ABC-MULTI/);
+  if (stopBeforeLaunch) writeFileSync(`${deferred}.defer`, "");
   await owner.answer(confirmation.id, { choice: 0 });
+  if (stopBeforeLaunch) {
+    const stateDirectory = join(repo, ".git", "issue-tracker-workspaces");
+    const deadline = Date.now() + 15_000;
+    while (!existsSync(`${deferred}.command`) && Date.now() < deadline) {
+      await worker.tick();
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    const command = readFileSync(`${deferred}.command`, "utf8");
+    const [active] = worker.entries();
+    assert.ok(active);
+    const cancelled = { ...item, id, rootId: id, title: "前端：头像购买", status: "CANCELLED" };
+    writeFileSync(itemPath, JSON.stringify(cancelled));
+    const stopped = await stopActiveRuns({
+      state: () => owner.state(),
+      why: (run) => owner.why(run),
+      detail: async (target) => {
+        assert.equal(target, id);
+        return cancelled;
+      },
+      cancel: (run, condition, attempt) => owner.cancel(run, condition, attempt),
+      notify: () => {},
+      stateDirectory,
+      rule: "Receive",
+      categoryId: item.categoryId,
+      memberId: item.ownerId,
+    });
+    assert.deepEqual(stopped, { stopped: [id], paused: [] });
+    await drain();
+    const run = (await owner.state()).runs.find((entry: { id: number }) => entry.id === active.run);
+    assert.equal(run?.state, "cancelled");
+    assert.equal(spawnSync("/bin/sh", ["-c", command], { timeout: 2000 }).status, 0);
+    await worker.tick();
+    await drain();
+    assert.equal(existsSync(multiProjectLog), false);
+    assert.equal([first, second].filter((cwd) => worktrees(cwd).includes(`worktree-${id}-work`)).length, 1);
+    return;
+  }
   try {
     await drain(() => {
       const launches = readFileSync(itemLaunchLog, "utf8")
@@ -3382,15 +3428,14 @@ test("one confirmation starts a separate development round for each ready projec
   writeFileSync(developmentOutput, "已完成开发");
   writeFileSync(developmentEdit, "verified edit");
   writeFileSync(join(home, "lose-progress"), "commit");
-  const resumedQuestion = (await owner.state()).cards
-    .filter(
-      (entry: { title: string; id: number; state: string }) =>
-        entry.title === "开发问题" && entry.state === "open" && entry.id !== questions[1].id,
-    )
-    .at(-1);
+  const resumedQuestion = (await owner.state()).cards.find(
+    (entry: { title: string; id: number; state: string }) =>
+      entry.id > questions[1].id && entry.title === "开发问题" && entry.state === "open",
+  );
   assert.ok(resumedQuestion);
-  const firstPath = `${first}-worktree-ABC-MULTI-work`;
-  const secondPath = `${second}-worktree-ABC-MULTI-work`;
+  const firstPath = initial.cwd;
+  const secondPath = launches.find(({ cwd }) => cwd !== firstPath)?.cwd;
+  assert.ok(secondPath);
   const originalSecond = execFileSync("git", ["rev-parse", "HEAD"], { cwd: secondPath, encoding: "utf8" }).trim();
   await owner.answer(resumedQuestion.id, { choice: 0 });
   await drain();
@@ -3409,7 +3454,8 @@ test("one confirmation starts a separate development round for each ready projec
     originalSecond,
   );
   const retry = (await owner.state()).cards.find(
-    (entry: { title: string; state: string }) => entry.title === "请核对工作项和访问权限" && entry.state === "open",
+    (entry: { title: string; id: number; state: string }) =>
+      entry.id > resumedQuestion.id && entry.title === "请核对工作项和访问权限" && entry.state === "open",
   );
   assert.ok(retry, "lost ACK must offer recovery");
   await owner.answer(questions[1].id, { choice: 0 });
@@ -3438,11 +3484,11 @@ test("one confirmation starts a separate development round for each ready projec
     .trim()
     .split("\n")
     .map((line) => JSON.parse(line))
-    .filter((entry) => entry.data.activity.content.startsWith("本地提交："));
+    .filter((entry) => entry.data.target.id === id && entry.data.activity.content.startsWith("本地提交："));
   assert.equal(commits.length, 3);
   assert.deepEqual(commits[0], commits[2], "lost ACK must retry its original writeback");
   assert.equal(new Set(commits.map((entry) => entry.metadata.idempotencyKey)).size, 2);
-});
+}
 
 test("a blocked assignment needs the owner's current prerequisite decision", async (t) => {
   const originalConfig = readFileSync(configPath, "utf8");
@@ -3502,6 +3548,18 @@ test("a blocked assignment needs the owner's current prerequisite decision", asy
   assert.ok(agreement);
   assert.match(agreement.text, /本人已核对前置条件/);
   assert.doesNotMatch(git("worktree", "list", "--porcelain"), /ABC-DEPENDS/);
+  const confirmation = await chooseDesign(agreement);
+  assert.doesNotMatch(git("worktree", "list", "--porcelain"), /ABC-DEPENDS/);
+  await owner.answer(confirmation.id, { choice: 0 });
+  await drain();
+  assert.match(git("worktree", "list", "--porcelain"), /-worktree-ABC-DEPENDS-work/);
+  assert.equal(
+    readFileSync(itemLaunchLog, "utf8")
+      .trim()
+      .split("\n")
+      .filter((line) => JSON.parse(line).phase === "development").length,
+    1,
+  );
 });
 
 test("automatic alignment requires the launcher", () => {
@@ -3796,9 +3854,8 @@ async function materialConflictFlow(
       writeFileSync(
         repairLauncher,
         readFileSync(launcher, "utf8").replace(
-          "terminal || phase==='development'?['inherit','inherit','inherit',3,4]:['inherit','inherit','inherit',3]",
-          "process.argv.includes('只修正回执，不执行其他工作。')?['inherit','inherit','inherit']:" +
-            "terminal || phase==='development'?['inherit','inherit','inherit',3,4]:['inherit','inherit','inherit',3]",
+          "{stdio:terminal || (phase==='development'",
+          "{stdio:process.argv.includes('只修正回执，不执行其他工作。')?['inherit','inherit','inherit']:terminal || (phase==='development'",
         ),
         { mode: 0o700 },
       );
