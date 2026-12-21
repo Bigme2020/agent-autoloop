@@ -1,3 +1,4 @@
+// Failure mode: a completed sibling blocks reopening an unfinished project's original development session.
 // Failure mode: reusing a development tab loses its protected reopen command and prevents manual continuation.
 // Failure mode: one confirmed multi-project assignment starts fewer than one scoped development round per ready project.
 // Failure mode: partially blocked work hides dependencies or offers the wrong scope for confirmation.
@@ -3458,6 +3459,26 @@ async function multiProjectFlow(t: TestContext, stopBeforeLaunch: boolean) {
       entry.id > resumedQuestion.id && entry.title === "请核对工作项和访问权限" && entry.state === "open",
   );
   assert.ok(retry, "lost ACK must offer recovery");
+  const completedReopen = spawnSync(process.execPath, command, { cwd: firstPath, encoding: "utf8" });
+  assert.notEqual(completedReopen.status, 0, "the installed project's session must remain blocked");
+  const sibling = development.find(({ entry }) => entry.session !== initial.session);
+  assert.ok(sibling);
+  const siblingCommand = [
+    command[0],
+    configPath,
+    "/fake/adapter",
+    stateDir,
+    id,
+    sibling.entry.session,
+    join(stateDir, "sessions"),
+    "development",
+    sibling.route.hash,
+    sibling.token,
+    sibling.entry.window,
+    sibling.entry.workspace,
+  ];
+  const reopenedSibling = spawnSync(process.execPath, siblingCommand, { cwd: secondPath, encoding: "utf8" });
+  assert.equal(reopenedSibling.status, 0, reopenedSibling.stderr);
   await owner.answer(questions[1].id, { choice: 0 });
   await drain();
   assert.notEqual(

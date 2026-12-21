@@ -70,8 +70,10 @@ try {
     throw new Error("工作项已停止，已有改动和会话已保留。");
   };
   const initialStop = readStop();
-  const blocked = localInstallBlock(stateDir, itemId);
-  if (blocked) throw blocked;
+  if (phase === undefined || requestChallenge) {
+    const blocked = localInstallBlock(stateDir, itemId);
+    if (blocked) throw blocked;
+  }
   if (args.length !== 6 && args.length !== 11) throw new Error("Invalid session details");
   if (initialStop && !requestChallenge) rejectStop(initialStop);
   if (requestChallenge) {
@@ -172,6 +174,13 @@ try {
         createHash("sha256").update(JSON.stringify(route.materials)).digest("hex") !== agreement.materialSnapshot)
     )
       throw new Error("Development route changed");
+    const blocked = localInstallBlock(
+      stateDir,
+      itemId,
+      undefined,
+      route.project === undefined ? undefined : { project: route.project, agreement: hash },
+    );
+    if (blocked) throw blocked;
     if (config.analysisCwd !== undefined) {
       if (
         realpathSync(stateDir) !== realpathSync(workspaceStateDir(config.repo)) ||
