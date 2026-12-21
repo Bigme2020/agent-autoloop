@@ -1,6 +1,7 @@
-import { readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { isAbsolute } from "node:path";
 import { trackerFromEvents } from "./adapter.ts";
-import { IneligibleItem, receive } from "./receive.ts";
+import { IneligibleItem, inspectWorkItem, receive } from "./receive.ts";
 
 type Events = Parameters<typeof trackerFromEvents>[0];
 type Pi = {
@@ -24,7 +25,11 @@ export default function extension(pi: Pi) {
         typeof config.memberId !== "string" ||
         !config.memberId ||
         typeof config.classifierModel !== "string" ||
-        !config.classifierModel
+        !config.classifierModel ||
+        (config.analysisCwd !== undefined &&
+          (typeof config.analysisCwd !== "string" ||
+            !isAbsolute(config.analysisCwd) ||
+            !statSync(config.analysisCwd).isDirectory()))
       )
         throw new Error("Invalid receiver configuration");
       const input = JSON.parse(readFileSync(contextPath, "utf8"));
@@ -50,13 +55,10 @@ export default function extension(pi: Pi) {
         writeFileSync(output, JSON.stringify({ acknowledged: true }), { mode: 0o600 });
       } else {
         try {
-          const result = await receive(
-            input,
-            config,
-            tracker,
-            undefined,
-            process.env.ISSUE_TRACKER_EXISTING_WORKTREE === "1",
-          );
+          const result =
+            config.analysisCwd === undefined
+              ? await receive(input, config, tracker, undefined, process.env.ISSUE_TRACKER_EXISTING_WORKTREE === "1")
+              : { ...(await inspectWorkItem(input, config, tracker)), path: realpathSync(config.analysisCwd) };
           writeFileSync(output, JSON.stringify(result), { mode: 0o600 });
         } catch (error) {
           if (!(error instanceof IneligibleItem)) throw error;

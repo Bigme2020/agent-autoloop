@@ -82,7 +82,9 @@ try {
       alignment.entry?.session !== alignmentSession(itemId) ||
       (phase === undefined && session !== alignment.entry.session) ||
       realpathSync(alignment.path) !== realpathSync(process.cwd()) ||
-      realpathSync(prepareWorkspace(config.repo, itemId, initialStop.title, true)) !== realpathSync(process.cwd())
+      (config.analysisCwd === undefined &&
+        realpathSync(prepareWorkspace(config.repo, itemId, initialStop.title, true)) !== realpathSync(process.cwd())) ||
+      (config.analysisCwd !== undefined && realpathSync(config.analysisCwd) !== realpathSync(process.cwd()))
     )
       throw new Error("原工作区或会话不匹配。");
     const context = JSON.parse(readFileSync(join(stateDir, `${digest}.materials.json`), "utf8"));
@@ -96,6 +98,18 @@ try {
     writeSync(1, `${challenge}\n`);
     unlock();
     process.exit(0);
+  }
+  if (config.analysisCwd !== undefined) {
+    if (phase !== undefined) throw new Error("Development is unavailable for analysis-only assignments");
+    const alignment = JSON.parse(readFileSync(join(stateDir, `${digest}.alignment.json`), "utf8"));
+    if (
+      realpathSync(stateDir) !== realpathSync(workspaceStateDir(config.repo)) ||
+      alignment.entry?.session !== session ||
+      session !== alignmentSession(itemId) ||
+      realpathSync(alignment.path) !== realpathSync(process.cwd()) ||
+      realpathSync(config.analysisCwd) !== realpathSync(process.cwd())
+    )
+      throw new Error("原工作区或会话不匹配。");
   }
   let agreementPath: string | undefined;
   let developmentSkill = config.developmentSkill;
@@ -280,7 +294,12 @@ try {
     rmSync(dir, { recursive: true, force: true });
   }
   const launchPhase = agreementPath ? "development" : "alignment";
-  preflight(config.developmentLauncher, launchPhase, process.cwd(), protectedWorkspace(process.cwd(), stateDir));
+  preflight(
+    config.developmentLauncher,
+    launchPhase,
+    process.cwd(),
+    protectedWorkspace(config.analysisCwd === undefined ? process.cwd() : config.repo, stateDir),
+  );
   const materialFd = openSync(agreementPath ?? materialPath, "r");
   try {
     const launchArgs = [

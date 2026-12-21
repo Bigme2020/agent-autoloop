@@ -1,3 +1,4 @@
+// Failure mode: opt-in analysis creates or fetches a development worktree before A starts.
 // Failure modes: a production screenshot question never reaches its original interactive development terminal, or a losing terminal answer repeats a card-first approval.
 // Failure mode: an old agreement answered during replacement publication starts development after the new agreement is published.
 // Failure mode: publishing a replacement final agreement leaves its predecessor answerable or closes an unrelated same-text question.
@@ -2910,6 +2911,63 @@ test("unrelated decided card with the same title cannot suppress a pending quest
     writeFileSync(itemPath, JSON.stringify(item));
     for (const path of [alignmentOutput, cmuxState, piLog, launchLog]) rmSync(path, { force: true });
   }
+});
+
+test("opt-in A starts in the trusted analysis directory without fetching or a worktree", async (t) => {
+  const originalConfig = readFileSync(configPath, "utf8");
+  const id = "ABC-OPT-IN";
+  const analysisCwd = join(home, "analysis-only");
+  mkdirSync(analysisCwd);
+  const fetchLog = join(home, "unexpected-fetch");
+  const gitWrapper = join(recoveryBin, "git");
+  const originalGitWrapper = readFileSync(gitWrapper, "utf8");
+  writeFileSync(
+    gitWrapper,
+    `#!/bin/sh\nif [ "$1" = fetch ]; then touch '${fetchLog}'; exit 42; fi\nexec '${realGit}' "$@"\n`,
+    { mode: 0o700 },
+  );
+  writeFileSync(configPath, JSON.stringify({ ...JSON.parse(originalConfig), analysisCwd }));
+  writeFileSync(itemPath, JSON.stringify({ ...item, id, rootId: id }));
+  rmSync(piLog, { force: true });
+  rmSync(launchLog, { force: true });
+  rmSync(itemLaunchLog, { force: true });
+  t.after(() => {
+    writeFileSync(gitWrapper, originalGitWrapper, { mode: 0o700 });
+    writeFileSync(configPath, originalConfig);
+    writeFileSync(itemPath, JSON.stringify(item));
+    for (const path of [piLog, launchLog, itemLaunchLog, cmuxState]) rmSync(path, { force: true });
+  });
+  await source.event({
+    id: "opt-in-analysis",
+    type: "issue.ready",
+    subject: id,
+    summary: "ready",
+    detail: JSON.stringify({ id, excluded: [], unassigned: [] }),
+  });
+  await drain();
+  const launches = readFileSync(itemLaunchLog, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  assert.deepEqual(launches, [{ phase: "alignment", cwd: realpathSync(analysisCwd) }]);
+  assert.equal(existsSync(fetchLog), false);
+  assert.doesNotMatch(git("worktree", "list", "--porcelain"), /ABC-OPT-IN/);
+  const stateDir = join(repo, ".git", "issue-tracker-workspaces");
+  const saved = JSON.parse(
+    readFileSync(join(stateDir, `${createHash("sha256").update(id).digest("hex")}.alignment.json`), "utf8"),
+  );
+  const open = join(dirname(fileURLToPath(import.meta.url)), "../examples/recipes/issue-tracker/open-session.ts");
+  const args = [open, configPath, "/fake/adapter", stateDir, id, saved.entry.session, join(stateDir, "sessions")];
+  const recovery = spawnSync(process.execPath, args, { cwd: analysisCwd, encoding: "utf8", env: process.env });
+  assert.equal(recovery.status, 0, recovery.stderr);
+  const development = spawnSync(
+    process.execPath,
+    [...args, "development", "0".repeat(64), "0".repeat(64), "window", "workspace"],
+    { cwd: analysisCwd, encoding: "utf8", env: process.env },
+  );
+  assert.notEqual(development.status, 0);
+  assert.match(development.stderr, /Development is unavailable/);
+  assert.equal(existsSync(fetchLog), false);
 });
 
 test("automatic alignment requires the launcher", () => {

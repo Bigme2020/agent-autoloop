@@ -1671,7 +1671,8 @@ receiver: try {
       typeof result?.path !== "string" ||
       typeof result?.item?.id !== "string" ||
       typeof result?.item?.title !== "string" ||
-      result.item.id !== itemId
+      result.item.id !== itemId ||
+      (config.analysisCwd !== undefined && realpathSync(result.path) !== realpathSync(config.analysisCwd))
     )
       throw new Error("Receiver verification failed");
     const routed = recovered.context.answers.flatMap(
@@ -1767,7 +1768,7 @@ receiver: try {
         }
       }
     }
-    const protectedPaths = protectedWorkspace(result.path, stateDir);
+    const protectedPaths = protectedWorkspace(config.analysisCwd === undefined ? result.path : config.repo, stateDir);
     mkdirSync(sessions, { recursive: true, mode: 0o700 });
     openCommand = commandFor(result.path);
     const existingAlignment = resuming && JSON.parse(readFileSync(sessionState, "utf8"));
@@ -1779,7 +1780,8 @@ receiver: try {
           (part) => typeof part === "string" && part.length,
         ) ||
         realpathSync(existingAlignment.path) !== realpathSync(result.path) ||
-        realpathSync(prepareWorkspace(config.repo, itemId, result.item.title, true)) !== realpathSync(result.path))
+        (config.analysisCwd === undefined &&
+          realpathSync(prepareWorkspace(config.repo, itemId, result.item.title, true)) !== realpathSync(result.path)))
     )
       throw new Error("Original alignment session or workspace changed");
     const entry = existingAlignment
@@ -1959,6 +1961,8 @@ receiver: try {
         }
       }
     }
+    if (config.analysisCwd !== undefined && route && route.kind !== "design")
+      throw new Error("Development is unavailable for analysis-only assignments");
     preflight(
       config.developmentLauncher,
       route && route.kind !== "design" ? "development" : "alignment",
