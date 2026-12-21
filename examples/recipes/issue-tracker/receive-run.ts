@@ -1762,13 +1762,25 @@ receiver: try {
     ) => conflictSnapshotForAgreement(config, itemId, fresh.materials, candidate.materials, agreement);
     if (!replay) {
       let reopened = false;
-      const currentRoute = previousDevelopment?.route;
       let rulingSnapshot = materialRulings.size ? conflictSnapshot() : undefined;
-      if (currentAgreement && currentRoute?.hash === currentAgreement && /^[a-f0-9]{64}$/.test(currentAgreement)) {
-        const current = JSON.parse(readFileSync(join(agreementDir, `${digest}.${currentAgreement}.json`), "utf8"));
+      const assignmentRoute =
+        assignmentEnabled && rulingSnapshot
+          ? recovered.context.answers
+              .map((answer: Parameters<typeof routeFor>[0]) => routeFor(answer, itemId))
+              .find(
+                (candidate: { kind: string; hash: string; baseAgreement?: string | null } | undefined) =>
+                  candidate &&
+                  (candidate.hash === currentAgreement ||
+                    (candidate.kind === "agreement" && candidate.baseAgreement === (currentAgreement ?? null))),
+              )
+          : undefined;
+      const currentRoute = assignmentRoute ?? previousDevelopment?.route;
+      const agreementHash = assignmentRoute?.hash ?? currentAgreement;
+      if (agreementHash && currentRoute?.hash === agreementHash && /^[a-f0-9]{64}$/.test(agreementHash)) {
+        const current = JSON.parse(readFileSync(join(agreementDir, `${digest}.${agreementHash}.json`), "utf8"));
         if (
           current.rulings?.length &&
-          createHash("sha256").update(JSON.stringify(current)).digest("hex") === currentAgreement
+          createHash("sha256").update(JSON.stringify(current)).digest("hex") === agreementHash
         )
           rulingSnapshot = agreementConflictSnapshot(currentRoute, current);
       }
@@ -2085,11 +2097,7 @@ receiver: try {
     if (config.analysisCwd !== undefined && route && route.kind !== "design" && !invalidDisplays.size) {
       if (!assignmentEnabled || workRole?.kind !== "frontend" || !authenticatedAgreement || !routeAgreement?.workPlan)
         throw new Error("Development is unavailable for analysis-only assignments");
-      if (
-        (currentAgreement !== route.hash && routeAgreement.materialSnapshot !== materialSnapshot) ||
-        previousMaterialConflicts.size > 0
-      )
-        throw new Error("Development agreement is no longer current");
+      if (previousMaterialConflicts.size > 0) throw new Error("Development agreement is no longer current");
       if (route.binding?.mode === "frontend") verifyDesign(config, itemId, route.binding.design);
       if (
         typeof config.developmentLauncher !== "string" ||

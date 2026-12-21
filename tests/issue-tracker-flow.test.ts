@@ -3215,19 +3215,32 @@ async function multiProjectFlow(t: TestContext, scenario: "start" | "stop" | "re
   const stopBeforeLaunch = scenario === "stop";
   const id = scenario === "start" ? "ABC-MULTI" : `ABC-MULTI-${scenario.toUpperCase()}`;
   const originalPi = readFileSync(pi, "utf8");
+  const outsideChild = { ...item, id: `${id}-child`, rootId: id, parentId: id, type: "TASK", ownerId: null };
   const assignedItem = {
     ...item,
     id,
     rootId: id,
     title: "前端：头像购买",
     description: scenario === "start" ? "requirements\n\n#  Preview" : "负责人分工：前端\n\n#  Preview",
+    ...(scenario === "start" ? { children: [outsideChild] } : {}),
+  };
+  const updateOutside = (description: string, childDescription: string) => {
+    writeFileSync(
+      itemPath,
+      JSON.stringify({ ...assignedItem, description, children: [{ ...outsideChild, description: childDescription }] }),
+    );
   };
   writeFileSync(
     pi,
-    originalPi.replace(
-      "input.tracker.item.description!=='负责人分工：前端'",
-      "!['负责人分工：前端', 'requirements'].some(prefix => input.tracker.item.description.startsWith(prefix))",
-    ),
+    originalPi
+      .replace(
+        "if(!process.argv.includes('rpc'))",
+        `if(process.argv.includes('读取随本轮输入提供的资料，核对约定和裁定。')) { const draft = JSON.parse(readFileSync(3, 'utf8')); if(!draft.draft.includes('只做预览和入口')) process.exit(8); console.log(draft.digest); process.exit(0); } if(!process.argv.includes('rpc'))`,
+      )
+      .replace(
+        "input.tracker.item.description!=='负责人分工：前端'",
+        "!['负责人分工：前端', 'requirements'].some(prefix => input.tracker.item.description.startsWith(prefix))",
+      ),
   );
   const analysisCwd = join(home, `analysis-${id}`);
   const first = join(home, `multi-first-${id}`);
@@ -3245,28 +3258,37 @@ async function multiProjectFlow(t: TestContext, scenario: "start" | "stop" | "re
     }),
   );
   writeFileSync(itemPath, JSON.stringify(assignedItem));
+  const conflictQuestion = {
+    key: "issue-material-conflict:preview",
+    title: "请裁定头像范围",
+    text: "工单只要求预览，设计资料同时有编辑功能。请选择范围。",
+    options: ["只做预览和入口", "继续讨论"],
+  };
+  const proposal = `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({
+    ask: [
+      {
+        key: "issue-confirm",
+        title: "确认需求",
+        text: `范围：头像购买${scenario === "start" ? `〔范围外子项：${outsideChild.id}〕` : ""}\n验收项：显示头像\n待验项：联调`,
+        options: ["确认整份约定", "继续讨论"],
+        work: [
+          { project: "first", scope: "头像预览", acceptance: "预览显示", dependencies: [] },
+          { project: "second", scope: "购买入口", acceptance: "入口显示", dependencies: [] },
+          {
+            project: "second",
+            scope: "购买联调",
+            acceptance: "购买成功",
+            dependencies: [{ project: "backend", missing: "购买接口", reason: "没有接口", condition: "接口可用" }],
+          },
+        ],
+      },
+    ],
+  })}\n\`\`\``;
   writeFileSync(
     alignmentOutput,
-    `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({
-      ask: [
-        {
-          key: "issue-confirm",
-          title: "确认需求",
-          text: "范围：头像购买\n验收项：显示头像\n待验项：联调",
-          options: ["确认整份约定", "继续讨论"],
-          work: [
-            { project: "first", scope: "头像预览", acceptance: "预览显示", dependencies: [] },
-            { project: "second", scope: "购买入口", acceptance: "入口显示", dependencies: [] },
-            {
-              project: "second",
-              scope: "购买联调",
-              acceptance: "购买成功",
-              dependencies: [{ project: "backend", missing: "购买接口", reason: "没有接口", condition: "接口可用" }],
-            },
-          ],
-        },
-      ],
-    })}\n\`\`\``,
+    scenario === "start"
+      ? `资料有分歧\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [conflictQuestion] })}\n\`\`\``
+      : proposal,
   );
   const multiProjectLog = join(home, "multi-project.log");
   const deferred = `${cmuxState}.cancel-fixture`;
@@ -3299,7 +3321,7 @@ async function multiProjectFlow(t: TestContext, scenario: "start" | "stop" | "re
     type: "issue.ready",
     subject: id,
     summary: "ready",
-    detail: JSON.stringify({ id, excluded: [], unassigned: [] }),
+    detail: JSON.stringify({ id, excluded: [], unassigned: scenario === "start" ? [outsideChild.id] : [] }),
   });
   await drain();
   if (scenario === "start") {
@@ -3308,6 +3330,13 @@ async function multiProjectFlow(t: TestContext, scenario: "start" | "stop" | "re
     );
     assert.ok(role);
     await owner.answer(role.id, { choice: 0 });
+    await drain();
+    const conflict = (await owner.state()).cards.find(
+      (entry: { title: string; state: string }) => entry.title === conflictQuestion.title && entry.state === "open",
+    );
+    assert.ok(conflict);
+    writeFileSync(alignmentOutput, proposal);
+    await owner.answer(conflict.id, { choice: 0 });
     await drain();
   }
   const card = (await owner.state()).cards.find((entry: { title: string }) => entry.title === "确认需求");
@@ -3325,6 +3354,7 @@ async function multiProjectFlow(t: TestContext, scenario: "start" | "stop" | "re
   assert.ok(confirmation);
   assert.doesNotMatch(worktrees(first), /-worktree-ABC-MULTI/);
   assert.doesNotMatch(worktrees(second), /-worktree-ABC-MULTI/);
+  if (scenario === "start") updateOutside(assignedItem.description, "Unrelated edit before confirmation");
   if (stopBeforeLaunch) writeFileSync(`${deferred}.defer`, "");
   await owner.answer(confirmation.id, { choice: 0 });
   if (stopBeforeLaunch) {
@@ -3388,6 +3418,8 @@ async function multiProjectFlow(t: TestContext, scenario: "start" | "stop" | "re
     const { result } = resultFrom(readMessage(replay), {});
     assert.equal(result.later?.length, 2);
     hub.finish(confirmationRun.run, confirmationRun.token, result, Date.now());
+    if (scenario === "start")
+      updateOutside(assignedItem.description.replace("#  Preview", "# Preview"), "Unrelated edit before launch");
     if (scenario === "retry") {
       writeFileSync(developmentOutput, "完成开发");
       writeFileSync(developmentEdit, "verified edit");
@@ -3489,10 +3521,7 @@ async function multiProjectFlow(t: TestContext, scenario: "start" | "stop" | "re
     .sort((first: { id: number }, second: { id: number }) => first.id - second.id);
   assert.equal(questions.length, 2);
   const initial = material()[0];
-  writeFileSync(
-    itemPath,
-    JSON.stringify({ ...assignedItem, description: assignedItem.description.replace("#  Preview", "# Preview") }),
-  );
+  updateOutside(assignedItem.description.replace("#  Preview", "# Preview"), "Unrelated edit before resume");
   await owner.answer(questions[0].id, { choice: 0 });
   await drain(() => material().length >= 3);
   assert.deepEqual(material().at(-1), initial, "answering one B card must resume only that project's session");
