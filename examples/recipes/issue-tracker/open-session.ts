@@ -75,7 +75,7 @@ try {
     throw new Error("工作项已停止，已有改动和会话已保留。");
   };
   const initialStop = readStop();
-  if (phase === undefined || requestChallenge) {
+  if (config.analysisCwd === undefined || phase === undefined || requestChallenge) {
     const blocked = localInstallBlock(stateDir, itemId);
     if (blocked) throw blocked;
   }
@@ -178,14 +178,14 @@ try {
         createHash("sha256").update(JSON.stringify(route.materials)).digest("hex") !== agreement.materialSnapshot)
     )
       throw new Error("Development route changed");
-    const blocked = localInstallBlock(
-      stateDir,
-      itemId,
-      undefined,
-      route.project === undefined ? undefined : { project: route.project, agreement: hash },
-    );
-    if (blocked) throw blocked;
     if (config.analysisCwd !== undefined) {
+      const blocked = localInstallBlock(
+        stateDir,
+        itemId,
+        undefined,
+        route.project === undefined ? undefined : { project: route.project, agreement: hash },
+      );
+      if (blocked) throw blocked;
       if (
         realpathSync(stateDir) !== realpathSync(workspaceStateDir(config.repo)) ||
         typeof agreement.materialSnapshot !== "string"
