@@ -58,7 +58,8 @@ export async function runInTerminal({
         "--surface",
         entry.surface,
         "--command",
-        runner,
+        // cmux closes the surface when its command exits. Keep the terminal after the round ends.
+        `${runner}; exec /bin/sh -i`,
       ],
       { timeout: 15000 },
     );

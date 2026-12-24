@@ -21,7 +21,7 @@ export function workProjects(input: unknown) {
   return projects;
 }
 
-function executionBinding(value: unknown) {
+export function executionBinding(value: unknown) {
   if (!object(value) || !label(value.developmentTools)) throw new Error("Missing development configuration");
   if (value.workspaceSetup !== undefined) {
     if (typeof value.workspaceSetup !== "string" || !isAbsolute(value.workspaceSetup))
@@ -115,6 +115,10 @@ export function projectWorkAgreement<T extends { text: string; workPlan: Approve
       `范围：${project} · ${ready.map(({ scope }) => scope).join("；")}`,
       `验收项：${ready.map(({ acceptance }) => acceptance).join("；")}`,
       `待验项：${[pending, ...waitingText].filter(Boolean).join("；") || "无"}`,
+      ...agreement.text
+        .split("\n")
+        .slice(3)
+        .filter((line) => /^(产品方案|产品验收|交付内容)：/.test(line)),
     ].join("\n"),
     workPlan: { ...workPlan, ready, waiting, targets, projects: [project] },
   };

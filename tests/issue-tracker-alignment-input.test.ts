@@ -1,14 +1,57 @@
-// Failure mode: a terminal launch can read protected materials only by making them writable by Pi.
+// Failure modes: Pi cannot read protected input, the restricted account can replace it, or a completed round closes its workspace.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdtempSync, openSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { stageAlignmentInput } from "../examples/recipes/issue-tracker/alignment-input.ts";
+import { runInTerminal } from "../examples/recipes/issue-tracker/run-in-terminal.ts";
 
 const launcher = process.env.ISSUE_TRACKER_TEST_LAUNCHER;
+test("Pi can read the inherited owner-only materials without reopening their path", { skip: !launcher }, () => {
+  if (!launcher) throw new Error("Missing fixture launcher");
+  const source = mkdtempSync(join(tmpdir(), "alignment-descriptor-"));
+  const material = join(source, "materials.json");
+  const fixture = '{"description":"fixture data"}';
+  const extension = new URL("../examples/recipes/issue-tracker/material-input-extension.ts", import.meta.url).href;
+  writeFileSync(material, fixture, { mode: 0o600 });
+  const fd = openSync(material, "r");
+  try {
+    const result = spawnSync(
+      launcher,
+      [
+        "alignment",
+        process.execPath,
+        "--input-type=module",
+        "-e",
+        `
+        import assert from 'node:assert/strict';
+        import {readFileSync} from 'node:fs';
+        assert.throws(() => readFileSync('/dev/fd/3'), {code: 'EACCES'});
+        const extension = await import(${JSON.stringify(extension)});
+        let handler;
+        extension.default({ on(_name, fn) { handler = fn; } });
+        const event = { toolName: 'read', input: { path: '/dev/fd/3' }, isError: true };
+        const expected = { content: [{ type: 'text', text: ${JSON.stringify(fixture)} }], isError: false };
+        assert.deepEqual(handler?.(event), expected);
+        assert.deepEqual(handler(event), expected);
+        assert.equal(handler({ ...event, input: { path: '/dev/fd/1' } }), undefined);
+        assert.equal(handler({ ...event, input: { path: '/dev/fd/4' } }), undefined);
+        assert.equal(handler({ ...event, toolName: 'edit' }), undefined);
+      `,
+      ],
+      { stdio: ["ignore", "pipe", "pipe", fd, "pipe"], encoding: "utf8", timeout: 5000 },
+    );
+    assert.equal(result.status, 0, result.error?.message ?? result.stderr);
+  } finally {
+    closeSync(fd);
+    rmSync(source, { recursive: true, force: true });
+  }
+});
+
 test("the restricted launcher can open the staged input without replacing it", { skip: !launcher }, () => {
   if (!launcher) throw new Error("Missing fixture launcher");
   const source = mkdtempSync(join(tmpdir(), "alignment-source-"));
@@ -41,6 +84,80 @@ test("the restricted launcher can open the staged input without replacing it", {
 });
 
 const cmux = process.env.ISSUE_TRACKER_TEST_CMUX;
+test(
+  "a finished round leaves its workspace in the cmux group",
+  { skip: !cmux || !launcher, timeout: 30_000 },
+  async () => {
+    if (!cmux || !launcher) throw new Error("Missing fixture commands");
+    const call = (...args: string[]) => {
+      const result = spawnSync(cmux, ["--json", "--id-format", "uuids", ...args], { encoding: "utf8", timeout: 5000 });
+      assert.equal(result.status, 0, result.error?.message ?? result.stderr);
+      return result.stdout;
+    };
+    const fixture = mkdtempSync(join(tmpdir(), "alignment-sidebar-"));
+    const itemId = `autoloop-sidebar-${randomUUID()}`;
+    const window = JSON.parse(call("list-windows"))[0].id;
+    const { group } = JSON.parse(call("workspace-group", "create", "--window", window, "--name", itemId));
+    let workspace: string | undefined;
+    try {
+      call(
+        "new-workspace",
+        "--window",
+        window,
+        "--group",
+        group.id,
+        "--description",
+        itemId,
+        "--cwd",
+        fixture,
+        "--focus",
+        "false",
+        "--command",
+        "printf fixture-ready",
+      );
+      const listGroup = () =>
+        JSON.parse(call("workspace-group", "list", "--window", window)).groups.find(
+          (row: { id: string }) => row.id === group.id,
+        );
+      const { workspaces } = JSON.parse(call("list-workspaces", "--window", window));
+      workspace = workspaces.find((row: { description: string }) => row.description === itemId)?.id;
+      assert.ok(workspace);
+      assert.ok(listGroup().member_workspace_ids.includes(workspace));
+      const { panes } = JSON.parse(call("list-panes", "--window", window, "--workspace", workspace));
+      const transcript = JSON.stringify({ kind: "completed", text: "请确认工作项分工" });
+      assert.equal(
+        await runInTerminal({
+          command: cmux,
+          path: join(fixture, "launch.json"),
+          cwd: "/private/tmp",
+          launcher,
+          args: [
+            "alignment",
+            process.execPath,
+            "-e",
+            `require('node:fs').writeSync(4, ${JSON.stringify(transcript + "\n")})`,
+          ],
+          material: "{}",
+          identity: { itemId, stage: "alignment", round: "fixture", session: "fixture" },
+          entry: { window, workspace, surface: panes[0].selected_surface_id },
+        }),
+        "请确认工作项分工",
+      );
+      await delay(1500);
+      assert.ok(listGroup().member_workspace_ids.includes(workspace), "The workspace vanished after the round ended");
+    } finally {
+      if (workspace)
+        spawnSync(cmux, ["close-workspace", "--force", "--window", window, "--workspace", workspace], {
+          timeout: 5000,
+        });
+      spawnSync(cmux, ["workspace-group", "ungroup", group.id, "--remove-generated-anchor", "--window", window], {
+        timeout: 5000,
+      });
+      rmSync(fixture, { recursive: true, force: true });
+    }
+  },
+);
+
 test("cmux delivers protected input through FD 3 on its terminal surface", { skip: !cmux || !launcher }, async () => {
   if (!cmux || !launcher) throw new Error("Missing fixture commands");
   const call = (...args: string[]) => {

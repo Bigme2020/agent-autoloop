@@ -13,6 +13,8 @@ const hash = (value: string) => createHash("sha256").update(value).digest("hex")
 for (const [name, choice, outage, fresh, mixed, extra] of [
   ["continue discussion with a closed pane", 1, false, false, false, ""],
   ["approval during tracker outage", 0, true, false, false, ""],
+  ["adapter unavailable during verification", 0, "adapter", false, true, ""],
+  ["missing verification result after approval", 0, "empty", false, true, ""],
   ["current approval during tracker outage", 0, true, true, false, ""],
   ["mixed obsolete and current answers during tracker outage", 1, true, false, true, ""],
   ["obsolete answer with fresh dispatch", 1, true, false, false, "dispatch"],
@@ -39,7 +41,7 @@ for (const [name, choice, outage, fresh, mixed, extra] of [
         id: "event",
         source: "issue-tracker",
         type: "issue.ready",
-        detail: JSON.stringify({ id, excluded: [], unassigned: [] }),
+        detail: JSON.stringify({ id, title: "菜单动画", excluded: [], unassigned: [] }),
       };
       const serialized = JSON.stringify(event),
         reference = `issue-tracker-dispatch:${hash(serialized)}`;
@@ -139,6 +141,10 @@ for (const [name, choice, outage, fresh, mixed, extra] of [
       writeFileSync(
         config,
         JSON.stringify({
+          repo,
+          categoryId: "test",
+          memberId: "me",
+          classifierModel: "test",
           alignmentSkill: "skill",
           alignmentTools: "read",
           mcpConfig: "mcp",
@@ -152,9 +158,21 @@ for (const [name, choice, outage, fresh, mixed, extra] of [
       const fake = join(home, "fake");
       writeFileSync(
         fake,
-        `#!/bin/sh\nprintf '%s\\n' "$0 $*" >> '${calls}'\n${outage ? "exit 1" : `printf '%s' '${JSON.stringify({ path: repo, item: { id, title: "Item" } })}' > "$ISSUE_TRACKER_RECEIVER_OUTPUT"`}\n`,
+        `#!/bin/sh\nprintf '%s\\n' "$0 $*" >> '${calls}'\n${outage === "empty" ? "exit 0" : outage ? "exit 1" : `printf '%s' '${JSON.stringify({ path: repo, item: { id, title: "Item" } })}' > "$ISSUE_TRACKER_RECEIVER_OUTPUT"`}\n`,
         { mode: 0o700 },
       );
+      if (outage === "adapter") {
+        const extension = new URL("../examples/recipes/issue-tracker/receive-extension.ts", import.meta.url);
+        writeFileSync(
+          fake,
+          `#!${process.execPath}\nimport install from '${extension.href}';
+          import {appendFileSync} from 'node:fs';
+          appendFileSync('${calls}', 'verify');
+          let start;
+          install({events:{emit(){}},on(_, handler){start=handler}});
+          await start({}, {shutdown(){}}).catch(()=>{});`,
+        );
+      }
       const desktop = join(home, "osascript");
       writeFileSync(desktop, `#!/bin/sh\nprintf desktop >> '${calls}'\n`, { mode: 0o700 });
       const run = spawnSync(
@@ -186,7 +204,14 @@ for (const [name, choice, outage, fresh, mixed, extra] of [
       assert.equal(readFileSync(binding, "utf8"), "{}");
       if (fresh || mixed || extra) {
         assert.equal(existsSync(calls), true);
-        assert.match(run.stdout, /请核对工作项和访问权限/);
+        const card = JSON.parse(run.stdout.split("```agent-autoloop\n")[1].split("\n")[0]).ask[0];
+        if (outage === "empty" || outage === "adapter") {
+          assert.match(card.title, /菜单动画/);
+          assert.match(card.text, outage === "empty" ? /未返回核对结果/ : /工单连接器未就绪/);
+          assert.match(card.text, /确认逻辑开发/);
+          assert.doesNotMatch(run.stdout, /权限|打开会话|open-session/);
+          assert.deepEqual(card.options, ["重新核对并继续", "稍后再说"]);
+        } else assert.match(run.stdout, /请核对工作项和访问权限/);
         if (mixed) {
           const continuationToken = /issue-continuation:([a-f0-9]{64})/.exec(run.stdout)?.[1];
           assert.ok(continuationToken);
@@ -206,8 +231,8 @@ for (const [name, choice, outage, fresh, mixed, extra] of [
                 {
                   card: 3,
                   about: `${reference}\nissue-continuation:${continuationToken}`,
-                  title: "请核对工作项和访问权限",
-                  options: ["已恢复，继续", "稍后再说"],
+                  title: card.title,
+                  options: card.options,
                   choice: 0,
                 },
               ],

@@ -93,6 +93,10 @@ test("all confirmed targets validate together and B only gets the chosen project
     text: `范围：${proposal.scope}\n验收项：${proposal.acceptance}\n待验项：真机验证；${proposal.followup}`,
     workPlan: proposal.plan,
   };
+  const product = "产品方案：展示头像并支持购买。\n产品验收：可预览和购买。\n交付内容：演示录屏。";
+  const scoped = assignment.projectWorkAgreement({ ...agreement, text: `${agreement.text}\n${product}` }, "first");
+  assert.ok(scoped.text.endsWith(product));
+  assert.doesNotMatch(scoped.text, /purchase|integration/);
   const first = assignment.projectWorkAgreement(agreement, "first");
   const second = assignment.projectWorkAgreement(agreement, "second");
   assert.deepEqual(

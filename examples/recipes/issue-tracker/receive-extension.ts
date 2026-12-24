@@ -57,7 +57,20 @@ export default function extension(pi: Pi) {
               : { path: analysisDirectory(config.analysisCwd), ...(await inspectWorkItem(input, config, tracker)) };
           writeFileSync(output, JSON.stringify(result), { mode: 0o600 });
         } catch (error) {
-          if (!(error instanceof IneligibleItem)) throw error;
+          if (!(error instanceof IneligibleItem)) {
+            // RPC can exit successfully after a session_start exception. Never forward raw tracker errors.
+            const reason = error instanceof Error ? error.message : "";
+            const code =
+              reason === "pi-mcp-adapter is unavailable"
+                ? "adapter"
+                : reason === "Tracker tree changed"
+                  ? "changed"
+                  : reason === "Work item requirements unavailable"
+                    ? "requirements"
+                    : "inspection";
+            writeFileSync(`${output}.failure`, code, { mode: 0o600 });
+            throw error;
+          }
           writeFileSync(output, JSON.stringify({ ineligible: true, item: error.item }), { mode: 0o600 });
         }
       }

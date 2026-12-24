@@ -1,3 +1,4 @@
+// Failure modes: empty work is offered for verification, check failures leak private output, or isolated B starts another worktree.
 // Failure mode: a completed sibling blocks reopening an unfinished project's original development session.
 // Failure mode: reusing a development tab loses its protected reopen command and prevents manual continuation.
 // Failure mode: one confirmed multi-project assignment starts fewer than one scoped development round per ready project.
@@ -14,6 +15,7 @@
 // Failure mode for explicit recovery: a fired dispatch wake coalesced with final confirmation strands the dispatch, including when confirmation is replayed before submission.
 // Failure modes: a final agreement decision can be overwritten or replayed, an ordinary answer can consume it,
 // a hub restart can lose the winning wake, or interactive B can commit a wrong program result or repeat delivery on replay.
+// Failure mode: a manually opened A session holds the lock after a card answer, and the recovery card hides what to do.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
@@ -48,6 +50,8 @@ import { publishRealignmentProgress } from "../examples/recipes/issue-tracker/pr
 import { resumeDispatch } from "../examples/recipes/issue-tracker/resume.ts";
 import { stopActiveRuns } from "../examples/recipes/issue-tracker/stop-active.ts";
 import { stopFencePath } from "../examples/recipes/issue-tracker/stop-fence.ts";
+import { lockWorkspace } from "../examples/recipes/issue-tracker/workspace-lock.ts";
+import { availabilityTitle } from "../examples/recipes/issue-tracker/continuation-card.ts";
 
 const screenshotReader = screenshotReaderFixture();
 after(screenshotReader.cleanup);
@@ -147,6 +151,12 @@ if (recover) {
   child.once('exit', (code) => process.exit(code ?? 1));
 } else {
 if (phase === 'development' && terminal && existsSync(${JSON.stringify(developmentEdit)})) {
+  const inbox = process.argv.at(-1).match(/产品证据目录「([^」]+)」/)?.[1];
+  if (inbox) {
+    writeFileSync(inbox + '/操作说明.txt', '打开菜单');
+    writeFileSync(inbox + '/debug.log', 'private');
+    (await import('node:fs')).symlinkSync(${JSON.stringify(configPath)}, inbox + '/secret.txt');
+  }
   writeFileSync('file', readFileSync(${JSON.stringify(developmentEdit)}));
   const redoImage = ${JSON.stringify(cmuxState)} + '.redo-image';
   if (existsSync(redoImage)) { writeFileSync('screenshot.png', readFileSync(redoImage)); }
@@ -162,6 +172,8 @@ import {spawnSync} from 'node:child_process';
 const agreement = JSON.parse(readFileSync(3, 'utf8'));
 if (existsSync('.git') || (statSync('file').mode & 0o222) !== 0 || readFileSync('file', 'utf8') !== readFileSync(${JSON.stringify(developmentEdit)}, 'utf8') || !agreement.text.includes('范围')) process.exit(2);
 if (agreement.text.includes('验收项：程序显示 verified edit')) {
+  const root = JSON.parse(readFileSync(${JSON.stringify(configPath)}, 'utf8')).developmentCheckRoot;
+  if (root && (!process.cwd().startsWith(root + '/') || (statSync('file').mode & 0o444) !== 0o444)) process.exit(5);
   const actual = spawnSync(process.execPath, ['avatar.mjs'], {encoding: 'utf8'});
   writeFileSync(${JSON.stringify(acceptanceOutput)}, actual.stdout ?? '');
   if (actual.status !== 0 || actual.stdout.trim() !== 'verified edit') process.exit(4);
@@ -193,6 +205,7 @@ writeFileSync(
 import fs from 'node:fs';
 import { spawn, spawnSync } from 'node:child_process';
 const path = process.env.FAKE_CMUX_STATE;
+if (fs.existsSync(path + '.offline')) process.exit(1);
 const lock = path + '.lock';
 const wait = new Int32Array(new SharedArrayBuffer(4));
 const deadline = Date.now() + 2000;
@@ -234,7 +247,7 @@ try {
   }
   fs.writeFileSync(path, JSON.stringify(state));
   if (args.includes('respawn-pane')) {
-    const cmd = args[args.indexOf('--command')+1];
+    const cmd = args[args.indexOf('--command')+1].split('; exec /bin/sh -i')[0];
     const cancellation = path + '.cancel-fixture';
     if (fs.existsSync(path + '.pty-fixture') && (args.includes('surface-1') || (fs.existsSync(path + '.pty-development') && args.includes('surface-2')))) {
       const fixture = JSON.parse(fs.readFileSync(path + '.pty-fixture', 'utf8'));
@@ -3047,7 +3060,22 @@ test("assignment mode asks the owner to clarify an absent role and continues the
   assert.ok(card);
   assert.match(card.text, /前端：核对后端接口/);
   assert.deepEqual(card.options, ["我负责前端", "我负责后端或后台"]);
-  await owner.answer(card.id, { choice: 0 });
+  const unlock = lockWorkspace(join(repo, ".git", "issue-tracker-workspaces"), `alignment:${id}`);
+  const observed: { recovery?: { id: number; text: string } } = {};
+  try {
+    await owner.answer(card.id, { choice: 0 });
+    await drain(async () => {
+      observed.recovery = (await owner.state()).cards.find(
+        (entry: { title: string }) => entry.title === availabilityTitle,
+      );
+      return Boolean(observed.recovery);
+    });
+    assert.ok(observed.recovery);
+    assert.match(observed.recovery.text, /Pi 会话还开着/);
+  } finally {
+    unlock();
+  }
+  await owner.answer(observed.recovery.id, { choice: 0 });
   await drain();
   const state = await owner.state();
   assert.ok(state.cards.some((entry: { title: string }) => entry.title === "请确认"));
@@ -3061,6 +3089,165 @@ test("assignment mode asks the owner to clarify an absent role and continues the
     .map((line) => JSON.parse(line).phase);
   assert.deepEqual(phases, ["alignment", "alignment"]);
   assert.doesNotMatch(git("worktree", "list", "--porcelain"), /ABC-ROLE/);
+});
+
+// A newly installed logic skill must not trap the old confirmation in an endless recovery loop.
+test("assignment requests fresh confirmation when the logic skill was added after alignment", async (t) => {
+  const original = readFileSync(configPath, "utf8");
+  const id = "ABC-SKILL-CHANGE";
+  const analysisCwd = join(home, "analysis-skill-change");
+  mkdirSync(analysisCwd);
+  const config = {
+    ...JSON.parse(original),
+    analysisCwd,
+    workAssignmentPolicy: "avatar-market-frontend",
+    businessProjects: { hasaki: { repo } },
+  };
+  t.after(() => {
+    writeFileSync(configPath, original);
+    writeFileSync(itemPath, JSON.stringify(item));
+    for (const path of [alignmentOutput, cmuxState, piLog, launchLog, itemLaunchLog]) rmSync(path, { force: true });
+  });
+  writeFileSync(configPath, JSON.stringify({ ...config, developmentSkill: undefined }));
+  writeFileSync(
+    itemPath,
+    JSON.stringify({ ...item, id, rootId: id, title: "前端：头像购买", description: "负责人分工：前端" }),
+  );
+  const ask = {
+    key: "issue-confirm",
+    title: "确认头像预览",
+    text: "范围：头像预览\n验收项：显示头像\n待验项：无",
+    options: ["确认整份约定", "继续讨论"],
+    work: [{ project: "hasaki", scope: "头像预览", acceptance: "显示头像", dependencies: [] }],
+  };
+  writeFileSync(alignmentOutput, `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [ask] })}\n\`\`\``);
+  await source.event({
+    id,
+    type: "issue.ready",
+    subject: id,
+    summary: "ready",
+    detail: JSON.stringify({ id, excluded: [], unassigned: [] }),
+  });
+  await drain();
+  const current = async () =>
+    (await owner.state()).cards.find(
+      (entry: { title: string; state: string }) => entry.title === ask.title && entry.state === "open",
+    );
+  const proposal = await current();
+  assert.ok(proposal);
+  writeFileSync(configPath, JSON.stringify(config));
+  await owner.answer(proposal.id, { choice: 1 });
+  await drain();
+  const confirmation = await current();
+  assert.ok(confirmation);
+  writeFileSync(configPath, JSON.stringify({ ...config, workspaceSetup: join(home, "missing-setup") }));
+  await owner.answer(confirmation.id, { choice: 0 });
+  await drain();
+  const retry = (await owner.state()).cards.find(
+    (entry: { title: string; state: string }) => entry.title === "请核对工作项和访问权限" && entry.state === "open",
+  );
+  assert.ok(retry);
+  writeFileSync(configPath, JSON.stringify(config));
+  writeFileSync(alignmentOutput, "沿用已确认的约定。\n\n```agent-autoloop\n{}\n```");
+  await owner.answer(retry.id, { choice: 0 });
+  await drain();
+  assert.doesNotMatch(git("worktree", "list", "--porcelain"), /ABC-SKILL-CHANGE/);
+  const updated = await current();
+  assert.ok(updated);
+  assert.notEqual(updated.id, confirmation.id);
+  assert.deepEqual(updated.options, ["确认逻辑开发", "继续讨论"]);
+  assert.equal(updated.text, confirmation.text);
+  await owner.answer(updated.id, { choice: 0 });
+  await drain();
+  assert.match(git("worktree", "list", "--porcelain"), /ABC-SKILL-CHANGE/);
+  assert.match(readFileSync(itemLaunchLog, "utf8"), /"phase":"development"/);
+});
+
+test("development cards distinguish no changes, missing configuration and failed checks without leaking output", async (t) => {
+  const config = readFileSync(configPath, "utf8");
+  const id = "ABC-EMPTY";
+  const title = "确认空开发用例";
+  t.after(() => {
+    writeFileSync(configPath, config);
+    writeFileSync(itemPath, JSON.stringify(item));
+    for (const path of [
+      alignmentOutput,
+      developmentOutput,
+      developmentEdit,
+      cmuxState,
+      piLog,
+      launchLog,
+      itemLaunchLog,
+    ])
+      rmSync(path, { force: true });
+  });
+  writeFileSync(itemPath, JSON.stringify({ ...item, id, rootId: id }));
+  const ask = [
+    {
+      key: "issue-confirm",
+      title,
+      text: "范围：头像\n验收项：显示头像\n待验项：无",
+      options: ["确认整份约定", "继续讨论"],
+    },
+  ];
+  writeFileSync(alignmentOutput, `已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask })}\n\`\`\``);
+  writeFileSync(developmentOutput, "已完成开发 private-agent-output");
+  await source.event({
+    id,
+    type: "issue.ready",
+    subject: id,
+    summary: "ready",
+    detail: JSON.stringify({ id, excluded: [], unassigned: [] }),
+  });
+  await drain();
+  const card = (await owner.state()).cards.find((entry: { title: string }) => entry.title === title);
+  const worktree = join(home, `hasaki-worktree-${id}-avatar`);
+  const head = () => execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" });
+  const before = head();
+  await approveAgreement(card);
+  const nextCard = async (after: number) => {
+    await drain();
+    const next = (await owner.state()).cards.find(
+      (entry: { id: number; state: string }) => entry.id > after && entry.state === "open",
+    );
+    assert.ok(next);
+    assert.deepEqual(next.options, ["继续核对", "稍后处理"]);
+    assert.doesNotMatch(JSON.stringify(next), /private-|fake-check|fake-launcher/);
+    assert.equal(head(), before);
+    return next;
+  };
+  const empty = await nextCard(card.id);
+  assert.match(empty.title, /没有可提交的改动/);
+  assert.match(empty.text, /开发会话.*继续核对/);
+  assert.doesNotMatch(readFileSync(launchLog, "utf8"), /^check$/m);
+  assert.doesNotMatch(readFileSync(join(home, "development-args.json"), "utf8"), /独立任务目录/);
+  writeFileSync(developmentEdit, "private-edit");
+  writeFileSync(configPath, JSON.stringify({ ...JSON.parse(config), developmentCheck: undefined }));
+  await owner.answer(empty.id, { choice: 0 });
+  const missing = await nextCard(empty.id);
+  assert.match(missing.text, /未配置.*developmentCheck.*继续核对/);
+  const developmentCheck = [
+    process.execPath,
+    "-e",
+    "console.log('private-out'); console.error('private-err'); process.exit(3)",
+  ];
+  writeFileSync(configPath, JSON.stringify({ ...JSON.parse(config), developmentCheck }));
+  await owner.answer(missing.id, { choice: 0 });
+  const failed = await nextCard(missing.id);
+  assert.match(failed.text, /检查失败.*修复.*继续核对/);
+  assert.match(failed.text, /退出码 3/);
+  assert.match(readFileSync(launchLog, "utf8"), /^check$/m);
+  assert.equal(readFileSync(join(worktree, "file"), "utf8"), "private-edit");
+  const unverified = [
+    process.execPath,
+    "-e",
+    "console.log(JSON.stringify({coreVerified:false, detail:'private-reason'}))",
+  ];
+  writeFileSync(configPath, JSON.stringify({ ...JSON.parse(config), developmentCheck: unverified }));
+  await owner.answer(failed.id, { choice: 0 });
+  const pending = await nextCard(failed.id);
+  assert.match(pending.text, /未确认核心验收项通过.*继续核对/);
+  await owner.resolve(pending.id, "测试结束");
 });
 
 test("assignment card separates ready work and launches only the confirmed project after confirmation", async (t) => {
@@ -3154,6 +3341,13 @@ test("assignment card separates ready work and launches only the confirmed proje
   assert.match(otherWorktrees(), /other-frontend-worktree-ABC-PARTIAL-work/);
   const developmentArgs: string[] = JSON.parse(readFileSync(join(home, "development-args.json"), "utf8"));
   assert.equal(developmentArgs[developmentArgs.indexOf("--tools") + 1], "read,write,bash");
+  const prompt = developmentArgs[developmentArgs.indexOf("-p") + 1];
+  assert.match(prompt, /独立任务目录.*git status.*git diff.*git log/);
+  assert.match(prompt, /直接修改源码.*检查/);
+  assert.match(prompt, /不要.*工单.*工作树.*提交.*接单程序.*启动器/);
+  assert.match(prompt, /具体.*ask.*结束本轮/);
+  assert.match(prompt, /回执.*检查.*结果.*待验/);
+  assert.doesNotMatch(prompt, /购买接口|头像预览/);
   const developmentAgreement = JSON.parse(readFileSync(join(home, "agreement.json"), "utf8"));
   assert.match(developmentAgreement.text, /范围：可先做：other-frontend · 头像预览/);
   assert.match(developmentAgreement.text, /验收项：预览显示头像/);
@@ -4812,6 +5006,11 @@ for (const long of [false, true])
         assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), before);
         assert.equal(readFileSync(join(worktree, "file"), "utf8"), "frontend edit");
         assert.ok((await owner.state()).cards.some((c: { title: string }) => c.title === "开发结果待验证"));
+        assert.ok(
+          (await owner.state()).cards.some(
+            (c: { id: number; text: string }) => c.id > confirmation.id && c.text.includes("还缺截图验收"),
+          ),
+        );
       }
       rmSync(alignmentOutput);
       rmSync(developmentOutput);
@@ -4821,6 +5020,49 @@ for (const long of [false, true])
       writeFileSync(piLog, originalLog);
     },
   );
+
+test("an unchanged design answer reaches final confirmation even when the terminal is unavailable", async () => {
+  const id = "OFFLINE-DESIGN-1";
+  const title = "确认离线工单";
+  const originalItem = readFileSync(itemPath);
+  try {
+    writeFileSync(itemPath, JSON.stringify({ ...item, id, rootId: id }));
+    const product = "产品方案：点击头像即可预览，不改变头像。\n产品验收：关闭预览后仍在原页面。\n交付内容：预览截图。";
+    const ask = [
+      {
+        key: "issue-confirm",
+        title,
+        text: `范围：头像\n验收项：显示头像\n待验项：无\n${product}`,
+        options: ["确认整份约定", "继续讨论"],
+      },
+    ];
+    writeFileSync(alignmentOutput, `范围已整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask })}\n\`\`\``);
+    await source.event({
+      id,
+      type: "issue.ready",
+      subject: id,
+      summary: "ready",
+      detail: JSON.stringify({ id, title: item.title, excluded: [], unassigned: [] }),
+    });
+    let design;
+    for (let i = 0; i < 250; i++) {
+      await worker.tick();
+      design = (await owner.state()).cards.find((c: { title: string }) => c.title === title);
+      if (design && !worker.entries().length) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok(design);
+    writeFileSync(`${cmuxState}.offline`, "");
+    const confirmation = await chooseDesign(design);
+    assert.equal(confirmation.text, `范围：头像\n验收项：显示头像\n待验项：无\n${product}`);
+    assert.equal(confirmation.options[0], "确认逻辑开发");
+    await owner.resolve(confirmation.id, "fixture complete");
+  } finally {
+    rmSync(`${cmuxState}.offline`, { force: true });
+    rmSync(alignmentOutput, { force: true });
+    writeFileSync(itemPath, originalItem);
+  }
+});
 
 test("design choice pauses when frontend skill is missing", async () => {
   const next = { ...item, id: "MISSING-FRONT-1", rootId: "MISSING-FRONT-1" };
@@ -6970,6 +7212,8 @@ test("a hub restart preserves the winning agreement decision and wakes it once",
   );
 });
 
+// Failure mode: a checked local commit loses product evidence or publishes files outside the evidence directory.
+// A private worker umask must not leave the separate check account with unreadable snapshot files.
 async function checkedLocalCommit(interactive: boolean, t: import("node:test").TestContext, wrongResult = false) {
   const id = wrongResult ? "ABC-interactive-wrong-result" : interactive ? "ABC-interactive-commit" : "ABC-3";
   const title = wrongResult ? "确认错误结果用例" : interactive ? "确认终端开发需求" : "确认第三份需求";
@@ -6981,7 +7225,20 @@ async function checkedLocalCommit(interactive: boolean, t: import("node:test").T
   const next = { ...item, id, rootId: id };
   if (interactive) {
     const config = readFileSync(configPath, "utf8");
-    writeFileSync(configPath, JSON.stringify({ ...JSON.parse(config), interactiveDevelopment: true }));
+    const developmentCheckRoot = join(realpathSync(home), `checks-${id}`);
+    mkdirSync(developmentCheckRoot, { mode: 0o700 });
+    const productEvidenceInbox = join(realpathSync(home), `evidence-${id}`);
+    mkdirSync(productEvidenceInbox, { mode: 0o700 });
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        ...JSON.parse(config),
+        interactiveDevelopment: true,
+        developmentCheckRoot,
+        productEvidenceInbox,
+      }),
+    );
+    t.after(() => assert.deepEqual(readdirSync(developmentCheckRoot), []));
     const asynchronous = `${cmuxState}.async-fixture`;
     writeFileSync(asynchronous, "");
     t.after(() => {
@@ -7059,6 +7316,14 @@ async function checkedLocalCommit(interactive: boolean, t: import("node:test").T
     "the check must use the restricted launcher",
   );
   assert.equal(readFileSync(acceptanceOutput, "utf8"), wrongResult ? "wrong edit\n" : "verified edit\n");
+  if (interactive) {
+    const archive = join(home, "product-evidence", id);
+    if (wrongResult) assert.ok(!existsSync(archive));
+    else {
+      assert.deepEqual(readdirSync(join(archive, after)), ["操作说明.txt"]);
+      assert.equal(readFileSync(join(archive, after, "操作说明.txt"), "utf8"), "打开菜单");
+    }
+  }
   if (wrongResult) {
     assert.equal(after, before, "wrong program output must prevent a local commit");
     assert.equal(itemWrites().length, 1, "only confirmation should be written back");

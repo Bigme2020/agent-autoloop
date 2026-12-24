@@ -27,8 +27,7 @@ import { resumeEventId, resumeGeneration, resumeSubject, stoppedResume, validCha
 import { lockStopNotification } from "./stop-notification.ts";
 import { resumeDispatch } from "./resume.ts";
 import {
-  availabilityOptions,
-  availabilityTitle,
+  recoveryOptions,
   continuationAbout,
   developmentPausedOptions,
   developmentPausedTitle,
@@ -102,12 +101,7 @@ function projectAnswerItem(stateDirectory: string, answer: Record<string, unknow
   const match = continuationAbout.exec(answer.about);
   if (!match) return projectRoute(stateDirectory, answer, expectedReference)?.id;
   if ((expectedReference !== undefined && expectedReference !== match[1]) || answer.choice !== 0) return;
-  const options =
-    answer.title === developmentPausedTitle
-      ? developmentPausedOptions
-      : answer.title === availabilityTitle
-        ? availabilityOptions
-        : undefined;
+  const options = answer.title === developmentPausedTitle ? developmentPausedOptions : recoveryOptions(answer.title);
   if (!options || JSON.stringify(answer.options) !== JSON.stringify(options)) return;
   try {
     const saved = object(JSON.parse(readFileSync(join(stateDirectory, "continuations", `${match[2]}.json`), "utf8")));
