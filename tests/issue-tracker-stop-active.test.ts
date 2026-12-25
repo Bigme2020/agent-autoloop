@@ -168,6 +168,41 @@ test("reassignment cancels a claimed feedback round after binding it to the even
   assert.deepEqual(fixture.calls, ["cancel:41", "notice:A-13:Avatar"]);
 });
 
+test("malformed feedback in the same claim cannot hide a valid feedback round from stopping", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "stop-mixed-feedback-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const fixture = deps(directory, async () => ({ ...item, status: "CANCELLED" }));
+  const valid = {
+    source: "issue-tracker",
+    type: "issue.feedback",
+    subject: item.id,
+    key: "good",
+    id: 78,
+    detail: JSON.stringify({ itemId: item.id, commit: "a".repeat(40), kind: "discuss", text: "why", id: "good" }),
+  };
+  const invalid = { ...valid, key: "bad", id: 79, detail: "{" };
+  const condition = { issued: 101, events: [78, 79] };
+  fixture.dependencies.state = async () => ({
+    runs: [{ ...run, cancelCondition: condition, events: [invalid, valid] }],
+  });
+  fixture.dependencies.why = async () => [
+    {
+      changes: [
+        { table: "events", key: "78", row: valid },
+        { table: "events", key: "79", row: invalid },
+        { table: "run_events", key: "41:78", row: { run_id: 41, event_id: 78 } },
+        { table: "run_events", key: "41:79", row: { run_id: 41, event_id: 79 } },
+        { table: "runs", key: "41", row: { id: 41 } },
+      ],
+    },
+  ];
+  fixture.dependencies.cancel = async (id, actual) => {
+    assert.equal(id, 41);
+    assert.deepEqual(actual, condition);
+  };
+  assert.deepEqual((await stopActiveRuns(fixture.dependencies)).stopped, [item.id]);
+});
+
 test("a timer driving confirmed development is stopped by its protected project route", async (t) => {
   const directory = mkdtempSync(join(tmpdir(), "issue-stop-project-timer-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));

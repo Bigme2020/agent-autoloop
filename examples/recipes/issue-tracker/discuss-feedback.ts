@@ -309,7 +309,17 @@ export async function discussFeedback(
     cleanWorkspace();
     const textReply = launched.stdout.trim();
     const reply = `讨论回复：${textReply.replace(/\s+/g, " ").slice(0, 460).replace(/```/g, "")}`;
-    durableMarker(record, { requestHash, reply, text: textReply });
+    withStopFence(
+      stateDir,
+      itemId,
+      () => {
+        if (existsSync(stopFencePath(stateDir, itemId)))
+          throw new Error("工作项已停止或停止待确认，请先按停止流程处理。");
+        if (proof().kind !== "installed") throw new Error("讨论后交付记录发生变化，请检查原工作树。");
+        durableMarker(record, { requestHash, reply, text: textReply });
+      },
+      true,
+    );
     return reply;
   } finally {
     unlock();
