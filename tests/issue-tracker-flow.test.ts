@@ -57,6 +57,7 @@ import { stopActiveRuns } from "../examples/recipes/issue-tracker/stop-active.ts
 import { stopFencePath } from "../examples/recipes/issue-tracker/stop-fence.ts";
 import { lockWorkspace } from "../examples/recipes/issue-tracker/workspace-lock.ts";
 import { availabilityTitle } from "../examples/recipes/issue-tracker/continuation-card.ts";
+import { executeWorkItemOperation } from "../examples/recipes/issue-tracker/push-task-branch.ts";
 import { terminalSlot } from "../examples/recipes/issue-tracker/run-in-terminal.ts";
 
 const screenshotReader = screenshotReaderFixture();
@@ -135,7 +136,7 @@ writeFileSync(
 );
 writeFileSync(
   pi,
-  `#!${process.execPath}\nimport {readFileSync,appendFileSync,existsSync,writeFileSync,rmSync} from 'node:fs'; import extension from ${JSON.stringify(new URL("../examples/recipes/issue-tracker/receive-extension.ts", import.meta.url).href)}; if(!process.argv.includes('rpc')) {if(!process.argv.includes('/ship-logic')) {const input=JSON.parse(readFileSync(3,'utf8')); if(input.tracker.item.description!=='requirements' && input.tracker.item.description!=='负责人分工：前端' && input.previousTracker?.item.description!=='requirements') process.exit(8);} appendFileSync(process.env.FAKE_PI_LOG,JSON.stringify(process.argv)+'\\n'); const output=process.argv.includes('/ship-logic') ? process.env.FAKE_DEVELOPMENT_OUTPUT ?? '需要确认开发细节\\n\\n\\x60\\x60\\x60agent-autoloop\\n{"ask":[{"title":"开发问题","text":"请选择","options":["继续","稍后"]}]}\\n\\x60\\x60\\x60' : process.env.FAKE_PI_OUTPUT ?? '范围已整理\\n\\n\\x60\\x60\\x60agent-autoloop\\n{"ask":[{"title":"请确认","text":"核对范围","options":["继续","稍后"]}]}\\n\\x60\\x60\\x60'; const lifecycle=process.argv.find(a=>a.endsWith('/alignment-lifecycle.ts')); if (lifecycle && process.argv.includes('/ship-logic')) { const data=JSON.parse(readFileSync(3,'utf8')); writeFileSync(${JSON.stringify(join(home, "agreement.json"))},JSON.stringify(data.agreement)); writeFileSync(${JSON.stringify(developmentContext)},JSON.stringify(data.answers)); } if(lifecycle && existsSync(${JSON.stringify(cmuxState)}+'.cancel-fixture')) { const {spawn}=await import('node:child_process'); const child=spawn(process.execPath,['-e','process.on(\"SIGTERM\",()=>{});setInterval(()=>{},1000)'],{stdio:'ignore'}); writeFileSync(${JSON.stringify(cmuxState)}+'.cancel-fixture.active',JSON.stringify([process.pid,child.pid,process.ppid])); await new Promise(resolve=>child.once('exit',resolve)); } if(lifecycle) { const {default: install}=await import(lifecycle); install({registerCommand(name,command){if(name==='pause' && output==='fixture-pause') command.handler('',{abort(){},shutdown(){}})},on(name,handler){if(name==='agent_settled') handler({aborted:false},{sessionManager:{getEntries:()=>[{type:'message',message:{role:'assistant',stopReason:'stop',content:[{type:'text',text:output}]}}]},shutdown(){}});}}); } else console.log(output); } else {if(existsSync(${JSON.stringify(trackerDown)})) process.exit(7); const item=JSON.parse(readFileSync(process.env.FAKE_ITEM,'utf8')); let start; extension({events:{emit(_n,r){if(r.tool==='issue_tracker_publish_activity') { appendFileSync(process.env.FAKE_PROGRESS_LOG ?? ${JSON.stringify(progressLog)},JSON.stringify(r.args)+'\\n'); const ledger=process.env.FAKE_PROGRESS_LEDGER ?? ${JSON.stringify(join(home, "progress-ledger.json"))}; const entries=existsSync(ledger)?JSON.parse(readFileSync(ledger,'utf8')):{}; entries[r.args.metadata.idempotencyKey] ??= r.args; writeFileSync(ledger,JSON.stringify(entries)); const lost=${JSON.stringify(join(home, "lose-progress"))}; if(existsSync(lost) && ((readFileSync(lost,'utf8')==='commit' && r.args.data.activity.content.startsWith('本地提交：')) || (readFileSync(lost,'utf8')==='realignment' && r.args.data.activity.content.startsWith('需求已更新')))) { rmSync(lost); r.result=Promise.resolve({ok:false,error:new Error('response lost')}); return; }} const rows=item.children ? [item,...item.children] : [item]; const offset=r.args.metadata?.page?.offset; const body=r.tool==='issue_tracker_search'?{metadata:{page:{offset,total:1,nextOffset:null}},data:{items:[item],treeItems:rows}}:{data:rows.find(row=>row.id===r.args.data.target.id)}; r.result=Promise.resolve({ok:true,result:{details:{mcpResult:{structuredContent:body}}}})}},on(_n,fn){start=fn}}); await start({}, {shutdown(){}});}`,
+  `#!${process.execPath}\nimport {readFileSync,appendFileSync,existsSync,writeFileSync,rmSync} from 'node:fs'; import extension from ${JSON.stringify(new URL("../examples/recipes/issue-tracker/receive-extension.ts", import.meta.url).href)}; if(!process.argv.includes('rpc')) {if(!process.argv.includes('/ship-logic')) {const input=JSON.parse(readFileSync(3,'utf8')); if(input.tracker.item.description!=='requirements' && input.tracker.item.description!=='负责人分工：前端' && input.previousTracker?.item.description!=='requirements') process.exit(8);} appendFileSync(process.env.FAKE_PI_LOG,JSON.stringify(process.argv)+'\\n'); const output=process.argv.includes('/ship-logic') ? process.env.FAKE_DEVELOPMENT_OUTPUT ?? '需要确认开发细节\\n\\n\\x60\\x60\\x60agent-autoloop\\n{"ask":[{"title":"开发问题","text":"请选择","options":["继续","稍后"]}]}\\n\\x60\\x60\\x60' : process.env.FAKE_PI_OUTPUT ?? '范围已整理\\n\\n\\x60\\x60\\x60agent-autoloop\\n{"ask":[{"title":"请确认","text":"核对范围","options":["继续","稍后"]}]}\\n\\x60\\x60\\x60'; const lifecycle=process.argv.find(a=>a.endsWith('/alignment-lifecycle.ts')); if (lifecycle && process.argv.includes('/ship-logic')) { const data=JSON.parse(readFileSync(3,'utf8')); writeFileSync(${JSON.stringify(join(home, "agreement.json"))},JSON.stringify(data.agreement)); writeFileSync(${JSON.stringify(developmentContext)},JSON.stringify(data.answers)); } if(lifecycle && existsSync(${JSON.stringify(cmuxState)}+'.cancel-fixture')) { const {spawn}=await import('node:child_process'); const child=spawn(process.execPath,['-e','process.on(\"SIGTERM\",()=>{});setInterval(()=>{},1000)'],{stdio:'ignore'}); writeFileSync(${JSON.stringify(cmuxState)}+'.cancel-fixture.active',JSON.stringify([process.pid,child.pid,process.ppid])); await new Promise(resolve=>child.once('exit',resolve)); } if(lifecycle) { const {default: install}=await import(lifecycle); install({registerCommand(name,command){if(name==='pause' && output==='fixture-pause') command.handler('',{abort(){},shutdown(){}})},on(name,handler){if(name==='agent_settled') handler({aborted:false},{sessionManager:{getEntries:()=>[{type:'message',message:{role:'assistant',stopReason:'stop',content:[{type:'text',text:output}]}}]},shutdown(){}});}}); } else {const stop=${JSON.stringify(join(home, "feedback-stop-trigger"))}; if(existsSync(stop) && process.argv.includes('--session')) {writeFileSync(readFileSync(stop,'utf8'),JSON.stringify({id:${JSON.stringify("ABC-3")},title:'Avatar'}));rmSync(stop);} console.log(output);} } else {if(existsSync(${JSON.stringify(trackerDown)})) process.exit(7); const item=JSON.parse(readFileSync(process.env.FAKE_ITEM,'utf8')); let start; extension({events:{emit(_n,r){if(r.tool==='issue_tracker_publish_activity') { appendFileSync(process.env.FAKE_PROGRESS_LOG ?? ${JSON.stringify(progressLog)},JSON.stringify(r.args)+'\\n'); const ledger=process.env.FAKE_PROGRESS_LEDGER ?? ${JSON.stringify(join(home, "progress-ledger.json"))}; const entries=existsSync(ledger)?JSON.parse(readFileSync(ledger,'utf8')):{}; entries[r.args.metadata.idempotencyKey] ??= r.args; writeFileSync(ledger,JSON.stringify(entries)); const lost=${JSON.stringify(join(home, "lose-progress"))}; if(existsSync(lost) && ((readFileSync(lost,'utf8')==='commit' && r.args.data.activity.content.startsWith('本地提交：')) || (readFileSync(lost,'utf8')==='realignment' && r.args.data.activity.content.startsWith('需求已更新')))) { rmSync(lost); r.result=Promise.resolve({ok:false,error:new Error('response lost')}); return; }} const rows=item.children ? [item,...item.children] : [item]; const offset=r.args.metadata?.page?.offset; const body=r.tool==='issue_tracker_search'?{metadata:{page:{offset,total:1,nextOffset:null}},data:{items:[item],treeItems:rows}}:{data:rows.find(row=>row.id===r.args.data.target.id)}; r.result=Promise.resolve({ok:true,result:{details:{mcpResult:{structuredContent:body}}}})}},on(_n,fn){start=fn}}); await start({}, {shutdown(){}});}`,
   { mode: 0o700 },
 );
 writeFileSync(
@@ -3124,7 +3125,16 @@ test("assignment requests fresh confirmation when the logic skill was added afte
   t.after(() => {
     writeFileSync(configPath, original);
     writeFileSync(itemPath, JSON.stringify(item));
-    for (const path of [alignmentOutput, cmuxState, piLog, launchLog, itemLaunchLog]) rmSync(path, { force: true });
+    for (const path of [
+      alignmentOutput,
+      developmentOutput,
+      developmentEdit,
+      cmuxState,
+      piLog,
+      launchLog,
+      itemLaunchLog,
+    ])
+      rmSync(path, { force: true });
   });
   writeFileSync(configPath, JSON.stringify({ ...config, developmentSkill: undefined }));
   writeFileSync(
@@ -3175,10 +3185,28 @@ test("assignment requests fresh confirmation when the logic skill was added afte
   assert.notEqual(updated.id, confirmation.id);
   assert.deepEqual(updated.options, ["确认逻辑开发", "继续讨论"]);
   assert.equal(updated.text, confirmation.text);
+  writeFileSync(developmentEdit, "single project delivery");
+  writeFileSync(developmentOutput, "已完成开发");
   await owner.answer(updated.id, { choice: 0 });
   await drain();
   assert.match(git("worktree", "list", "--porcelain"), /ABC-SKILL-CHANGE/);
   assert.match(readFileSync(itemLaunchLog, "utf8"), /"phase":"development"/);
+  const stateDirectory = join(repo, ".git", "issue-tracker-workspaces");
+  const installed = readdirSync(join(stateDirectory, "commit-intents"))
+    .map((name) => JSON.parse(readFileSync(join(stateDirectory, "commit-intents", name), "utf8")))
+    .find((intent) => intent.itemId === id && intent.installed === intent.commit);
+  assert.ok(installed);
+  assert.equal(installed.project, undefined);
+  const remote = join(home, "remote.git");
+  const pushed = executeWorkItemOperation(
+    { itemId: id, commit: installed.commit, kind: "push" },
+    { stateDirectory, gitCommonDirectory: join(repo, ".git"), project: "hasaki", remote },
+  );
+  assert.equal(pushed.status, "pushed");
+  assert.equal(
+    execFileSync("git", ["--git-dir", remote, "rev-parse", installed.ref], { encoding: "utf8" }).trim(),
+    installed.commit,
+  );
 });
 
 test("development cards distinguish no changes, missing configuration and failed checks without leaking output", async (t) => {
@@ -7539,6 +7567,12 @@ async function checkedLocalCommit(
       sessionFile,
       `${JSON.stringify({ type: "session", id: current.entry.session, cwd: worktree })}\n${JSON.stringify({ type: "message", message: { role: "assistant", content: [] } })}\n`,
     );
+    const excludePath = join(home, "feedback-excludes");
+    writeFileSync(excludePath, "node_modules/\n");
+    git("config", "core.excludesFile", excludePath);
+    t.after(() => git("config", "--unset", "core.excludesFile"));
+    mkdirSync(join(worktree, "node_modules"));
+    writeFileSync(join(worktree, "node_modules", "installed.txt"), "dependency");
     writeFileSync(developmentOutput, "这里换行是因为容器宽度不足。");
     const accepted = await source.event(feedback);
     assert.deepEqual(accepted.routed, ["Receive"]);
@@ -7564,6 +7598,24 @@ async function checkedLocalCommit(
     assert.equal(execFileSync("git", ["status", "--porcelain"], { cwd: worktree, encoding: "utf8" }), "");
     assert.equal(itemWrites().length, 2);
     assert.equal((await source.event(feedback)).duplicate, true);
+    const replayContext = join(home, "feedback-replay.json");
+    writeFileSync(
+      replayContext,
+      JSON.stringify({ events: [{ ...feedback, source: "issue-tracker" }], answers: [], timers: [] }),
+    );
+    const beforeReplay = readFileSync(piLog, "utf8");
+    const replayReceiver = spawnSync(
+      process.execPath,
+      [join(dirname(fileURLToPath(import.meta.url)), "../examples/recipes/issue-tracker/receive-run.ts")],
+      {
+        cwd: repo,
+        env: { ...process.env, AGENT_AUTOLOOP_CONTEXT: replayContext, AGENT_AUTOLOOP_RUN: "99999999" },
+        encoding: "utf8",
+      },
+    );
+    assert.equal(replayReceiver.status, 0, replayReceiver.stderr);
+    assert.match(replayReceiver.stdout, /这里换行是因为容器宽度不足/);
+    assert.equal(readFileSync(piLog, "utf8"), beforeReplay, "replaying the receiver must not launch the agent again");
     const stateDir = join(repo, ".git", "issue-tracker-workspaces");
     const statusFor = (key: string) =>
       join(
@@ -7591,6 +7643,7 @@ async function checkedLocalCommit(
     writeFileSync(developmentOutput, "第二次讨论回复");
     const second = await submit("feedback-second");
     assert.match(second.summary, /第二次讨论回复/);
+    assert.equal(second.text, "第二次讨论回复");
     assert.equal(second.commit, after);
     if (revise) {
       writeFileSync(developmentEdit, "revised edit");
@@ -7677,6 +7730,10 @@ async function checkedLocalCommit(
     const invalidRevision = await submit("feedback-invalid-revision", { kind: "revise", text: "" });
     assert.equal(invalidRevision.kind, "revise");
     assert.match(invalidRevision.summary, /待你处理/);
+    writeFileSync(join(worktree, "file"), "unchecked change");
+    const dirty = await submit("feedback-dirty");
+    assert.match(dirty.summary, /工作树有未核对的文件/);
+    writeFileSync(join(worktree, "file"), "verified edit");
     const slot = terminalSlot(stateDir, current.entry.session);
     writeFileSync(join(home, "live-feedback-terminal"), "{}");
     symlinkSync(join(home, "live-feedback-terminal"), slot);
@@ -7689,11 +7746,17 @@ async function checkedLocalCommit(
     rmSync(sessionFile);
     const missing = await submit("feedback-missing");
     assert.match(missing.summary, /原开发会话缺失/);
-    writeFileSync(itemPath, JSON.stringify({ ...next, ownerId: "other" }));
     writeFileSync(
       sessionFile,
       `${JSON.stringify({ type: "session", id: current.entry.session, cwd: worktree })}\n${JSON.stringify({ type: "message" })}\n`,
     );
+    const fence = stopFencePath(stateDir, id);
+    writeFileSync(join(home, "feedback-stop-trigger"), fence);
+    const stoppedDuringDiscussion = await submit("feedback-stop-during");
+    assert.match(stoppedDuringDiscussion.summary, /工作项或交付记录发生变化/);
+    assert.equal(stoppedDuringDiscussion.text, undefined);
+    rmSync(fence);
+    writeFileSync(itemPath, JSON.stringify({ ...next, ownerId: "other" }));
     const ineligible = await submit("feedback-ineligible");
     assert.match(ineligible.summary, /资格或原工作树已变化/);
     assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), after);

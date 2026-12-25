@@ -62,7 +62,7 @@ export type StopActiveDependencies = {
 const object = (value: unknown): Record<string, unknown> | null =>
   value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
 function trackerEvent(event: RunEvent): boolean {
-  return event.source === "issue-tracker" && ["issue.ready", "issue.resume"].includes(event.type);
+  return event.source === "issue-tracker" && ["issue.ready", "issue.resume", "issue.feedback"].includes(event.type);
 }
 function projectRoute(stateDirectory: string, answer: Record<string, unknown>, expectedReference?: string) {
   if (typeof answer.about !== "string") return;
@@ -147,12 +147,38 @@ function readyItem(event: Record<string, unknown>) {
   }
 }
 
+function feedbackItem(event: Record<string, unknown>) {
+  if (event.source !== "issue-tracker" || event.type !== "issue.feedback" || typeof event.detail !== "string") return;
+  try {
+    const detail = object(JSON.parse(event.detail));
+    if (
+      typeof detail?.itemId === "string" &&
+      detail.itemId &&
+      detail.itemId === event.subject &&
+      typeof detail.id === "string" &&
+      detail.id === event.key &&
+      detail.kind === "discuss" &&
+      typeof detail.text === "string" &&
+      detail.text.trim() &&
+      typeof detail.commit === "string" &&
+      /^[a-f0-9]{40,64}$/.test(detail.commit)
+    )
+      return detail.itemId;
+  } catch {
+    return;
+  }
+}
+
 function claimEventItem(
   stateDirectory: string,
   rule: string,
   event: Record<string, unknown>,
   facts: Fact[],
 ): { id: string; project?: true } | undefined {
+  if (event.type === "issue.feedback") {
+    const id = feedbackItem(event);
+    return id ? { id } : undefined;
+  }
   if (event.type === "issue.ready") {
     const id = readyItem(event);
     return id ? { id } : undefined;
@@ -221,7 +247,7 @@ function claimEventItem(
 }
 const ordinaryAbout = /^(issue-tracker-dispatch:[a-f0-9]{64})\n核对资料后继续需求对齐。$/;
 const projectWake = (type: unknown) => type === "timer.due" || type === "card.answered";
-const claimWake = (type: unknown) => projectWake(type) || type === "issue.ready";
+const claimWake = (type: unknown) => projectWake(type) || type === "issue.ready" || type === "issue.feedback";
 
 function runEventBinding(
   run: { id: number; events?: RunEvent[] },
@@ -276,6 +302,24 @@ function runEventBinding(
       : [];
   });
   if (resumes.length) return resumes.length === 1 ? resumes[0] : null;
+  if (
+    timerBinding &&
+    members.some((event) => event?.type === "issue.feedback") &&
+    members.every((event) => claimWake(event?.type))
+  ) {
+    const items = members.map(
+      (event) => event && claimEventItem(timerBinding.stateDirectory, timerBinding.rule, event, facts),
+    );
+    const id = items.find((item) => item)?.id;
+    return id &&
+      members.every(
+        (event, index) =>
+          items[index]?.id === id ||
+          (event?.source === "issue-tracker" && event.type === "issue.feedback" && event.subject === id),
+      )
+      ? { id }
+      : null;
+  }
   if (
     timerBinding &&
     members.some((event) => projectWake(event?.type)) &&
@@ -585,7 +629,9 @@ export async function stopActiveRuns(
     const relevant =
       run.events.length === 1
         ? trackerEvent(run.events[0])
-        : run.events.some((event) => event.source === "issue-tracker" && event.type === "issue.resume");
+        : run.events.some(
+            (event) => event.source === "issue-tracker" && ["issue.resume", "issue.feedback"].includes(event.type),
+          );
     const canBeProjectTimer =
       run.events.some((event) => projectWake(event.type)) && run.events.every((event) => claimWake(event.type));
     if (!relevant && !canBeProjectTimer && run.events.length < 20) continue;

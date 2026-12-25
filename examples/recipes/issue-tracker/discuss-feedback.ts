@@ -89,7 +89,35 @@ export function verifiedFeedbackDelivery(stateDir: string, configPath: string, i
       intent,
       gitCommonDirectory: projectRepo ? dirname(workspaceStateDir(projectRepo)) : undefined,
     });
+  const cleanWorkspace = () => {
+    const status = spawnSync(
+      "git",
+      [
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+        "status",
+        "--porcelain=v1",
+        "--untracked-files=all",
+      ],
+      {
+        cwd: intent.path,
+        env: {
+          PATH: process.env.PATH,
+          HOME: "/",
+          GIT_CONFIG_NOSYSTEM: "1",
+          GIT_CONFIG_GLOBAL: "/dev/null",
+          GIT_OPTIONAL_LOCKS: "0",
+        },
+        encoding: "utf8",
+      },
+    );
+    if (status.error || status.status !== 0) throw new Error("原工作树无法核对，请检查本地记录。");
+    if (status.stdout.trim()) throw new Error("工作树有未核对的文件，请先检查并处理后再提交反馈。");
+  };
   if (proof().kind !== "installed") throw new Error("原工作树或提交无法核实，请检查原交付记录。");
+  cleanWorkspace();
   const developmentDigest = createHash("sha256").update(workDevelopmentIdentity(itemId, intent.project)).digest("hex");
   const current = JSON.parse(readFileSync(join(stateDir, `${developmentDigest}.development-current.json`), "utf8"));
   const entry = JSON.parse(readFileSync(join(stateDir, `${developmentDigest}.development.json`), "utf8"));
@@ -123,7 +151,7 @@ export function verifiedFeedbackDelivery(stateDir: string, configPath: string, i
   const slot = terminalSlot(stateDir, entry.session);
   if (existsSync(slot) && !existsSync(`${readlinkSync(slot)}.closed`))
     throw new Error("原会话仍在终端中，请关闭后再提交反馈。");
-  return { config, key, intent, agreement, projectRepo, proof, entry, sessionPath, route, current };
+  return { config, key, intent, agreement, projectRepo, proof, entry, sessionPath, cleanWorkspace };
 }
 
 // A feedback event is a new claimed turn; it never inherits a terminal's settled capability.
@@ -154,7 +182,7 @@ export async function discussFeedback(
       throw new Error("上次讨论的结果尚未确认，请检查原会话后重新提交反馈。");
     }
     if (existsSync(stopFencePath(stateDir, itemId))) throw new Error("工作项已停止或停止待确认，请先按停止流程处理。");
-    const { config, intent, agreement, projectRepo, proof, sessionPath } = verifiedFeedbackDelivery(
+    const { config, intent, agreement, projectRepo, proof, sessionPath, cleanWorkspace } = verifiedFeedbackDelivery(
       stateDir,
       configPath,
       itemId,
@@ -222,7 +250,6 @@ export async function discussFeedback(
       { mode: 0o600 },
     );
     const agreementFd = openSync(scopedPath, "r");
-    durableMarker(record, { requestHash });
     let launched;
     try {
       const child = withStopFence(
@@ -231,6 +258,8 @@ export async function discussFeedback(
         () => {
           if (existsSync(stopFencePath(stateDir, itemId)))
             throw new Error("工作项已停止或停止待确认，请先按停止流程处理。");
+          cleanWorkspace();
+          durableMarker(record, { requestHash });
           return spawn(
             config.developmentLauncher,
             [
@@ -292,9 +321,22 @@ export async function discussFeedback(
     }
     if (launched.error || launched.status !== 0 || !launched.stdout.trim())
       throw new Error("原会话未能完成讨论，请检查会话后重新提交反馈。");
-    if (proof().kind !== "installed") throw new Error("讨论后交付记录发生变化，请检查原工作树。");
-    const reply = `讨论回复：${launched.stdout.trim().replace(/\s+/g, " ").slice(0, 900).replace(/```/g, "")}`;
-    durableMarker(record, { requestHash, reply });
+    if (proof().kind !== "installed" || existsSync(stopFencePath(stateDir, itemId)))
+      throw new Error("讨论后工作项或交付记录发生变化，请检查原工作树。");
+    cleanWorkspace();
+    const textReply = launched.stdout.trim();
+    const reply = `讨论回复：${textReply.replace(/\s+/g, " ").slice(0, 460).replace(/```/g, "")}`;
+    withStopFence(
+      stateDir,
+      itemId,
+      () => {
+        if (existsSync(stopFencePath(stateDir, itemId)))
+          throw new Error("工作项已停止或停止待确认，请先按停止流程处理。");
+        if (proof().kind !== "installed") throw new Error("讨论后交付记录发生变化，请检查原工作树。");
+        durableMarker(record, { requestHash, reply, text: textReply });
+      },
+      true,
+    );
     return reply;
   } finally {
     unlock();

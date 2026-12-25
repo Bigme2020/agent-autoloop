@@ -386,6 +386,7 @@ const report = (text: string, deliveredCommit?: string) => {
   if (revision) {
     mkdirSync(join(revisionStateDir, "feedback"), { recursive: true, mode: 0o700 });
     durableMarker(revisionStatusPath(revisionStateDir, revision.key), {
+      requestHash: revision.requestHash,
       itemId: revision.itemId,
       id: revision.id,
       commit: revision.commit,
@@ -502,13 +503,29 @@ receiver: try {
     const records = join(stateDir, "feedback");
     mkdirSync(records, { recursive: true, mode: 0o700 });
     for (const event of feedback) {
+      const key = feedbackKey(event);
+      const requestHash = createHash("sha256").update(event.detail).digest("hex");
+      const statusPath = join(records, `${key}.status.json`);
+      let request: ReturnType<typeof parseFeedback> | undefined;
+      try {
+        request = parseFeedback(event);
+      } catch {
+        /* report malformed input below */
+      }
+      if (request?.kind === "revise" && !revisionEvent) {
+        revisionEvent = event;
+        continue;
+      }
+      if (existsSync(statusPath)) {
+        const saved = JSON.parse(readFileSync(statusPath, "utf8"));
+        if (saved.requestHash !== requestHash || typeof saved.summary !== "string")
+          throw new Error("Feedback status does not match event");
+        replies.push(saved.summary);
+        continue;
+      }
       let reply: string;
       try {
-        if (parseFeedback(event).kind === "revise") {
-          if (revisionEvent) throw new Error("同一轮已收到修改请求，请核对当前交付后再提交。");
-          revisionEvent = event;
-          continue;
-        }
+        if (request?.kind === "revise") throw new Error("同一轮已收到修改请求，请核对当前交付后再提交。");
         reply = await discussFeedback(event, stateDir, dir, configPath, adapter);
       } catch (error) {
         const reason =
@@ -517,7 +534,6 @@ receiver: try {
             : "暂时无法核对原交付或会话，请检查工作项、连接和本地记录后重试。";
         reply = `待你处理：${reason}`;
       }
-      const key = feedbackKey(event);
       let commit: unknown;
       let kind = "discuss";
       try {
@@ -529,12 +545,19 @@ receiver: try {
       } catch {
         /* malformed input is reported above */
       }
-      durableMarker(join(records, `${key}.status.json`), {
+      let text: unknown;
+      if (reply.startsWith("讨论回复：") && existsSync(join(records, `${key}.json`))) {
+        const saved = JSON.parse(readFileSync(join(records, `${key}.json`), "utf8"));
+        if (saved.reply === reply && typeof saved.text === "string") text = saved.text;
+      }
+      durableMarker(statusPath, {
+        requestHash,
         itemId: event.subject,
         id: event.id,
         ...(typeof commit === "string" && /^[a-f0-9]{40,64}$/.test(commit) ? { commit } : {}),
         kind,
         summary: reply,
+        ...(typeof text === "string" ? { text } : {}),
       });
       replies.push(reply);
     }
@@ -574,6 +597,7 @@ receiver: try {
       const { itemId, id, commit } = parseFeedback(revisionEvent);
       const summary = `待你处理：${reason}`;
       durableMarker(revisionStatusPath(stateDir, feedbackKey(revisionEvent)), {
+        requestHash: createHash("sha256").update(revisionEvent.detail).digest("hex"),
         itemId,
         id,
         commit,
