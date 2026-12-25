@@ -213,6 +213,42 @@ test('operations keep old results separate and reject cross-origin requests', as
   assert.equal(previous.reason, 'deployment failed');
 });
 
+test('historical evidence belongs to the verified order and exact commit', async t => {
+  const { root, runs, get, orders } = await fixture(t);
+  const old = 'b'.repeat(40);
+  runs[0].id = 10;
+  await mkdir(join(root, 'T-2', old), { recursive: true });
+  await writeFile(join(root, 'T-2', old, note), 'other order');
+  const currentOnly = 'current-only.txt';
+  await writeFile(join(root, 'T-1', commit, currentOnly), 'current');
+  await writeFile(join(root, 'T-1', old, note), 'old version');
+  runs.push({ id: 4, state: 'done', summary: receipt(old), rule: 'issue-tracker-receive', events: [{ source: 'issue-tracker', subject: 'T-1' }] });
+  const order = (await orders()).find(o => o.id === 'T-1');
+  assert.equal(order.commit, commit);
+  const oldEntry = order.history.find(e => e.kind === 'commit' && e.commit === old);
+  assert.deepEqual(oldEntry.productEvidence.map(f => f.name), [note]);
+  assert.equal(await (await get(`/api/product-evidence/T-1/${old}/${encodeURIComponent(note)}`)).text(), 'old version');
+  assert.equal((await get(`/api/product-evidence/T-1/${old}/${currentOnly}`)).status, 404);
+  assert.equal((await get(`/api/product-evidence/T-2/${old}/${encodeURIComponent(note)}`)).status, 404);
+});
+
+test('64-character verified deliveries and empty historical directories remain version-specific', async t => {
+  const { root, runs, get, orders } = await fixture(t);
+  const long = 'c'.repeat(64);
+  const empty = 'd'.repeat(40);
+  runs[0].id = 10;
+  const dir = join(root, 'T-1', long);
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, note), 'long commit');
+  runs.push(...[long, empty].map((hash, index) => ({ id: 5 + index, state: 'done', summary: receipt(hash), rule: 'issue-tracker-receive', events: [{ source: 'issue-tracker', subject: 'T-1' }] })));
+  const order = (await orders()).find(o => o.id === 'T-1');
+  assert.equal(order.commit, commit);
+  const history = order.history;
+  assert.deepEqual(history.find(e => e.commit === empty).productEvidence, []);
+  assert.deepEqual(history.find(e => e.commit === long).productEvidence.map(f => f.name), [note]);
+  assert.equal(await (await get(`/api/product-evidence/T-1/${long}/${encodeURIComponent(note)}`)).text(), 'long commit');
+});
+
 test('only current committed orders have evidence, with UTF-8 text and supported flat files', async t => {
   const { dir, runs, get, orders } = await fixture(t);
   const images = ['图.png', 'a.jpg', 'b.jpeg', 'c.webp', 'd.gif'];
@@ -307,6 +343,31 @@ test('release controls are inert until clicked and submit the displayed identity
   await publish.handlers.click();
   await pending;
   assert.deepEqual(calls.map(call => call[1]), [{ kind: 'release', itemId: 'T-1', commit }]);
+});
+
+test('switching commits replaces same-named evidence while refresh preserves unchanged media', async () => {
+  const source = await readFile(new URL('./orders.js', import.meta.url), 'utf8');
+  const el = (tag, textContent, className) => ({
+    tag, textContent, className, dataset: {}, children: [],
+    append(...nodes) { this.children.push(...nodes); },
+    replaceChildren(...nodes) { this.children = nodes; },
+    querySelector(selector) { return this.children.find(node => '.' + node.className === selector); },
+    setAttribute() {}, addEventListener() {},
+  });
+  const render = runInNewContext(source + '\nrenderProductEvidence', { el });
+  const section = el('section');
+  const file = { name: 'same.mp4', kind: 'video', modified: 1 };
+  render({ id: 'T-1', commit, productEvidence: [file] }, section);
+  const first = section.children[1].children[0];
+  render({ id: 'T-1', commit, productEvidence: [file] }, section);
+  assert.equal(section.children[1].children[0], first);
+  const old = 'b'.repeat(40);
+  render({ id: 'T-1', commit: old, productEvidence: [file] }, section);
+  const second = section.children[1].children[0];
+  assert.notEqual(second, first);
+  assert.equal(second.children[1].src, `/api/product-evidence/T-1/${old}/same.mp4`);
+  render({ id: 'T-1', commit: old, productEvidence: [] }, section);
+  assert.equal(section.children[1].textContent, '暂无产品证据');
 });
 
 test('detail keeps the player connected through polling and renders text as data', async () => {

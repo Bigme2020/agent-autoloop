@@ -13,7 +13,7 @@ const fileType = name => component(name) && types.get(extname(name).toLowerCase(
 const regular = stat => stat.isFile() && stat.nlink === 1;
 
 export function evidenceRequest(path) {
-  const match = /^\/api\/product-evidence\/([^/?]+)\/([0-9a-f]{40})\/([^/?]+)$/.exec(path);
+  const match = /^\/api\/product-evidence\/([^/?]+)\/([0-9a-f]{40}|[0-9a-f]{64})\/([^/?]+)$/.exec(path);
   if (!match) return;
   try {
     const id = decodeURIComponent(match[1]);
@@ -27,7 +27,7 @@ export function evidenceRequest(path) {
 
 // Match directory entries literally even on case-insensitive filesystems.
 async function directory(home, order) {
-  if (!component(order?.id) || !/^[0-9a-f]{40}$/.test(order.commit)) return;
+  if (!component(order?.id) || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(order.commit)) return;
   let dir = join(home, 'product-evidence');
   if (!(await lstat(dir)).isDirectory()) return;
   for (const part of [order.id, order.commit]) {
@@ -61,7 +61,8 @@ function byteRange(range, size) {
 }
 
 export async function serveEvidence(home, orders, target, range, response, headers) {
-  const order = orders.find(o => o.id === target.id && o.commit === target.commit);
+  const owner = orders.find(o => o.id === target.id && o.history?.some(entry => entry.kind === 'commit' && entry.commit === target.commit));
+  const order = owner && { id: owner.id, commit: target.commit };
   const dir = await directory(home, order);
   if (!dir || !(await readdir(dir)).includes(target.name)) return false;
   const path = join(dir, target.name);

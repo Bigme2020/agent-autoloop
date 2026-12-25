@@ -174,8 +174,11 @@ createServer(async (request, response) => {
           return fail(404, '找不到这份产品证据');
         }
         for (const order of data.orders) {
+          for (const entry of order.history ?? []) {
+            if (entry.kind === 'commit') entry.productEvidence = await productEvidence(home, { id: order.id, commit: entry.commit });
+          }
           if (order.commit) {
-            order.productEvidence = await productEvidence(home, order);
+            order.productEvidence = order.history?.find(entry => entry.kind === 'commit' && entry.commit === order.commit)?.productEvidence ?? [];
             order.operation = operationFor(order.id, order.commit);
           }
         }

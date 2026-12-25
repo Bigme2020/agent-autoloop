@@ -147,6 +147,9 @@ function closeEvidenceDialog() {
 
 function renderProductEvidence(order, existing) {
   const section = existing || el("section", null, "product-evidence");
+  const identity = JSON.stringify([order.id, order.commit]);
+  if (section.dataset.identity !== identity) section.replaceChildren();
+  section.dataset.identity = identity;
   section.dataset.commit = order.commit;
   const files = order.productEvidence ?? [];
   if (!files.length) {
