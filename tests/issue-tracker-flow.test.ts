@@ -141,7 +141,7 @@ writeFileSync(
 );
 writeFileSync(
   launcher,
-  `#!${process.execPath}\nimport {spawn,spawnSync} from 'node:child_process'; import {existsSync,fstatSync,readFileSync,readSync,writeFileSync,appendFileSync} from 'node:fs'; if(process.env.ISSUE_TRACKER_RECEIVER_CONFIG || process.env.ISSUE_TRACKER_SOURCE_KEY_FILE) process.exit(9); const phase=process.argv[2]; if(phase==='preflight') {console.log(JSON.stringify({uid:process.getuid()+1,writable:[]})); process.exit(0);} appendFileSync(process.env.FAKE_LAUNCH_LOG ?? ${JSON.stringify(launchLog)},phase+'\\n'); appendFileSync(${JSON.stringify(itemLaunchLog)},JSON.stringify({phase,cwd:process.cwd()})+'\\n'); const terminal=process.argv.some(a=>a.endsWith('/alignment-lifecycle.ts')); if(phase==='development' && !terminal && process.argv.includes('-p')) {writeFileSync(${JSON.stringify(join(home, "development-args.json"))},JSON.stringify(process.argv));writeFileSync(${JSON.stringify(join(home, "agreement.json"))},readFileSync(3)); writeFileSync(${JSON.stringify(developmentContext)},readFileSync(4)); if(existsSync(${JSON.stringify(developmentEdit)})) writeFileSync('file',readFileSync(${JSON.stringify(developmentEdit)})); if(existsSync(${JSON.stringify(developmentRefAction)})) {const a=JSON.parse(readFileSync(${JSON.stringify(developmentRefAction)},'utf8')); const r=spawnSync('git',['update-ref',a.ref,a.next,a.old]); if(r.status!==0) process.exit(10);}} const output=${JSON.stringify(alignmentOutput)};
+  `#!${process.execPath}\nimport {spawn,spawnSync} from 'node:child_process'; import {existsSync,fstatSync,readFileSync,readSync,writeFileSync,appendFileSync} from 'node:fs'; if(process.env.ISSUE_TRACKER_RECEIVER_CONFIG || process.env.ISSUE_TRACKER_SOURCE_KEY_FILE) process.exit(9); const phase=process.argv[2]; if(phase==='preflight') {console.log(JSON.stringify({uid:process.getuid()+1,writable:[]})); process.exit(0);} appendFileSync(process.env.FAKE_LAUNCH_LOG ?? ${JSON.stringify(launchLog)},phase+'\\n'); appendFileSync(${JSON.stringify(itemLaunchLog)},JSON.stringify({phase,cwd:process.cwd()})+'\\n'); const terminal=process.argv.some(a=>a.endsWith('/alignment-lifecycle.ts')); if(phase==='development' && !terminal && process.argv.includes('-p')) {writeFileSync(${JSON.stringify(join(home, "development-args.json"))},JSON.stringify(process.argv));writeFileSync(${JSON.stringify(join(home, "agreement.json"))},readFileSync(3)); writeFileSync(${JSON.stringify(developmentContext)},readFileSync(4)); if(existsSync(${JSON.stringify(developmentEdit)})) { const edit=readFileSync(${JSON.stringify(developmentEdit)}); writeFileSync('file',edit); const inbox=process.argv.at(-1).match(/产品证据目录「([^」]+)」/)?.[1]; if(inbox) { writeFileSync(inbox+'/操作说明.txt',edit); if(edit.toString()==='verified edit') writeFileSync(inbox+'/仅初版.txt','旧版证据'); } } if(existsSync(${JSON.stringify(developmentRefAction)})) {const a=JSON.parse(readFileSync(${JSON.stringify(developmentRefAction)},'utf8')); const r=spawnSync('git',['update-ref',a.ref,a.next,a.old]); if(r.status!==0) process.exit(10);}} const output=${JSON.stringify(alignmentOutput)};
 // Project assignment tests capture the argument actually handed to each Pi process.
 const multiProjectLog = ${JSON.stringify(join(home, "multi-project.log"))};
 if (phase === 'development' && existsSync(${JSON.stringify(`${cmuxState}.multi-development`)})) {
@@ -7367,6 +7367,13 @@ async function checkedLocalCommit(
     rmSync(developmentEdit, { force: true });
   });
   const next = { ...item, id, rootId: id };
+  if (revise) {
+    const config = readFileSync(configPath, "utf8");
+    const productEvidenceInbox = join(realpathSync(home), `evidence-${id}`);
+    mkdirSync(productEvidenceInbox, { mode: 0o700 });
+    writeFileSync(configPath, JSON.stringify({ ...JSON.parse(config), productEvidenceInbox }));
+    t.after(() => writeFileSync(configPath, config));
+  }
   if (interactive) {
     const config = readFileSync(configPath, "utf8");
     const developmentCheckRoot = join(realpathSync(home), `checks-${id}`);
@@ -7656,6 +7663,11 @@ async function checkedLocalCommit(
       assert.equal(git("rev-parse", "HEAD^"), after);
       assert.equal(git("branch", "--show-current"), `feature/jy/${id}-avatar`);
       assert.equal(revised.deliveredCommit, revisedCommit);
+      const archive = (commit: string) => join(home, "product-evidence", id, commit);
+      assert.equal(readFileSync(join(archive(after), "操作说明.txt"), "utf8"), "verified edit");
+      assert.equal(readFileSync(join(archive(after), "仅初版.txt"), "utf8"), "旧版证据");
+      assert.deepEqual(readdirSync(archive(revisedCommit)), ["操作说明.txt"]);
+      assert.equal(readFileSync(join(archive(revisedCommit), "操作说明.txt"), "utf8"), "revised edit");
       assert.equal(readFileSync(acceptanceOutput, "utf8"), "revised edit\n");
       assert.deepEqual(JSON.parse(readFileSync(developmentContext, "utf8")).feedback, {
         commit: after,
@@ -7677,6 +7689,7 @@ async function checkedLocalCommit(
       const retryKey = "feedback-failed-check";
       const failed = await submit(retryKey, { commit: revisedCommit, kind: "revise", text: "再改一次" });
       assert.equal(failed.deliveredCommit, undefined);
+      assert.deepEqual(readdirSync(join(home, "product-evidence", id)).sort(), [after, revisedCommit].sort());
       assert.equal(git("rev-parse", "HEAD"), revisedCommit);
       const retry = (await owner.state()).cards.find((c: { title: string }) => c.title === "开发检查失败");
       assert.ok(retry);
