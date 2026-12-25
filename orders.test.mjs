@@ -2,6 +2,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { buildOrders, orderReader, explainFailure, terminalWarning } from "./orders.mjs";
+import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
 test("terminal preflight distinguishes missing authentication without exposing raw output", () => {
   assert.equal(terminalWarning(null), "");
   const warning = terminalWarning({
@@ -103,10 +108,42 @@ test("feedback events stay with their matching work item and turn", async () => 
   const feedback = { ...run(2, "a"), summary: "讨论回复：因为空间不足" };
   const detail = { id: "event-1", itemId: "a", commit: "a".repeat(40), kind: "discuss", text: "为什么换行？" };
   const state = { runs: [feedback, run(1, "a")], cards: [], recentCards: [] };
-  const get = async path => path === '/v1/runs/2/why' ? [{ seq: 1, ...fact("events", { source: "issue-tracker", type: "issue.feedback", subject: "a", key: detail.id, detail: JSON.stringify(detail) }) }] : [];
+  const get = async path => path === '/v1/runs/2/why' ? [{ seq: 1, changes: [{ table: 'run_events', key: '2:10', row: { run_id: 2, event_id: 10 } }, { table: 'events', row: { id: 10, source: 'issue-tracker', type: 'issue.feedback', subject: 'a', key: detail.id, detail: JSON.stringify(detail) } }] }] : [];
   const [order] = await orderReader('/unused')(state, get, { includeLocal: false });
   assert.equal(order.runs[0].feedback[0].text, "为什么换行？");
 });
+test("real event links and receiver status bind replies to the original version", async t => {
+  const home = await mkdtemp(join(tmpdir(), 'feedback-projection-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const repo = join(home, 'repo'), linked = join(home, 'linked'), dir = join(repo, '.git', 'issue-tracker-workspaces', 'feedback');
+  await mkdir(repo);
+  execFileSync('git', ['init', '-q', repo]);
+  execFileSync('git', ['-C', repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty', '-qm', 'fixture']);
+  execFileSync('git', ['-C', repo, 'worktree', 'add', '--detach', '-q', linked]);
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(home, 'receiver.draft.json'), JSON.stringify({ repo: linked }));
+  const a = 'a'.repeat(40), b = 'b'.repeat(40);
+  const first = { id: 'first', itemId: 'a', commit: a, kind: 'discuss', text: '旧问题' };
+  const second = { id: 'second', itemId: 'a', commit: b, kind: 'revise', text: '新问题', reply: '伪造的回复' };
+  const foreign = { id: 'foreign', itemId: 'a', commit: b, kind: 'discuss', text: '不属于本轮' };
+  const event = (id, detail) => ({ table: 'events', row: { id, source: 'issue-tracker', key: detail.id, subject: detail.itemId, type: 'issue.feedback', detail: JSON.stringify(detail), received_at: '2025-01-01T00:00:00Z' } });
+  const key = createHash('sha256').update(JSON.stringify(['issue-tracker', first.id])).digest('hex');
+  await writeFile(join(dir, `${key}.status.json`), JSON.stringify({ ...first, requestHash: createHash('sha256').update(JSON.stringify(first)).digest('hex'), text: '旧问题的回复', summary: '讨论回复：旧问题的回复' }));
+  const delivery = (id, commit) => ({ ...run(id, 'a'), summary: `检查通过，本地提交 ${commit}；完成` });
+  const state = { runs: [{ ...run(3, 'a'), summary: '讨论回复：不能猜测归属' }, delivery(2, b), delivery(1, a)], cards: [], recentCards: [] };
+  const get = async path => path === '/v1/runs/3/why' ? [{ seq: 10, changes: [event(20, first), event(21, second), event(22, foreign), { table: 'run_events', key: '3:20', row: { run_id: 3, event_id: 20 } }, { table: 'run_events', key: '3:21', row: { run_id: 3, event_id: 21 } }, { table: 'run_events', key: '3:22', row: { run_id: 3, event_id: 22 } }] }, { seq: 11, changes: [{ table: 'run_events', key: '3:22', row: null }] }] : [];
+  const [order] = await orderReader(home)(state, get);
+  assert.deepEqual(order.history.find(x => x.commit === a).feedback.map(x => [x.text, x.reply]), [['旧问题', '旧问题的回复']]);
+  assert.deepEqual(order.history.find(x => x.commit === b).feedback.map(x => [x.text, x.reply]), [['新问题', undefined]]);
+  const secondKey = createHash('sha256').update(JSON.stringify(['issue-tracker', second.id])).digest('hex');
+  await writeFile(join(dir, `${secondKey}.status.json`), JSON.stringify({ id: second.id, itemId: second.itemId, commit: second.commit, kind: second.kind, requestHash: createHash('sha256').update(JSON.stringify(second)).digest('hex'), summary: '修改已完成' }));
+  const [withRevision] = await orderReader(home)(state, get);
+  assert.equal(withRevision.history.find(x => x.commit === b).feedback[0].reply, '修改已完成');
+  await writeFile(join(dir, `${key}.status.json`), JSON.stringify({ ...first, commit: b, requestHash: createHash('sha256').update(JSON.stringify(first)).digest('hex'), text: '错误回复' }));
+  const [reloaded] = await orderReader(home)(state, get);
+  assert.equal(reloaded.history.find(x => x.commit === a).feedback[0].reply, undefined);
+});
+
 test("history groups verified deliveries by full commit and leaves unowned material on its turn", () => {
   const a = "a".repeat(40), b = "b".repeat(40), unknown = "c".repeat(40);
   const delivery = (id, commit) => ({ ...run(id, "a"), summary: `检查通过，本地提交 ${commit}；完成 ${id}`, createdAt: `2025-01-0${id}` });
