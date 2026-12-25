@@ -5,6 +5,8 @@ import {
   appendFileSync,
   closeSync,
   existsSync,
+  mkdirSync,
+  readdirSync,
   openSync,
   readFileSync,
   readlinkSync,
@@ -30,8 +32,9 @@ let hungUp = false;
 process.on("SIGHUP", () => {
   hungUp = true;
 });
-const path = process.argv[2];
-const launch = JSON.parse(readFileSync(path, "utf8"));
+const root = process.argv[2];
+let path = root;
+let launch = JSON.parse(readFileSync(path, "utf8"));
 const itemFence =
   typeof launch.identity?.itemId === "string" ? stopFencePath(dirname(path), launch.identity.itemId) : undefined;
 const fenceContents = () => {
@@ -44,9 +47,19 @@ const fenceContents = () => {
 };
 const initialFence = fenceContents();
 const itemStopped = () => initialFence !== undefined || fenceContents() !== undefined;
-const external = typeof launch.external === "string" ? launch.external : undefined;
-const stagedResult = `${path}.verified`;
-const temporary = `${path}.result.tmp`;
+let external = typeof launch.external === "string" ? launch.external : undefined;
+let stagedResult = `${path}.verified`;
+let temporary = `${path}.result.tmp`;
+function advance(next: string) {
+  path = next;
+  launch = JSON.parse(readFileSync(path, "utf8"));
+  external = launch.external;
+  stagedResult = `${path}.verified`;
+  temporary = `${path}.result.tmp`;
+}
+function retire() {
+  writeFileSync(`${path}.closed`, "", { mode: 0o600 });
+}
 const publish = (status: number | null, transcript: string) => {
   writeFileSync(temporary, JSON.stringify({ status, transcript, hungUp }), { mode: 0o600, flag: "wx" });
   renameSync(temporary, stagedResult);
@@ -106,7 +119,12 @@ if (watcherClaim && external) {
     if (error instanceof Error && "code" in error && error.code === "ENOENT") process.exit(0);
     throw error;
   }
-  if (owner !== watcherClaim || existsSync(`${path}.result`)) process.exit(0);
+  if (owner !== watcherClaim) process.exit(0);
+  while (existsSync(`${path}.next`) && existsSync(`${readlinkSync(`${path}.next`)}.started`))
+    advance(readlinkSync(`${path}.next`));
+  if (existsSync(`${path}.closed`)) process.exit(0);
+  const settled = existsSync(`${path}.result`);
+  if (settled && !existsSync(`${path}.native`)) process.exit(0);
   if (!existsSync(stagedResult) && existsSync(temporary)) {
     const bytes = readFileSync(temporary, "utf8");
     let complete = false;
@@ -128,10 +146,10 @@ if (watcherClaim && external) {
     process.exit(0);
   }
   // The runner sends authorization only after both identity files exist.
-  if (existsSync(`${path}.group`)) {
-    const pid = Number(readFileSync(`${path}.supervisor`, "utf8"));
-    const group = Number(readFileSync(`${path}.group`, "utf8"));
-    const token = readFileSync(`${path}.owner`, "utf8");
+  if (existsSync(`${root}.group`)) {
+    const pid = Number(readFileSync(`${root}.supervisor`, "utf8"));
+    const group = Number(readFileSync(`${root}.group`, "utf8"));
+    const token = readFileSync(`${root}.owner`, "utf8");
     if (![pid, group].every((n) => Number.isSafeInteger(n) && n > 1) || !/^[a-f0-9-]{36}$/.test(token))
       throw new Error("Invalid alignment owner");
     for (;;) {
@@ -159,11 +177,14 @@ if (watcherClaim && external) {
     `${JSON.stringify({ ...launch.identity, kind: "failed", at: new Date().toISOString() })}\n`,
     { mode: 0o600 },
   );
+  retire();
+  if (settled) process.exit(0);
   publish(null, "");
   process.exit(0);
 }
+const claim = `started:${randomUUID()}`;
 if (external) {
-  const claim = `started:${randomUUID()}`;
+  if (existsSync(`${path}.started`) && readFileSync(`${path}.started`, "utf8") === "aborted") process.exit(0);
   const diagnostic = openSync(`${path}.watcher.log`, "a", 0o600);
   const watcher = spawn(process.execPath, [script, path, claim], {
     detached: true,
@@ -186,9 +207,10 @@ if (external) {
   }
 }
 closeSync(openSync(`${path}.started`, "wx", 0o600));
-const stopPath = `${external ?? path}.stop`;
+let stopPath = `${external ?? path}.stop`;
 if (existsSync(stopPath)) {
   unlinkSync(launch.material);
+  retire();
   publish(null, "");
 } else {
   const input = openSync(launch.material, "r");
@@ -199,7 +221,14 @@ if (existsSync(stopPath)) {
   let group: number | undefined;
   const child = spawn(
     launch.launcher,
-    [launch.args[0], process.execPath, supervisorScript, token, ...launch.args.slice(1)],
+    [
+      launch.args[0],
+      process.execPath,
+      supervisorScript,
+      token,
+      ...(launch.resume ? ["--resume"] : []),
+      ...launch.args.slice(1),
+    ],
     {
       cwd: launch.cwd,
       detached: true,
@@ -221,6 +250,28 @@ if (existsSync(stopPath)) {
   });
   const output = child.stdio[4];
   if (output && "setEncoding" in output) output.setEncoding("utf8");
+  let native = false;
+  let settled = false;
+  let round: string | undefined;
+  const send = (message: object) => {
+    if (output && "write" in output && output.writable) output.write(`${JSON.stringify(message)}\n`);
+  };
+  process.on("SIGWINCH", () => {
+    if (group && output && "write" in output) output.write("SIGWINCH\n");
+  });
+  function ready() {
+    if (external) symlinkSync(`${path}.closed`, `${external}.resident`);
+    mkdirSync(`${path}.controls`, { mode: 0o700 });
+    writeFileSync(`${path}.native`, String(process.pid), { mode: 0o600, flag: "wx" });
+  }
+  let inputs = Promise.resolve();
+  const inFlight = new Set<string>();
+  function ack(id: string, status: string) {
+    if (!inFlight.delete(id)) return;
+    const target = `${path}.controls/${id}.ack`;
+    writeFileSync(`${target}.tmp`, JSON.stringify({ status }), { mode: 0o600 });
+    renameSync(`${target}.tmp`, target);
+  }
   let invalid = false;
   output?.on("data", (chunk: string) => {
     try {
@@ -246,6 +297,42 @@ if (existsSync(stopPath)) {
           proof = message.status;
         } else if (typeof message.frame === "string") {
           const frame = JSON.parse(message.frame);
+          if (frame.kind === "native" && !native && !sent) {
+            native = true;
+            ready();
+            continue;
+          }
+          if (native) {
+            if (frame.round !== round || sent || hungUp || existsSync(stopPath)) continue;
+            if (frame.kind === "received" || frame.kind === "rejected") {
+              ack(frame.id, frame.kind);
+              continue;
+            }
+            if (frame.kind === "input" && typeof frame.text === "string" && settled) {
+              const origin = path;
+              const stopped = () => origin !== path || hungUp || closed || existsSync(stopPath) || itemStopped();
+              inputs = inputs
+                .then(async () => {
+                  if (stopped()) return;
+                  const { handleNativeInput } = await import("./owner-confirmation.ts");
+                  const decision = await handleNativeInput(origin, frame.text, stopped);
+                  if (!stopped())
+                    send(
+                      decision === "discuss"
+                        ? { kind: "discuss", text: frame.text }
+                        : {
+                            kind: "notice",
+                            text: decision === "answered" ? "已提交回答，等待派单。" : "未提交，请核对当前卡片。",
+                          },
+                    );
+                })
+                .catch(() => {
+                  if (!stopped()) send({ kind: "notice", text: "请在工作台核对当前卡片。" });
+                });
+              continue;
+            }
+            if (settled) continue;
+          }
           if (++count > 2048) throw new Error("Too many alignment frames");
           if (["started", "interrupted", "resumed", "paused", "completed"].includes(frame.kind)) {
             appendFileSync(
@@ -256,8 +343,18 @@ if (existsSync(stopPath)) {
               },
             );
           }
-          if ((frame.kind === "completed" && typeof frame.text === "string") || frame.kind === "paused")
+          if (
+            (frame.kind === "completed" && typeof frame.text === "string") ||
+            frame.kind === "paused" ||
+            (native && ["interrupted", "failed"].includes(frame.kind))
+          ) {
             transcript = message.frame;
+            if (native) {
+              settled = true;
+              for (const id of inFlight) ack(id, frame.kind === "paused" ? "received" : "rejected");
+              publish(0, transcript);
+            }
+          }
         }
       }
     } catch {
@@ -269,8 +366,50 @@ if (existsSync(stopPath)) {
   const control = child.stdio[4];
   control?.on("error", () => {});
   while (!closed) {
-    if (group !== undefined && (invalid || hungUp || existsSync(stopPath))) {
-      const stoppedAt = invalid || hungUp ? 0 : Number(readFileSync(stopPath, "utf8"));
+    if (native && !sent && !hungUp && !invalid && !existsSync(stopPath)) {
+      if (settled && existsSync(`${path}.next`)) {
+        const next = readlinkSync(`${path}.next`);
+        for (const id of inFlight) ack(id, "rejected");
+        const request = JSON.parse(readFileSync(next, "utf8"));
+        if (request.external) {
+          try {
+            symlinkSync(claim, `${request.external}.claim`);
+          } catch {
+            invalid = true;
+            continue;
+          }
+        }
+        advance(next);
+        stopPath = `${external ?? path}.stop`;
+        closeSync(openSync(`${path}.started`, "wx", 0o600));
+        symlinkSync(path, `${launch.slot}.tmp`);
+        renameSync(`${launch.slot}.tmp`, launch.slot);
+        settled = false;
+        count = 0;
+        transcript = "";
+        round = launch.identity.round;
+        ready();
+        const material = readFileSync(launch.material, "utf8");
+        unlinkSync(launch.material);
+        if (!existsSync(stopPath)) send({ kind: "round", round, prompt: launch.args.at(-1), material });
+      }
+      for (const name of readdirSync(`${path}.controls`)) {
+        if (!/^[a-f0-9-]{36}\.json$/.test(name)) continue;
+        const id = name.slice(0, -5);
+        if (inFlight.has(id) || existsSync(`${path}.controls/${id}.ack`)) continue;
+        const request = JSON.parse(readFileSync(`${path}.controls/${name}`, "utf8"));
+        inFlight.add(id);
+        if (
+          request.id !== id ||
+          (request.kind !== "pause" && request.kind !== "supplement") ||
+          (settled && (request.kind === "pause" || JSON.parse(transcript).kind !== "completed"))
+        )
+          ack(id, "rejected");
+        else send({ kind: request.kind, id, text: request.text });
+      }
+    }
+    if (group !== undefined && (invalid || hungUp || existsSync(stopPath) || (native && itemStopped()))) {
+      const stoppedAt = invalid || hungUp || !existsSync(stopPath) ? 0 : Number(readFileSync(stopPath, "utf8"));
       const signal = Date.now() - stoppedAt >= 10_000 ? "SIGKILL" : "SIGTERM";
       if (sent !== signal && control && "write" in control && control.writable) {
         sent = signal;
@@ -297,9 +436,12 @@ if (existsSync(stopPath)) {
       `${JSON.stringify({ ...launch.identity, kind: "failed", at: new Date().toISOString() })}\n`,
       { mode: 0o600 },
     );
-    publish(null, "");
+    retire();
+    if (!settled) publish(null, "");
     process.exit(0);
   }
+  retire();
+  if (settled) process.exit(0);
   const outcome = invalid ? "failed" : sent ? "cancelled" : transcript && status === 0 ? "exited" : "failed";
   appendFileSync(
     `${path}.history`,
@@ -308,7 +450,7 @@ if (existsSync(stopPath)) {
       mode: 0o600,
     },
   );
-  publish(sent && status !== 0 ? null : status, invalid ? "" : transcript);
+  publish(native || (sent && status !== 0) ? null : status, invalid ? "" : transcript);
   const completion = transcript ? JSON.parse(transcript) : undefined;
   const receipt = typeof completion?.text === "string" ? readMessage(completion.text) : undefined;
   const screenshot =

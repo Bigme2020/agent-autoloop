@@ -1,9 +1,11 @@
+// Failure mode: an interrupted native round restarts without consent, loses immediate input, or resumes a different session.
 // Failure modes: empty work is offered for verification, check failures leak private output, or isolated B starts another worktree.
 // Failure mode: a completed sibling blocks reopening an unfinished project's original development session.
 // Failure mode: reusing a development tab loses its protected reopen command and prevents manual continuation.
 // Failure mode: one confirmed multi-project assignment starts fewer than one scoped development round per ready project.
 // Failure mode: partially blocked work hides dependencies or offers the wrong scope for confirmation.
 // Failure mode: opt-in analysis creates or fetches a development worktree before A starts.
+// Failure mode: a screenshot scope change reruns B, or unrelated text can send B back to A.
 // Failure modes: a production screenshot question never reaches its original interactive development terminal, or a losing terminal answer repeats a card-first approval.
 // Failure mode: an old agreement answered during replacement publication starts development after the new agreement is published.
 // Failure mode: publishing a replacement final agreement leaves its predecessor answerable or closes an unrelated same-text question.
@@ -247,9 +249,16 @@ try {
   }
   fs.writeFileSync(path, JSON.stringify(state));
   if (args.includes('respawn-pane')) {
-    const cmd = args[args.indexOf('--command')+1].split('; exec /bin/sh -i')[0];
+    const cmd = args[args.indexOf('--command')+1].split('; exec ')[0];
     const cancellation = path + '.cancel-fixture';
-    if (fs.existsSync(path + '.pty-fixture') && (args.includes('surface-1') || (fs.existsSync(path + '.pty-development') && args.includes('surface-2')))) {
+    if (process.env.FAKE_TERMINAL_OUTCOME) {
+      const launch = process.env.FAKE_TERMINAL_LAUNCH;
+      const transcript = process.env.FAKE_TERMINAL_OUTCOME;
+      fs.writeFileSync(launch + '.native', '');
+      fs.writeFileSync(launch + '.closed', '');
+      const hungUp = JSON.parse(transcript).kind === 'disconnected';
+      fs.writeFileSync(launch + '.result', JSON.stringify({status:hungUp ? null : 0, transcript, hungUp}));
+    } else if (fs.existsSync(path + '.pty-fixture') && (args.includes('surface-1') || (fs.existsSync(path + '.pty-development') && args.includes('surface-2')))) {
       const fixture = JSON.parse(fs.readFileSync(path + '.pty-fixture', 'utf8'));
       const child = spawn('/usr/bin/python3', [fixture.driver, cmd, fixture.config, fixture.cert, fixture.output, fs.existsSync(path + '.pty-development') && args.includes('surface-1') ? fixture.go + '.alignment' : fixture.go], {detached:true,stdio:'ignore'});
       child.unref();
@@ -5198,10 +5207,16 @@ test("design choice pauses when frontend skill is missing", async () => {
   }
 });
 
-async function screenshotIdentity(missingReader: boolean) {
-  const id = missingReader ? "SHOT-NO-READER" : "SHOT-IDENTITY";
+async function screenshotIdentity(scenario: "missing-reader" | "material-change" | "realign") {
+  const missingReader = scenario === "missing-reader";
+  const id = missingReader ? "SHOT-NO-READER" : scenario === "realign" ? "SHOT-REALIGN" : "SHOT-IDENTITY";
   const title = `确认截图需求 ${id}`;
-  const next = { ...item, id, rootId: id };
+  const next = {
+    ...item,
+    id,
+    rootId: id,
+    description: scenario === "realign" ? "requirements: /realign" : item.description,
+  };
   const originalPi = readFileSync(pi, "utf8");
   const logs = [piLog, launchLog, cmuxState].map((path) => ({
     path,
@@ -5239,9 +5254,11 @@ async function screenshotIdentity(missingReader: boolean) {
     const waitCard = async (title: string) => {
       for (let i = 0; i < 200; i++) {
         await worker.tick();
-        const card = (await owner.state()).cards.find(
-          (entry: { title: string; state: string }) => entry.title === title && entry.state === "open",
-        );
+        const [open] = hub.all<{ id: number }>("SELECT id FROM cards WHERE lane=? AND title=? AND state='open'", [
+          id,
+          title,
+        ]);
+        const card = open && (await owner.state()).cards.find((entry: { id: number }) => entry.id === open.id);
         if (card && worker.entries().length === 0) return card;
         await new Promise((resolve) => setTimeout(resolve, 20));
       }
@@ -5266,7 +5283,7 @@ async function screenshotIdentity(missingReader: boolean) {
         configPath,
         JSON.stringify({ ...config, frontendSkill: "/ship-logic-frontend", screenshotReader: undefined }),
       );
-    await owner.answer(invalidImage.id, { choice: 0 });
+    await owner.answer(invalidImage.id, scenario === "realign" ? { choice: 0, text: "/realign" } : { choice: 0 });
     if (missingReader) {
       await waitCard("请核对工作项和访问权限");
       assert.equal(
@@ -5276,6 +5293,25 @@ async function screenshotIdentity(missingReader: boolean) {
       return;
     }
     const screenshot = await waitCard("验收截图");
+    if (scenario === "realign") {
+      hub.answer(screenshot.id, { choice: 1, text: "/realign", by: "链接" });
+      const redo = await waitCard("验收截图");
+      await owner.answer(redo.id, { choice: 1, text: "/realign later" });
+      const current = await waitCard("验收截图");
+      const launches = readFileSync(launchLog, "utf8");
+      writeFileSync(join(worktree, "file"), "uncommitted edits after the screenshot");
+      await owner.answer(current.id, { choice: 1, text: "/realign" });
+      await drain(() => answerRuns(current.id).some((run) => run.state === "done"));
+      assert.equal(readFileSync(launchLog, "utf8"), `${launches}alignment\n`);
+      const args = JSON.parse(readFileSync(piLog, "utf8").trim().split("\n").at(-1)!);
+      assert.equal(args[args.indexOf("--session-id") + 1], alignmentSession(id));
+      assert.equal(readFileSync(join(worktree, "file"), "utf8"), "uncommitted edits after the screenshot");
+      assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), before);
+      const proposal = await waitCard(title);
+      assert.deepEqual(proposal.options, ["有设计稿", "没有设计稿", "继续讨论"]);
+      await owner.resolve(proposal.id, "测试结束");
+      return;
+    }
     const digest = createHash("sha256").update(next.id).digest("hex");
     const current = join(repo, ".git", "issue-tracker-workspaces", `${digest}.agreement-current.json`);
     const oldIdentity = readFileSync(current, "utf8");
@@ -5329,8 +5365,11 @@ async function screenshotIdentity(missingReader: boolean) {
   }
 }
 
-test("missing screenshot reader cannot publish", () => screenshotIdentity(true));
-test("old screenshot cannot approve identical agreement after material changes", () => screenshotIdentity(false));
+test("missing screenshot reader cannot publish", () => screenshotIdentity("missing-reader"));
+test("old screenshot cannot approve identical agreement after material changes", () =>
+  screenshotIdentity("material-change"));
+test("only the owner's exact /realign on a current screenshot returns to the original A with edits intact", () =>
+  screenshotIdentity("realign"));
 
 async function screenshotRecovery(
   installState:
@@ -7018,6 +7057,17 @@ test("confirmation of the complete agreement starts an independent development s
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
   const resumed = calls();
+  const stateDir = join(repo, ".git", "issue-tracker-workspaces");
+  const developmentHistory = readdirSync(stateDir)
+    .filter((name) => name.endsWith(".development-launch.json.history"))
+    .flatMap((name) =>
+      readFileSync(join(stateDir, name), "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line)),
+    )
+    .filter((entry) => entry.itemId === next.id && entry.session === session(development));
+  assert.equal(developmentHistory.filter((entry) => entry.kind === "waiting-confirmation").length, 2);
   assert.equal(resumed.length, 4);
   assert.deepEqual(resumed.slice(1).map(session), Array(3).fill(session(development)));
   writeFileSync(
@@ -10862,3 +10912,157 @@ for (const legacy of [false, true])
       if (foreignCardId !== undefined) await owner.resolve(foreignCardId, "测试结束");
     }
   });
+
+test("native interruption waits for an explicit supplement and keeps the original session and edits", (t) => {
+  const id = "ABC-NATIVE";
+  const config = readFileSync(configPath, "utf8");
+  const state = join(repo, ".git", "issue-tracker-workspaces");
+  const context = join(home, "native-context.json");
+  const receiver = fileURLToPath(new URL("../examples/recipes/issue-tracker/receive-run.ts", import.meta.url));
+  const launch = (run: number, stage = "alignment") =>
+    join(state, `${createHash("sha256").update(`issue-receiver-run:${run}`).digest("hex")}.${stage}-launch.json`);
+  const execute = (run: number, input: object, outcome: object, stage = "alignment") => {
+    writeFileSync(context, JSON.stringify(input));
+    const response = spawnSync(process.execPath, [receiver], {
+      cwd: repo,
+      encoding: "utf8",
+      timeout: 60_000,
+      env: {
+        ...process.env,
+        AGENT_AUTOLOOP_RUN: String(run),
+        AGENT_AUTOLOOP_CONTEXT: context,
+        FAKE_TERMINAL_LAUNCH: launch(run, stage),
+        FAKE_TERMINAL_OUTCOME: JSON.stringify(outcome),
+      },
+    });
+    assert.equal(response.status, 0, response.error?.message ?? response.stderr);
+    const parsed = readMessage(response.stdout);
+    if (parsed.outcome === "nothing") {
+      assert.equal(existsSync(launch(run, stage)), false);
+      return;
+    }
+    assert.equal(parsed.outcome, "done", response.stdout);
+    assert.ok(!parsed.receipt?.later, "must not schedule a retry");
+    if (!parsed.receipt?.ask) {
+      assert.match(response.stdout, /检查通过，本地提交/);
+      return;
+    }
+    assert.ok(Array.isArray(parsed.receipt?.ask), response.stdout);
+    return parsed.receipt.ask[0];
+  };
+  t.after(() => {
+    writeFileSync(configPath, config);
+    writeFileSync(itemPath, JSON.stringify(item));
+    rmSync(developmentEdit, { force: true });
+  });
+  writeFileSync(
+    configPath,
+    JSON.stringify({ ...JSON.parse(config), interactiveAlignment: true, interactiveDevelopment: true }),
+  );
+  writeFileSync(itemPath, JSON.stringify({ ...item, id, rootId: id }));
+  const dispatch = {
+    events: [
+      {
+        id,
+        source: "issue-tracker",
+        type: "issue.ready",
+        subject: id,
+        detail: JSON.stringify({ id, excluded: [], unassigned: [] }),
+      },
+    ],
+    answers: [],
+  };
+  const pause = execute(81001, dispatch, { kind: "interrupted" });
+  assert.equal(pause.title, "需求对齐已暂停");
+  assert.match(pause.text, /已打断，等待继续/);
+  const original = JSON.parse(readFileSync(launch(81001), "utf8"));
+  assert.deepEqual(JSON.parse(readFileSync(launch(81001) + ".owner-card", "utf8")), { run: 81001, about: pause.about });
+  assert.deepEqual(execute(81001, dispatch, { kind: "failed" }), pause);
+  writeFileSync(join(original.cwd, "file"), "uncommitted");
+  const text = "只修改预览\n$(touch injected)";
+  const answer = { events: [], answers: [{ ...pause, card: 81, choice: null, text }] };
+  const sessionPath = join(state, `${createHash("sha256").update(id).digest("hex")}.alignment.json`);
+  const saved = JSON.parse(readFileSync(sessionPath, "utf8"));
+  writeFileSync(
+    sessionPath,
+    JSON.stringify({ ...saved, entry: { ...saved.entry, session: alignmentSession("other") } }),
+  );
+  const blocked = execute(81002, answer, { kind: "completed", text: "不应运行" });
+  assert.equal(blocked.title, pause.title);
+  assert.match(blocked.text, /原会话/);
+  assert.equal(existsSync(launch(81002)), false);
+  const handoff = `${launch(81001)}.owner-card`;
+  const replacement = { run: 81002, about: blocked.about };
+  assert.deepEqual(JSON.parse(readFileSync(handoff, "utf8")), replacement);
+  const competing = JSON.stringify({ run: 81000, about: "another card" });
+  writeFileSync(handoff, competing);
+  assert.deepEqual(execute(81002, answer, { kind: "failed" }), blocked);
+  assert.equal(readFileSync(handoff, "utf8"), competing);
+  writeFileSync(handoff, JSON.stringify({ run: 81001, about: pause.about }));
+  assert.deepEqual(execute(81002, answer, { kind: "failed" }), blocked);
+  assert.deepEqual(JSON.parse(readFileSync(handoff, "utf8")), replacement);
+  writeFileSync(sessionPath, JSON.stringify(saved));
+  const resumed = { events: [], answers: [{ ...blocked, card: 82, choice: 0, text: "先做小图" }] };
+  const response = {
+    kind: "completed",
+    text: '待确认\n\n```agent-autoloop\n{"ask":[{"key":"issue-confirm","title":"确认预览","text":"范围：预览\\n验收项：显示预览\\n待验项：无","options":["确认整份约定","继续讨论"]}]}\n```',
+  };
+  const design = execute(81003, resumed, response);
+  assert.equal(design.title, "确认预览");
+  const next = JSON.parse(readFileSync(launch(81003), "utf8"));
+  assert.equal(next.identity.session, original.identity.session);
+  assert.equal(next.resume, true);
+  assert.equal(next.cwd, original.cwd);
+  assert.equal(execute(81003, resumed, response).title, "确认预览");
+  assert.equal(execute(81004, resumed, response), undefined);
+  assert.equal(readFileSync(join(original.cwd, "file"), "utf8"), "uncommitted");
+  assert.ok(!next.args.join(" ").includes("injected"));
+  assert.deepEqual(
+    JSON.parse(readFileSync(next.material, "utf8")).answers.map((a: { text: string }) => a.text),
+    [text, "先做小图"],
+  );
+  const approval = execute(81005, { events: [], answers: [{ ...design, card: 83, choice: 1 }] }, response);
+  const development = execute(
+    81006,
+    { events: [], answers: [{ ...approval, card: 84, choice: 0 }] },
+    { kind: "disconnected" },
+    "development",
+  );
+  assert.equal(development.title, "开发已暂停");
+  assert.match(development.text, /连接异常.*待核实/);
+  const developmentLaunch = launch(81006, "development");
+  assert.deepEqual(JSON.parse(readFileSync(developmentLaunch + ".owner-card", "utf8")), {
+    run: 81006,
+    about: development.about,
+  });
+  const retry = execute(
+    81007,
+    { events: [], answers: [{ ...development, card: 85, choice: 0, text: "保留改动" }] },
+    { kind: "failed" },
+    "development",
+  );
+  assert.match(retry.text, /已中断/);
+  const firstB = JSON.parse(readFileSync(developmentLaunch, "utf8"));
+  const secondB = JSON.parse(readFileSync(launch(81007, "development"), "utf8"));
+  assert.notEqual(firstB.identity.session, original.identity.session);
+  assert.equal(secondB.identity.session, firstB.identity.session);
+  assert.equal(secondB.cwd, firstB.cwd);
+  assert.equal(secondB.resume, true);
+  assert.equal(JSON.parse(readFileSync(secondB.material, "utf8")).answers.answers.at(-1).text, "保留改动");
+  writeFileSync(developmentEdit, "uncommitted");
+  const finish = { events: [], answers: [{ ...retry, card: 86, choice: 0 }] };
+  const completed = { kind: "completed", text: "已完成开发" };
+  execute(81008, finish, completed, "development");
+  const history = readFileSync(launch(81008, "development") + ".history", "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line).kind);
+  assert.deepEqual(history, ["resumed", "delivered"]);
+  execute(81009, dispatch, completed);
+  const writes = readFileSync(progressLog, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line))
+    .filter((entry) => entry.data.target.id === id);
+  assert.equal(writes.filter((entry) => entry.data.activity.content.startsWith("本地提交：")).length, 1);
+});

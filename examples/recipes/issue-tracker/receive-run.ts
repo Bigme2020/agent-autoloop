@@ -1,5 +1,5 @@
 import { archiveEvidence, evidenceInbox } from "./product-evidence.ts";
-import { runInTerminal } from "./run-in-terminal.ts";
+import { runInTerminal, TerminalInterruption } from "./run-in-terminal.ts";
 import { publishOwnerCard, publishSavedOwnerCard } from "./owner-confirmation.ts";
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
@@ -42,6 +42,7 @@ import {
   verificationOptions,
   verificationPrefix,
   continuationAbout,
+  continuationScope,
   developmentPausedOptions,
   developmentPausedTitle,
   pausedOptions,
@@ -254,16 +255,6 @@ const withPendingTimer = (text: string, cached = false) => {
   if (resultFrom(readMessage(output), {}).problem) throw new Error("Invalid pending dispatch receipt");
   return output;
 };
-const continuationScope = (
-  reference: string,
-  challenge?: string,
-  stage?: "alignment" | "development",
-  project?: string,
-) =>
-  createHash("sha256")
-    .update(reference + (challenge ? `:${challenge}` : "") + (stage === "development" ? ":development" : ""))
-    .update(project === undefined ? "" : `\n${JSON.stringify(project)}`)
-    .digest("hex");
 class VerificationBlocked extends Error {
   constructor(itemTitle: string, lastChoice: unknown, code: string) {
     const reason =
@@ -286,6 +277,79 @@ class VerificationBlocked extends Error {
   readonly description: string;
 }
 class AlignmentWorkspaceBusy extends Error {}
+
+type TerminalLaunch = Parameters<typeof runInTerminal>[0];
+type TerminalPause = {
+  pauseOrigin: TerminalLaunch["identity"];
+  pauseCwd: string;
+  pauseReason: TerminalInterruption["reason"];
+  previousHandoff?: { run: number; about: string };
+};
+let terminalPause: TerminalPause | undefined;
+let resumeBlocked: AlignmentPaused | undefined;
+const pauseDescriptions = {
+  interrupted: "已打断，等待继续。",
+  paused: "已暂停，等待继续。",
+  disconnected: "终端连接异常，执行状态待核实。请先检查 cmux 和原会话。",
+  failed: "已中断，Pi 未能完成本轮。请检查原会话和工作目录。",
+};
+function publishPause(stateDir: string, about: string) {
+  const match = continuationAbout.exec(about);
+  const run = Number(process.env.AGENT_AUTOLOOP_RUN);
+  if (!match || !Number.isSafeInteger(run) || run <= 0) return;
+  const directory = join(stateDir, "continuations");
+  const saved = JSON.parse(readFileSync(join(directory, `${match[2]}.json`), "utf8"));
+  const origin = saved.pauseOrigin;
+  if (
+    !origin ||
+    saved.pauseRun !== run ||
+    saved.pauseRound !== currentTurn ||
+    saved.reference !== match[1] ||
+    saved.claimedBy ||
+    !/^[a-f0-9]{64}$/.test(origin.round) ||
+    !["alignment", "development"].includes(origin.stage)
+  )
+    return;
+  const path = join(stateDir, `${origin.round}.${origin.stage}-launch.json`);
+  const scope = continuationScope(match[1], saved.pauseChallenge, origin.stage, saved.project);
+  const index = join(directory, `${scope}.open`);
+  // Cached receipts may be replayed after the terminal has accepted another card.
+  let release;
+  try {
+    if (!unlock) release = lockWorkspace(stateDir, `alignment:${origin.itemId}`);
+    if (
+      !existsSync(path) ||
+      lstatSync(`${path}.next`, { throwIfNoEntry: false }) ||
+      !existsSync(index) ||
+      readFileSync(index, "utf8") !== match[2]
+    )
+      return;
+    const launch = JSON.parse(readFileSync(path, "utf8"));
+    if (!isDeepStrictEqual(origin, launch.identity) || launch.ownerHandoff !== true || launch.cwd !== saved.pauseCwd)
+      return;
+    const target = `${path}.owner-card`;
+    if (origin.round !== currentTurn) {
+      const previous = saved.previousHandoff;
+      if (
+        !previous ||
+        !Number.isSafeInteger(previous.run) ||
+        previous.run <= 0 ||
+        !continuationAbout.test(previous.about)
+      )
+        return;
+      if (existsSync(target)) {
+        if (readFileSync(target, "utf8") !== JSON.stringify(previous)) return;
+        durableMarker(target, { run, about });
+        return;
+      }
+    }
+    publishOwnerCard(path, launch.identity, launch.surface, run, about);
+  } catch {
+    process.stderr.write("issue receiver: terminal handoff unavailable\n");
+  } finally {
+    release?.();
+  }
+}
 
 class AlignmentPaused extends Error {
   readonly receiptPath?: string;
@@ -503,13 +567,14 @@ receiver: try {
     const asks = readMessage(savedReceipt).receipt?.ask;
     const pause = Array.isArray(asks) ? asks.find((ask) => pauseStage(ask?.title)) : undefined;
     if (pause) {
+      const token = typeof pause.about === "string" && /\nissue-continuation:([a-f0-9]{64})$/.exec(pause.about)?.[1];
+      if (!token) stopForInventory("cached pause receipt has no continuation");
+      const path = join(stateDir, "continuations", `${token}.json`);
+      const saved = JSON.parse(readFileSync(path, "utf8"));
+      if (pause.about !== `${saved.reference}\nissue-continuation:${token}` || !Array.isArray(saved.answers))
+        stopForInventory("invalid cached pause continuation");
+      if (saved.pauseOrigin?.stage === pauseStage(pause.title)) publishPause(stateDir, pause.about);
       if (pendingTimers.size) {
-        const token = typeof pause.about === "string" && /\nissue-continuation:([a-f0-9]{64})$/.exec(pause.about)?.[1];
-        if (!token) stopForInventory("cached pause receipt has no continuation");
-        const path = join(stateDir, "continuations", `${token}.json`);
-        const saved = JSON.parse(readFileSync(path, "utf8"));
-        if (pause.about !== `${saved.reference}\nissue-continuation:${token}` || !Array.isArray(saved.answers))
-          stopForInventory("invalid cached pause continuation");
         for (const timer of saved.pendingTimers ?? []) addPendingTimer(timer);
         durableMarker(path, {
           ...saved,
@@ -728,6 +793,7 @@ receiver: try {
   let deferred = false;
   let deferredPause: ReturnType<typeof pauseStage>;
   let pauseChallenge: string | undefined;
+  let claimPause: (() => void) | undefined;
   let expiredPause = false;
   const restoreContinuationTimers = (saved: {
     pendingOperations?: unknown;
@@ -756,10 +822,13 @@ receiver: try {
     if (
       !options ||
       JSON.stringify(answer.options) !== JSON.stringify(options) ||
-      (answer.choice !== 0 && answer.choice !== 1)
+      (answer.choice !== 0 &&
+        answer.choice !== 1 &&
+        !(stage && answer.choice === null && typeof answer.text === "string" && answer.text.trim()))
     )
       throw new Error("Invalid continuation answer");
-    const saved = JSON.parse(readFileSync(join(continuationDir, `${match[2]}.json`), "utf8"));
+    const continuationPath = join(continuationDir, `${match[2]}.json`);
+    const saved = JSON.parse(readFileSync(continuationPath, "utf8"));
     if (saved.reference !== match[1] || !Array.isArray(saved.answers)) throw new Error("Invalid continuation");
     const challenge: unknown = saved.pauseChallenge;
     if (challenge !== undefined && (!stage || !validChallenge(challenge)))
@@ -768,7 +837,16 @@ receiver: try {
     if (project !== undefined && (typeof project !== "string" || !project || project.length > 500))
       throw new Error("Invalid continuation project");
     const indexPath = join(continuationDir, `${continuationScope(match[1], challenge, stage, project)}.open`);
-    if (existsSync(indexPath) && readFileSync(indexPath, "utf8") === match[2]) rmSync(indexPath);
+    const current = existsSync(indexPath) && readFileSync(indexPath, "utf8") === match[2];
+    if (
+      saved.pauseOrigin &&
+      (answer.supersededBy !== undefined || (saved.claimedBy ? saved.claimedBy !== turnKey : !current))
+    ) {
+      deferredContinuations.add(answer);
+      expiredPause = true;
+      continue;
+    }
+    if (current && !saved.pauseOrigin) rmSync(indexPath);
     if (challenge !== undefined) {
       const dispatch = resumeDispatch<Parameters<typeof resumeDispatch>[0]>(
         { events: [], answers: [{ about: match[1] }] },
@@ -790,6 +868,32 @@ receiver: try {
       addPendingTimer(storePending(token, { reference: match[1], answer }));
       deferredContinuations.add(answer);
       continue;
+    }
+    if (saved.pauseOrigin) {
+      const { pauseOrigin, pauseCwd, pauseReason } = saved;
+      if (
+        !stage ||
+        pauseOrigin.stage !== stage ||
+        !/^[a-f0-9]{64}$/.test(pauseOrigin.round) ||
+        typeof pauseOrigin.session !== "string" ||
+        typeof pauseCwd !== "string" ||
+        !Object.hasOwn(pauseDescriptions, pauseReason)
+      )
+        throw new Error("Invalid terminal continuation");
+      terminalPause = {
+        pauseOrigin,
+        pauseCwd,
+        pauseReason,
+        previousHandoff: { run: saved.pauseRun, about: answer.about },
+      };
+      // A restart can replay the same turn, but a second turn cannot consume its answer.
+      if (!saved.claimedBy)
+        claimPause = () => {
+          if (!existsSync(indexPath) || readFileSync(indexPath, "utf8") !== match[2])
+            throw new Error("Resume request expired");
+          durableMarker(continuationPath, { ...saved, claimedBy: turnKey });
+          rmSync(indexPath);
+        };
     }
     continuationReference = match[1];
     continuationProject = project;
@@ -1303,6 +1407,12 @@ receiver: try {
   mkdirSync(receiptsDir, { recursive: true, mode: 0o700 });
   const receiptPath = join(receiptsDir, `${turnKey}.txt`);
   const notificationPath = `${receiptPath}.notify`;
+  if (terminalPause) {
+    saveInventory(true);
+    resumeBlocked = new AlignmentPaused(receiptPath, resuming?.challenge, terminalPause.pauseOrigin.stage);
+    if (terminalPause.pauseOrigin.itemId !== stoppedItem || continuationProject !== selectedProject)
+      throw new Error("Paused item changed");
+  }
   if (deferredPause) {
     saveInventory(true);
     throw new AlignmentPaused(receiptPath, resuming?.challenge, deferredPause);
@@ -1422,6 +1532,7 @@ receiver: try {
         throw new AlignmentWorkspaceBusy(error.message, { cause: error });
       throw error;
     }
+    claimPause?.();
     if (existsSync(stoppedPath)) {
       if (resuming && stoppedResume(stateDir, itemId)?.challenge !== resuming.challenge)
         throw new Error("Stop fence changed during recovery");
@@ -1654,6 +1765,22 @@ receiver: try {
     const quote = (value: string) => `'${value.replace(/'/g, "'\\''")}'`;
     const commandFor = (cwd: string) =>
       `cd ${quote(cwd)} && ${[process.execPath, fileURLToPath(new URL("open-session.ts", import.meta.url)), configPath, adapter, stateDir, itemId, session, sessions].map(quote).join(" ")}`;
+    if (terminalPause) {
+      const { pauseOrigin, pauseCwd } = terminalPause;
+      const saved = JSON.parse(readFileSync(sessionState, "utf8"));
+      const original = JSON.parse(
+        readFileSync(join(stateDir, `${pauseOrigin.round}.${pauseOrigin.stage}-launch.json`), "utf8"),
+      );
+      if (
+        !isDeepStrictEqual(original.identity, pauseOrigin) ||
+        original.cwd !== pauseCwd ||
+        saved.entry?.session !== session ||
+        (pauseOrigin.stage === "alignment" &&
+          (session !== pauseOrigin.session || config.interactiveAlignment === false)) ||
+        (pauseOrigin.stage === "development" && config.interactiveDevelopment !== true)
+      )
+        throw new Error("Original terminal session changed");
+    }
     if (existsSync(sessionState)) {
       const saved = JSON.parse(readFileSync(sessionState, "utf8"));
       if (
@@ -1698,7 +1825,7 @@ receiver: try {
     delete env.ISSUE_TRACKER_SOURCE_KEY_FILE;
     delete env.ISSUE_TRACKER_PROGRESS_INPUT;
     delete env.ISSUE_TRACKER_EXISTING_WORKTREE;
-    if (resuming) env.ISSUE_TRACKER_EXISTING_WORKTREE = "1";
+    if (resuming || terminalPause) env.ISSUE_TRACKER_EXISTING_WORKTREE = "1";
     const pi = process.env.ISSUE_TRACKER_PI ?? "pi";
     const verify = (extraEnv: NodeJS.ProcessEnv = {}) =>
       spawnSync(
@@ -1970,9 +2097,9 @@ receiver: try {
     openCommand = commandFor(result.path);
     // Preparing a confirmation card needs the saved session identity, not a live terminal.
     const reuseAlignment = resuming || (route?.kind === "design" && existsSync(sessionState));
-    const existingAlignment = reuseAlignment && JSON.parse(readFileSync(sessionState, "utf8"));
+    const existingAlignment = (reuseAlignment || terminalPause) && JSON.parse(readFileSync(sessionState, "utf8"));
     if (
-      reuseAlignment &&
+      (reuseAlignment || terminalPause) &&
       (!existingAlignment ||
         existingAlignment.entry?.session !== session ||
         ![existingAlignment.entry.window, existingAlignment.entry.workspace, existingAlignment.entry.surface].every(
@@ -1983,7 +2110,7 @@ receiver: try {
           realpathSync(prepareWorkspace(config.repo, itemId, result.item.title, true)) !== realpathSync(result.path)))
     )
       throw new Error("Original alignment session or workspace changed");
-    const entry = existingAlignment
+    const entry = reuseAlignment
       ? existingAlignment.entry
       : alignmentEntry({
           command: cmux,
@@ -2122,11 +2249,37 @@ receiver: try {
         ? JSON.parse(readFileSync(join(agreementDir, `${digest}.${route.hash}.json`), "utf8"))
         : undefined;
     const authenticatedAgreement = route ? authenticatedAgreementFor(route) : undefined;
+    const selectedAnswer =
+      route &&
+      recovered.context.answers.find(
+        (answer: { about?: unknown }) => JSON.stringify(routeFor(answer, itemId)) === JSON.stringify(route),
+      );
+    const realign =
+      !replay &&
+      route?.kind === "screenshot" &&
+      Number.isSafeInteger(selectedAnswer?.card) &&
+      selectedAnswer.by === "本人" &&
+      selectedAnswer.choice === 1 &&
+      selectedAnswer.text === "/realign";
+    if (realign) {
+      const identity = workDevelopmentIdentity(itemId, route.project);
+      const screenshot = join(
+        stateDir,
+        `${createHash("sha256").update(identity).digest("hex")}.screenshot-current.json`,
+      );
+      if (
+        currentAgreement !== route.hash ||
+        !existsSync(screenshot) ||
+        readFileSync(screenshot, "utf8") !== JSON.stringify(route.screenshot)
+      )
+        throw new Error("Answer cards are obsolete");
+    }
     if (
       route &&
       !restoredIntentKey &&
       !existsSync(join(stateDir, "commit-intents", `${turnKey}.json`)) &&
-      (!route.materials ||
+      (realign ||
+        !route.materials ||
         includedChildUnavailable(result.materials, authenticatedAgreement) ||
         unresolvedScopeExpansion(result.scopeExpansion, authenticatedAgreement) ||
         (assignmentEnabled &&
@@ -2202,7 +2355,11 @@ receiver: try {
           (path) => {
             if (existsSync(path) && (!resuming || stoppedResume(stateDir, itemId)?.challenge !== generation))
               throw new Error("Work item no longer eligible");
-            return prepareReceivedWorkspace(target, result.item, route.kind !== "agreement" || !!restoredIntentKey);
+            return prepareReceivedWorkspace(
+              target,
+              result.item,
+              route.kind !== "agreement" || !!restoredIntentKey || !!terminalPause,
+            );
           },
           true,
         );
@@ -2244,6 +2401,43 @@ receiver: try {
         }
       }
     }
+    if (terminalPause) {
+      const { pauseOrigin, pauseCwd } = terminalPause;
+      const developing = !!route && route.kind !== "design" && !refreshLogic;
+      if (
+        realpathSync(result.path) !== realpathSync(pauseCwd) ||
+        (pauseOrigin.stage === "development"
+          ? !developing ||
+            previousDevelopment?.entry?.session !== pauseOrigin.session ||
+            previousDevelopment.route?.hash !== route.hash ||
+            currentAgreement !== route.hash ||
+            developmentSessionFor(itemId, route.hash, route.project) !== pauseOrigin.session
+          : !!route)
+      )
+        throw new Error("Paused stage or workspace changed");
+    }
+    const history = (identity: TerminalLaunch["identity"], kind: string) => {
+      appendFileSync(
+        join(stateDir, `${identity.round}.${identity.stage}-launch.json.history`),
+        `${JSON.stringify({ ...identity, kind, at: new Date().toISOString() })}\n`,
+        { mode: 0o600 },
+      );
+    };
+    const executeTerminal = async (launch: TerminalLaunch) => {
+      try {
+        const text = await runInTerminal({ ...launch, resume: !!terminalPause, ownerHandoff: true });
+        if (terminalPause) history(launch.identity, "resumed");
+        resumeBlocked = undefined;
+        terminalPause = undefined;
+        if (text !== null) return text;
+      } catch (error) {
+        if (!(error instanceof TerminalInterruption)) throw error;
+        resumeBlocked = undefined;
+        terminalPause = { pauseOrigin: launch.identity, pauseCwd: launch.cwd, pauseReason: error.reason };
+      }
+      saveInventory(true);
+      throw new AlignmentPaused(receiptPath, resuming?.challenge, launch.identity.stage);
+    };
     preflight(
       config.developmentLauncher,
       selectedRepo || (config.analysisCwd === undefined && route && route.kind !== "design")
@@ -2484,9 +2678,6 @@ receiver: try {
         if (existsSync(choicePath) && JSON.parse(readFileSync(choicePath, "utf8")).mode === "frontend")
           throw new Error("Design choice requires a new confirmation");
       }
-      const selectedAnswer = recovered.context.answers.find(
-        (answer: { about?: unknown }) => JSON.stringify(routeFor(answer, itemId)) === JSON.stringify(route),
-      );
       const selected =
         route.kind === "agreement"
           ? (route.binding ?? {
@@ -2631,7 +2822,7 @@ receiver: try {
           `本地提交：${commit}\n已验证：开发检查通过\n${agreement.text}`,
           publish,
         );
-      if (!restoredIntentKey && !existsSync(join(stateDir, "commit-intents", `${turnKey}.json`)))
+      if (!terminalPause && !restoredIntentKey && !existsSync(join(stateDir, "commit-intents", `${turnKey}.json`)))
         rmSync(currentDevelopmentPath, { force: true });
       {
         if (
@@ -3348,7 +3539,7 @@ receiver: try {
           }
           let child;
           if (config.interactiveDevelopment === true) {
-            const text = await runInTerminal({
+            const text = await executeTerminal({
               command: cmux,
               path: join(stateDir, `${turnKey}.development-launch.json`),
               cwd: result.path,
@@ -3365,12 +3556,7 @@ receiver: try {
               }),
               identity: { itemId, stage: "development", round: turnKey, session: developmentSession },
               entry: development,
-              ownerHandoff: selected.mode === "frontend",
             });
-            if (text === null) {
-              saveInventory(true);
-              throw new AlignmentPaused(receiptPath, resuming?.challenge, "development");
-            }
             child = { status: 0, stdout: text, error: undefined };
           } else {
             const agreementFd = openSync(launchAgreementPath, "r");
@@ -3796,6 +3982,11 @@ receiver: try {
             writeFileSync(temporary, outputText, { mode: 0o600 });
             if (verifiedCommit) refTransaction(verifiedCommit);
             renameSync(temporary, receiptPath);
+            if (config.interactiveDevelopment === true && (asks.length || verifiedCommit))
+              history(
+                { itemId, stage: "development", round: turnKey, session: developmentSession },
+                verifiedCommit ? "delivered" : "waiting-confirmation",
+              );
             for (const ask of asks)
               publishSavedOwnerCard(stateDir, itemId, Number(process.env.AGENT_AUTOLOOP_RUN), ask);
           }
@@ -3898,7 +4089,7 @@ receiver: try {
             fileURLToPath(new URL("./alignment-lifecycle.ts", import.meta.url)),
             prompt,
           ];
-          return runInTerminal({
+          return executeTerminal({
             command: cmux,
             path: join(stateDir, `${turnKey}.alignment-launch.json`),
             cwd: result.path,
@@ -3907,13 +4098,8 @@ receiver: try {
             material: readFileSync(materialPath),
             identity: { itemId, stage: "alignment", round: turnKey, session: entry.session },
             entry,
-            ownerHandoff: true,
           });
         })();
-        if (alignmentText === null) {
-          saveInventory(true);
-          throw new AlignmentPaused(receiptPath, resuming?.challenge);
-        }
         const verifyRulingDraft = (title: string, draft: string, rulings: ConflictRuling[]) => {
           const payload = {
             title,
@@ -4390,14 +4576,8 @@ receiver: try {
             );
           saveInventory(!!resuming);
           saveAlignmentReceipt(finalReceipt);
-          if (config.interactiveAlignment !== false && publishedQuestions.length) {
-            const historyPath = join(stateDir, `${turnKey}.alignment-launch.json.history`);
-            appendFileSync(
-              historyPath,
-              `${JSON.stringify({ itemId, stage: "alignment", round: turnKey, session: entry.session, kind: "waiting-confirmation", at: new Date().toISOString() })}\n`,
-              { mode: 0o600 },
-            );
-          }
+          if (config.interactiveAlignment !== false && publishedQuestions.length)
+            history({ itemId, stage: "alignment", round: turnKey, session: entry.session }, "waiting-confirmation");
           if (
             asks.some(
               (ask: unknown) => !!ask && typeof ask === "object" && "key" in ask && ask.key === "issue-material",
@@ -4450,7 +4630,11 @@ receiver: try {
     process.stdout.write("没事可做：本次恢复请求已处理。\n");
   } else if (error instanceof Error && error.message === "Answer cards are obsolete") {
     process.stdout.write(withPendingTimer("旧卡片已失效，当前工作保持不变。\n"));
-  } else if (resumeRetry && !(error instanceof LocalInstallBlockedError || error instanceof AlignmentPaused)) {
+  } else if (
+    resumeRetry &&
+    !resumeBlocked &&
+    !(error instanceof LocalInstallBlockedError || error instanceof AlignmentPaused)
+  ) {
     process.stderr.write(`issue receiver: ${error instanceof Error ? error.message : "resume failed"}\n`);
     process.stdout.write("没跑成：恢复核对或原会话启动失败，工作项保持停止。\n");
   } else if (error instanceof StopFencePausedError) {
@@ -4486,7 +4670,9 @@ receiver: try {
       process.stdout.write(withPendingTimer("工作项已停止，已有改动和会话已保留。\n"));
     }
   } else {
-    const paused = error instanceof AlignmentPaused;
+    const blocked = resumeBlocked && !(error instanceof AlignmentPaused);
+    const pause = error instanceof AlignmentPaused ? error : resumeBlocked;
+    const paused = !!pause;
     if (!paused) process.stderr.write(`issue receiver: ${error instanceof Error ? error.message : "unknown error"}\n`);
     if (cmuxEntry && !paused) {
       try {
@@ -4508,10 +4694,10 @@ receiver: try {
         { stdio: "ignore" },
       );
     let about = reference ? `${reference}\n重新核对工作项并继续需求对齐。` : "重新核对工作项并继续需求对齐。";
-    const challenge = error instanceof AlignmentPaused ? error.challenge : undefined;
+    const challenge = pause?.challenge;
     const scope =
       continuation &&
-      continuationScope(continuation.reference, challenge, paused ? error.stage : undefined, continuation.project);
+      continuationScope(continuation.reference, challenge, paused ? pause.stage : undefined, continuation.project);
     if (continuation && scope) {
       const directory = join(continuation.stateDir, "continuations");
       mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -4546,7 +4732,13 @@ receiver: try {
           reference: continuation.reference,
           ...(continuation.project === undefined ? {} : { project: continuation.project }),
           answers,
-          ...(error instanceof AlignmentPaused && error.challenge ? { pauseChallenge: error.challenge } : {}),
+          ...(pause?.challenge ? { pauseChallenge: pause.challenge } : {}),
+          ...(paused &&
+            terminalPause && {
+              ...terminalPause,
+              pauseRound: currentTurn,
+              pauseRun: Number(process.env.AGENT_AUTOLOOP_RUN),
+            }),
           ...(pendingOperations.length ? { pendingOperations } : {}),
           ...(pendingTimers.size
             ? {
@@ -4586,12 +4778,16 @@ receiver: try {
                   : openCommand
                     ? `暂时无法核对资料或继续会话，请检查连接和权限。打开会话：${openCommand}`
                     : "暂时无法核对工作项或准备会话，请检查连接、权限和本地环境。";
+    if (paused && terminalPause)
+      text = blocked
+        ? "无法核对原会话、工作目录或当前阶段。请检查工单、原 Pi 会话和工作目录，恢复后再继续。"
+        : `${pauseDescriptions[terminalPause.pauseReason]}可直接补充要求或选择继续，接单程序会核对原会话和工作目录，保留已有改动。`;
     if (error instanceof AlignmentWorkspaceBusy)
       text = "这个工单的 Pi 会话还开着。请在原终端退出 Pi，再选择「已恢复，继续」。";
     if (missing) text = error.description;
-    const title = paused ? error.message : missing ? error.title : availabilityTitle;
+    const title = paused ? pause.message : missing ? error.title : availabilityTitle;
     const options = paused
-      ? error.stage === "development"
+      ? pause.stage === "development"
         ? developmentPausedOptions
         : pausedOptions
       : missing
@@ -4600,7 +4796,10 @@ receiver: try {
     const key = paused ? "issue-paused" : "issue-receiver";
     const taggedKey = scope ? `${key}:${scope}` : key;
     const receipt = `待你处理：${title}\n\n\`\`\`agent-autoloop\n${JSON.stringify({ ask: [{ key: taggedKey, title, text, options, recommend: 0, about }] }).replace(/`/g, "\\u0060")}\n\`\`\`\n`;
-    if (error instanceof AlignmentPaused && error.receiptPath) durableMarker(error.receiptPath, receipt);
+    if (pause?.receiptPath) {
+      durableMarker(pause.receiptPath, receipt);
+      if (terminalPause && continuation) publishPause(continuation.stateDir, about);
+    }
     process.stdout.write(receipt);
   }
 } finally {

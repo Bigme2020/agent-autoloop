@@ -1,5 +1,6 @@
 import { execFileSync, spawn } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync, realpathSync } from "node:fs";
+import { join } from "node:path";
 import { Socket } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -7,6 +8,24 @@ const [token, command, ...args] = process.argv.slice(2);
 if (!/^[a-f0-9-]{36}$/.test(token)) throw new Error("Invalid alignment run marker");
 const marker = `AGENT_AUTOLOOP_ALIGNMENT_RUN=${token}`;
 const recovery = command === "--recover";
+const restoring = command === "--resume";
+if (restoring) {
+  const directory = args[args.indexOf("--session-dir") + 1];
+  const session = args[args.indexOf("--session-id") + 1];
+  const matches = readdirSync(directory).filter((name) => name.endsWith(`_${session}.jsonl`));
+  if (matches.length !== 1) throw new Error("原会话缺失或不唯一，请核对会话目录");
+  const file = join(directory, matches[0]);
+  const [first, ...entries] = readFileSync(file, "utf8").trim().split("\n");
+  const header = JSON.parse(first);
+  if (
+    header.type !== "session" ||
+    header.id !== session ||
+    realpathSync(header.cwd) !== realpathSync(".") ||
+    !entries.some((line) => JSON.parse(line).type === "message")
+  )
+    throw new Error("原会话目录或内容不匹配");
+  args.splice(args.indexOf("--session-id"), 2, "--session", file);
+}
 const control = new Socket({ fd: 4, readable: true, writable: true });
 const child = recovery
   ? undefined
@@ -16,13 +35,12 @@ const child = recovery
         "-c",
         'IFS= read -r permit <&5 && [ "$permit" = start ] || exit 1; exec 5<&-; exec "$@"',
         "sh",
-        command,
-        ...args,
+        ...(restoring ? args : [command, ...args]),
       ],
       {
         detached: true,
         stdio: ["inherit", "inherit", "inherit", 3, "pipe", "pipe"],
-        env: { ...process.env, AGENT_AUTOLOOP_ALIGNMENT_RUN: token },
+        env: { ...process.env, AGENT_AUTOLOOP_ALIGNMENT_RUN: token, AGENT_AUTOLOOP_NATIVE: "1" },
       },
     );
 const gate = child?.stdio.at(5);
@@ -48,7 +66,9 @@ control.on("data", (data: string) => {
       if (gate && "end" in gate) gate.end(signal === "start" ? "start\n" : "");
       continue;
     }
-    if (signal === "SIGKILL" || (signal === "SIGTERM" && !stop)) stop = signal;
+    if (signal === "SIGWINCH") child?.kill("SIGWINCH");
+    else if (signal.startsWith("{") && output && "write" in output && !stop) output.write(`${signal}\n`);
+    else if (signal === "SIGKILL" || (signal === "SIGTERM" && !stop)) stop = signal;
   }
 });
 control.on("error", () => {
@@ -59,6 +79,9 @@ control.on("end", () => {
 });
 let pendingOutput = "";
 const output = child?.stdio[4];
+output?.on("error", () => {
+  stop = "SIGKILL";
+});
 if (output && "setEncoding" in output) output.setEncoding("utf8");
 output?.on("data", (chunk: string) => {
   pendingOutput += chunk;

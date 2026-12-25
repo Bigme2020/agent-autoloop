@@ -14,9 +14,10 @@
 // A failed or timed-out receipt repair must preserve the original business outcome; cancellation must reap a child
 // ignoring SIGTERM even after restart; adding usage must not turn a missing price into a reported zero.
 // Timeout fixture teardown must never signal a PID from a stale run record.
+// An external turn may finish before its resident process exits. Only cancellation and timeout must wait for both.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setup } from "./helpers.ts";
@@ -491,6 +492,44 @@ test("timeout requests external stop after the receiver exits", async (t) => {
   writeFileSync(`${external}.done`, "");
   assert.equal((await resultFor(w, hub, given.run)).outcome, "failed");
 });
+
+for (const [reason, outcome] of [
+  ["cancel", "cancelled"],
+  ["timeout", "failed"],
+  ["normal", "done"],
+] as const) {
+  test(`external resident exit ${reason === "normal" ? "does not delay" : "gates"} ${reason} settlement`, async (t) => {
+    const hub = fakeHub();
+    let clock = Date.now();
+    const given = job({
+      timeout: 1,
+      command: ["/bin/sh", "-c", 'echo running > "$AGENT_AUTOLOOP_EXTERNAL"; echo 完成'],
+    });
+    hub.jobs.push(given);
+    const w = worker(hub, { now: () => clock });
+    cleanUpRun(t, w, given.run);
+    await w.tick();
+    const entry = w.entries().find((entry) => entry.run === given.run)!;
+    const external = join(entry.dir, `external-${entry.turn}`);
+    const closed = join(entry.dir, "runner.closed");
+    await until(w, () => existsSync(join(entry.dir, `exit-${entry.turn}`)));
+    symlinkSync(closed, `${external}.resident`);
+    if (reason === "cancel") hub.cancel = [given.run];
+    if (reason === "timeout") clock += 61_000;
+    await w.tick();
+    assert.equal(existsSync(`${external}.stop`), reason !== "normal");
+    writeFileSync(`${external}.done`, "");
+    clock += 11_000;
+    const again = worker(hub, { now: () => clock });
+    await again.tick();
+    if (reason !== "normal") {
+      assert.equal(hub.results.length, 0, "the resident is still alive after the stop grace period");
+      assert.deepEqual(hub.claims.at(-1).running, [given.run]);
+      writeFileSync(closed, "");
+    }
+    assert.equal((await resultFor(again, hub, given.run)).outcome, outcome);
+  });
+}
 
 for (const failure of ["exit", "timeout", "unreadable", "empty", "failed-message"] as const) {
   test(`a ${failure} receipt repair keeps the original completed business result`, async (t) => {

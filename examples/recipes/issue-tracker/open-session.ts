@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import {
   closeSync,
   existsSync,
+  readlinkSync,
   mkdtempSync,
   openSync,
   readFileSync,
@@ -16,6 +17,7 @@ import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
+import { terminalSlot } from "./run-in-terminal.ts";
 import { lockWorkspace } from "./workspace-lock.ts";
 import { analysisDirectory, preflight, protectedWorkspace } from "./launcher-preflight.ts";
 import { alignmentSession, stopWorkspace } from "./cmux.ts";
@@ -80,6 +82,9 @@ try {
     const blocked = localInstallBlock(stateDir, itemId);
     if (blocked) throw blocked;
   }
+  const slot = terminalSlot(stateDir, session);
+  if (existsSync(slot) && !existsSync(`${readlinkSync(slot)}.closed`))
+    throw new Error("会话还在原终端，请回到该标签页继续。");
   if (args.length !== 6 && args.length !== 11) throw new Error("Invalid session details");
   if (initialStop && !requestChallenge) rejectStop(initialStop);
   if (requestChallenge) {

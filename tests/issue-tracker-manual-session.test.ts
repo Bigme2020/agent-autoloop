@@ -9,6 +9,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -384,6 +385,14 @@ test("manual resume uses the same lock and trusted Pi resources", () => {
         alignmentSessionDir: dir,
       }),
     );
+    const running = join(dir, "running.json");
+    writeFileSync(running, "{}");
+    writeFileSync(`${running}.native`, "123");
+    symlinkSync(running, join(dir, `native-${createHash("sha256").update("session-1").digest("hex")}`));
+    const competing = spawnSync(process.execPath, args, opts);
+    assert.notEqual(competing.status, 0, "manual resume must not start a second copy while native Pi is waiting");
+    assert.match(competing.stderr, /原终端/);
+    writeFileSync(`${running}.closed`, "");
     assert.equal(
       spawnSync(process.execPath, args, { ...opts, env: { ...opts.env, ISSUE_TRACKER_PROGRESS_INPUT: "/inherited" } })
         .status,

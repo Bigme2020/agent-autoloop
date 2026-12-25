@@ -7,6 +7,7 @@ import { randomUUID } from "node:crypto";
 import {
   closeSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readdirSync,
@@ -406,6 +407,11 @@ export function createWorker({
       if (primary || external || externalPending || producerAlive(record?.producer)) {
         if (force && primary) signal(entry, "SIGKILL");
         return;
+      }
+      // A resident can publish the turn's result before its process exits.
+      if (entry.why === "cancel" || entry.why === "timeout") {
+        const resident = `${externalPath}.resident`;
+        if (lstatSync(resident, { throwIfNoEntry: false })?.isSymbolicLink() && !existsSync(resident)) return;
       }
       return conclude(entry, adapter, existsSync(exit) ? Number(readFileSync(exit, "utf8").trim()) : null);
     }
