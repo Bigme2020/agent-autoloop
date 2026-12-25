@@ -56,6 +56,7 @@ test("pushes, verifies the exact successful build and deploys only that version"
   let buildResult = "SUCCESS";
   let building: boolean | undefined = false;
   let wrongCheckout = false;
+  let runningOnce = false;
   let deployState = 3;
   let pendingHistory = false;
   const server = createServer(async (req, res) => {
@@ -94,16 +95,20 @@ test("pushes, verifies the exact successful build and deploys only that version"
           ],
         }),
       );
-    } else if (url.pathname === "/job/hasaki/43/api/json")
-      res.end(
-        JSON.stringify({
-          number: 43,
-          building,
-          result: buildResult,
-          actions: [{ lastBuiltRevision: { SHA1: wrongCheckout ? head : commit } }],
-        }),
-      );
-    else if (url.pathname === "/api/agent/envies" && req.method === "POST") {
+    } else if (url.pathname === "/job/hasaki/43/api/json") {
+      if (runningOnce) {
+        runningOnce = false;
+        res.end(JSON.stringify({ number: 43, building: true, result: null, actions: [] }));
+      } else
+        res.end(
+          JSON.stringify({
+            number: 43,
+            building,
+            result: buildResult,
+            actions: [{ lastBuiltRevision: { SHA1: wrongCheckout ? head : commit } }],
+          }),
+        );
+    } else if (url.pathname === "/api/agent/envies" && req.method === "POST") {
       assert.equal(req.headers["x-auth-token"], "secret");
       assert.deepEqual(JSON.parse(body), {
         deployments: [{ name: "hasaki", buildNo: "42", branch: "feature/jy/item-test" }],
@@ -219,6 +224,11 @@ test("pushes, verifies the exact successful build and deploys only that version"
     assert(!calls.some((call) => call.startsWith("POST ")));
     wrongCheckout = false;
     deployState = 3;
+    runningOnce = true;
+    assert.equal(
+      (await executeLocalWorkItemOperation({ kind: "release", itemId: "item", commit }, trusted)).status,
+      "released",
+    );
     pendingHistory = true;
     const retry = await executeLocalWorkItemOperation({ kind: "release", itemId: "item", commit }, trusted);
     assert.equal(retry.status, "released");

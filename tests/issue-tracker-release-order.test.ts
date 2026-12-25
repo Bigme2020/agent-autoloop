@@ -67,6 +67,8 @@ test("two releases of one item keep their own commit and isolated environment wh
     unblockOld = resolve;
   });
   const deployments: Array<{ name: string; buildNo: string; branch: string }> = [];
+  const created = new Set<string>(),
+    started = new Set<string>();
   const server = createServer(async (req, res) => {
     const url = new URL(req.url!, "http://localhost");
     let body = "";
@@ -105,6 +107,7 @@ test("two releases of one item keep their own commit and isolated environment wh
       assert.equal(data.deployments.length, 1);
       deployments.push(data.deployments[0]);
       const old = data.deployments[0].buildNo === "101";
+      created.add(old ? "old" : "new");
       res.end(
         JSON.stringify({
           id: old ? "old" : "new",
@@ -113,9 +116,22 @@ test("two releases of one item keep their own commit and isolated environment wh
           deployments: [{ ...data.deployments[0], state: 1 }],
         }),
       );
-    } else if (url.pathname.endsWith("/deploy")) res.end(JSON.stringify({ ok: true }));
-    else if (url.pathname === "/api/agent/envies/old" || url.pathname === "/api/agent/envies/new") {
+    } else if (req.method === "POST" && /^\/api\/agent\/envies\/(old|new)\/deploy$/.test(url.pathname)) {
+      const id = url.pathname.split("/")[4];
+      if (!created.has(id)) {
+        res.statusCode = 409;
+        res.end("{}");
+        return;
+      }
+      started.add(id);
+      res.end(JSON.stringify({ ok: true }));
+    } else if (url.pathname === "/api/agent/envies/old" || url.pathname === "/api/agent/envies/new") {
       const old = url.pathname.endsWith("/old");
+      if (!started.has(old ? "old" : "new")) {
+        res.statusCode = 409;
+        res.end("{}");
+        return;
+      }
       if (old) {
         oldWaiting();
         await unblocked;
@@ -157,7 +173,12 @@ test("two releases of one item keep their own commit and isolated environment wh
       config,
       (event) => events.push(event),
     );
-    await waiting;
+    await Promise.race([
+      waiting,
+      oldRun.then((result) => {
+        throw new Error(`旧版本提前结束: ${JSON.stringify(result)}`);
+      }),
+    ]);
     newCommit = install("new", "b");
     const newer = await executeLocalWorkItemOperation(
       { kind: "release", itemId: "item", commit: newCommit },
@@ -182,6 +203,7 @@ test("two releases of one item keep their own commit and isolated environment wh
       buildNo: 101,
       url: `${base}/test/001`,
     });
+    assert.deepEqual([...started], ["old", "new"]);
     assert.deepEqual(deployments, [
       { name: "hasaki", buildNo: "101", branch: "feature/jy/item" },
       { name: "hasaki", buildNo: "102", branch: "feature/jy/item" },

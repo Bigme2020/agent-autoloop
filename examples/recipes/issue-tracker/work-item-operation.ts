@@ -136,9 +136,10 @@ export async function executeLocalWorkItemOperation(
         const build = object(
           await json(new URL(`${jobPath}/${number}/api/json`, jenkins), { headers: jenkinsHeaders }),
         );
-        if (build.number !== number || !revision(build, request.commit)) throw new Error("Jenkins 构建与提交不一致");
+        if (build.number !== number) throw new Error("Jenkins 构建编号不一致");
         if (build.building !== true && build.building !== false) throw new Error("无法确认 Jenkins 构建是否结束");
         if (build.building === true) continue;
+        if (!revision(build, request.commit)) throw new Error("Jenkins 构建与提交不一致");
         if (build.result === "SUCCESS") {
           buildNo = history.buildNo;
           break;
