@@ -26,7 +26,7 @@ const assets = new Map([
   ['/favicon.svg', ['favicon.svg', 'image/svg+xml']], ['/app.js', ['app.js', 'text/javascript']],
   ['/orders.js', ['orders.js', 'text/javascript']],
 ]);
-const trial = buildNo => ({ buildNo, url: `/trial/${buildNo}` });
+const trial = (environment, buildNo) => ({ environment, buildNo, url: `/trial/${environment}` });
 const entry = (commit, runId, hour, summary, additions) => ({ kind: 'commit', commit, runId, at: at(hour), summary, ...additions });
 const record = run => ({ kind: 'run', run });
 
@@ -41,10 +41,10 @@ function fixture(state, released) {
     status: state === 'read-only' ? '已停止' : '已本地提交', design: '有设计稿', role: '我负责前端实现',
     commit: current, cards: [], open: [], active: [], runs: [discussion, failed, interrupted, alignment],
     history: [record(alignment), entry(older, 32, '10', '完成优惠明细首版。', {
-      releases: [trial('DEMO-106')],
+      releases: [trial('001', 101)],
       feedback: [{ kind: 'revise', text: '请补充无地址时的提示。', reply: '已安排在下一次提交调整。', at: at('10') }],
     }), record(interrupted), record(failed), entry(current, 46, '16', '补齐优惠明细，并在选择地址后显示预计送达时间。', {
-      productEvidence: files, operation, releases: state === 'success' ? [trial('DEMO-118')] : [],
+      productEvidence: files, operation, releases: state === 'success' ? [trial('002', 102)] : [],
       feedback: [{ kind: 'discuss', text: '优惠券和会员折扣可以同时使用吗？', reply: '可以，明细分别显示两笔优惠。', at: at('16') }],
     }), record(discussion)],
   };
@@ -109,7 +109,7 @@ const server = createServer(async (request, response) => {
     if (url.pathname === evidence + encodeURIComponent(files[0].name)) return send(200, 'image/png', await readFile(new URL('./preview-checkout.png', import.meta.url)));
     if (url.pathname === evidence + encodeURIComponent(files[1].name)) return send(200, 'video/mp4', await readFile(new URL('./preview-checkout.mp4', import.meta.url)));
     if (url.pathname === evidence + encodeURIComponent(files[2].name)) return send(200, 'text/plain; charset=utf-8', '选择配送地址后，结算页会显示预计送达时间。\n展开优惠明细，核对会员折扣和优惠券分别列出。');
-    if (['/trial/DEMO-106', '/trial/DEMO-118'].includes(url.pathname)) return send(200, 'text/plain; charset=utf-8', `固定数据预览 · ${url.pathname.slice(7)}`);
+    if (['/trial/001', '/trial/002'].includes(url.pathname)) return send(200, 'text/plain; charset=utf-8', `固定数据预览 · ${url.pathname.slice(7)}`);
     return send(404, 'text/plain', 'Fixture not found');
   } catch {
     return send(500, 'text/plain', 'Fixture failed');
