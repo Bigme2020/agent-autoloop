@@ -7725,6 +7725,77 @@ async function checkedLocalCommit(
           .map((entry) => entry.data.activity.content.match(/本地提交：([a-f0-9]+)/)?.[1]),
         [after, revisedCommit, secondCommit],
       );
+      rmSync(developmentEdit);
+      writeFileSync(
+        developmentOutput,
+        `范围需要重新确认\n\n\`\`\`agent-autoloop\n${JSON.stringify({
+          ask: [
+            {
+              key: "issue-realign-revision",
+              title: "范围变化",
+              text: "需要确认新的交互。",
+              options: ["继续", "稍后"],
+            },
+          ],
+        })}\n\`\`\``,
+      );
+      const realignmentKey = "feedback-realign";
+      const realignment = await submit(realignmentKey, {
+        commit: secondCommit,
+        kind: "revise",
+        text: "改成侧边栏交互",
+      });
+      assert.match(realignment.summary, /重新确认修改范围/);
+      const realignCard = (await owner.state()).cards.find((c: { title: string }) => c.title === "请重新确认修改范围");
+      assert.ok(realignCard);
+      const alignmentSessions = () =>
+        piLaunches()
+          .map((line) => JSON.parse(line) as string[])
+          .filter((args) => args.includes("--session-id") && args.some((arg) => arg.includes("整篇正文")))
+          .map((args) => args[args.indexOf("--session-id") + 1]);
+      assert.equal(alignmentSessions().at(-1), alignmentSession(id));
+      const revisedTitle = "确认侧边栏交互";
+      const revisedText = "范围：头像和侧边栏交互";
+      writeFileSync(
+        alignmentOutput,
+        `范围已重新整理\n\n\`\`\`agent-autoloop\n${JSON.stringify({
+          ask: [
+            {
+              key: "issue-confirm",
+              title: revisedTitle,
+              text: `${revisedText}\n验收项：程序显示本轮约定的内容\n待验项：无`,
+              options: ["确认整份约定", "继续讨论"],
+            },
+          ],
+        })}\n\`\`\``,
+      );
+      await owner.answer(realignCard.id, { choice: 0 });
+      let revisedAgreement;
+      for (let i = 0; i < 200; i++) {
+        await worker.tick();
+        revisedAgreement = (await owner.state()).cards.find((c: { title: string }) => c.title === revisedTitle);
+        if (revisedAgreement && worker.entries().length === 0) break;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      assert.ok(revisedAgreement, readFileSync(statusFor(feedbackId(realignmentKey)), "utf8"));
+      assert.deepEqual(alignmentSessions().slice(-2), [alignmentSession(id), alignmentSession(id)]);
+      assert.equal(git("rev-parse", "HEAD"), secondCommit);
+      writeFileSync(developmentEdit, "realigned edit");
+      writeFileSync(developmentOutput, "已按新约定完成修改");
+      await approveAgreement(revisedAgreement);
+      for (let i = 0; i < 200; i++) {
+        await worker.tick();
+        if (git("rev-parse", "HEAD") !== secondCommit && worker.entries().length === 0) break;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      assert.notEqual(
+        git("rev-parse", "HEAD"),
+        secondCommit,
+        readFileSync(statusFor(feedbackId(realignmentKey)), "utf8"),
+      );
+      assert.equal(git("rev-parse", "HEAD^"), secondCommit);
+      assert.equal(git("show", "HEAD:file"), "realigned edit");
+      assert.match(JSON.parse(readFileSync(join(home, "agreement.json"), "utf8")).text, /头像和侧边栏交互/);
       return;
     }
     const invalidRevision = await submit("feedback-invalid-revision", { kind: "revise", text: "" });
