@@ -67,6 +67,9 @@ test('feedback requires a session, current delivery and an authenticated collect
   assert.equal((await post(input)).status, 200);
   assert.equal(events[0].auth, 'Bearer source-secret');
   assert.deepEqual(JSON.parse(events[0].body.detail), input);
+  const revision = { ...input, id: '123e4567-e89b-42d3-a456-426614174002', kind: 'revise', text: '请修改' };
+  assert.equal((await post(revision)).status, 200);
+  assert.deepEqual(JSON.parse(events[1].body.detail), revision);
   routed = ['unrelated-rule'];
   const unrouted = await post({ ...input, id: '123e4567-e89b-42d3-a456-426614174001' });
   assert.equal(unrouted.status, 422); assert.equal((await unrouted.json()).code, 'unrouted');

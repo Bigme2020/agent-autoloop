@@ -1,7 +1,8 @@
 import { readFile, readdir } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { createHash } from "node:crypto";
 
 export function terminalWarning(error) {
   if (!error) return "";
@@ -256,6 +257,16 @@ export function orderReader(home) {
       if (!(page.nextBefore < cursor)) break;
       cursor = page.nextBefore;
     }
+    const config = includeLocal ? parse(
+      await readFile(join(home, "receiver.draft.json"), "utf8").catch(() => ""),
+    ) : null;
+    let workspace = null;
+    if (typeof config?.repo === "string") {
+      try {
+        const { stdout } = await execute("git", ["rev-parse", "--git-common-dir"], { cwd: config.repo, timeout: 2000 });
+        workspace = join(resolve(config.repo, stdout.trim()), "issue-tracker-workspaces");
+      } catch { /* Receiver records are unavailable. */ }
+    }
     const facts = new Map();
     for (const run of runs) {
       if (run.rule !== rule) continue;
@@ -265,19 +276,38 @@ export function orderReader(home) {
           .map(({ seq, changes }) => ({
             seq,
             changes: changes.filter(
-              (c) => c.table === "cards" || c.table === "events",
+              (c) => c.table === "cards" || c.table === "events" || c.table === "run_events",
             ),
           }))
           .filter((f) => f.changes.length);
         if (!active(run)) cache.set(`${run.id}:${run.createdAt}`, rows);
       }
-      run.feedback = rows.flatMap(({ changes }) => changes.flatMap(({ table, row }) => {
-        if (table !== "events" || row?.source !== tracker || row.type !== "issue.feedback") return [];
+      const links = new Set();
+      for (const { changes } of rows) for (const change of changes) {
+        if (change.table !== "run_events") continue;
+        const [runId, eventId] = String(change.key).split(":").map(Number);
+        if (runId !== run.id || !Number.isSafeInteger(eventId)) continue;
+        if (change.row) links.add(eventId); else links.delete(eventId);
+      }
+      run.feedback = [];
+      for (const { changes } of rows) for (const { table, row } of changes) {
+        if (table !== "events" || !links.has(row?.id) || row.source !== tracker || row.type !== "issue.feedback") continue;
         const detail = parse(row.detail);
-        return detail?.id === row.key && detail.itemId === row.subject &&
-          ["discuss", "revise"].includes(detail.kind) && typeof detail.text === "string"
-          ? [detail] : [];
-      }));
+        if (detail?.id !== row.key || detail.itemId !== row.subject ||
+            !["discuss", "revise"].includes(detail.kind) || typeof detail.text !== "string") continue;
+        const entry = { id: detail.id, itemId: detail.itemId, commit: detail.commit, kind: detail.kind, text: detail.text, at: row.received_at };
+        if (workspace) {
+          const key = createHash("sha256").update(JSON.stringify([tracker, detail.id])).digest("hex");
+          const status = parse(await readFile(join(workspace, "feedback", `${key}.status.json`), "utf8").catch(() => ""));
+          const requestHash = createHash("sha256").update(row.detail).digest("hex");
+          if (status?.requestHash === requestHash && status.id === detail.id && status.itemId === detail.itemId &&
+              status.commit === detail.commit && status.kind === detail.kind) {
+            if (typeof status.text === "string") entry.reply = status.text;
+            else if (typeof status.summary === "string") entry.reply = status.summary;
+          }
+        }
+        run.feedback.push(entry);
+      }
       for (const fact of rows) facts.set(fact.seq, fact);
     }
     const orders = buildOrders(
@@ -285,13 +315,6 @@ export function orderReader(home) {
       [...facts.values()].sort((a, b) => a.seq - b.seq),
     );
     if (!includeLocal) return orders;
-    const config = parse(
-      await readFile(join(home, "receiver.draft.json"), "utf8").catch(() => ""),
-    );
-    const workspace =
-      typeof config?.repo === "string"
-        ? join(config.repo, ".git", "issue-tracker-workspaces")
-        : null;
     for (const order of orders) {
       for (const run of order.runs)
         Object.assign(run, await evidence(home, workspace, run, order.id));

@@ -88,6 +88,12 @@ function render(card, runs, overrides = {}) {
   };
 }
 
+test("unmatched feedback keeps its verified reply on the original round", () => {
+  const card = { ...verification, title: "确认范围", state: "decided" };
+  const view = render(card, [{ ...run, summary: '本轮处理完毕', feedback: [{ kind: 'discuss', text: '旧问题', reply: '旧问题的回复' }] }], { open: [] });
+  assert.match(view.details, /旧问题的回复/);
+});
+
 test("ordinary rounds keep their reply summary even when a card provides the title", () => {
   const card = { ...verification, title: "确认范围", state: "decided" };
   const view = render(card, [{ ...run, summary: "讨论回复：优惠可以叠加。" }], { open: [], active: [{ id: 15, state: "unknown" }] });

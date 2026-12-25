@@ -54,4 +54,16 @@ test('draft survives refresh, preserves retry id, and keeps edits made during su
   assert.equal(feedbackForm({ ...order, commit: 'b'.repeat(40) }).children[1].children[1].value, '还有一个问题');
   assert.equal(requests[0].kind, 'discuss');
   assert.equal(requests[0].commit, 'b'.repeat(40));
+  const another = feedbackForm({ id: 'T-2', commit: 'c'.repeat(40) }).children[1];
+  assert.equal(another.children[1].value, '');
+  const otherChoice = another.children.find(node => node.className === 'feedback-choice');
+  otherChoice.children.find(node => node.tag === 'input').checked = true;
+  another.children[1].value = '请修改';
+  another.children[1].listeners.input();
+  const revision = another.listeners.submit({ preventDefault() {} });
+  assert.equal(requests[2].kind, 'revise');
+  assert.equal(requests[2].itemId, 'T-2');
+  complete({ ok: true, json: async () => ({ message: '已接收' }) });
+  await revision;
+  assert.equal(feedbackForm({ ...order, commit: 'b'.repeat(40) }).children[1].children[1].value, '还有一个问题');
 });

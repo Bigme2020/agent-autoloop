@@ -418,7 +418,10 @@ function renderRunRecord(run, cards, { hasVerification, disclosure }) {
   }
   const detail = disclosure(`run-${run.id}`, "查看本轮详情");
   if (verification) detail.append(el("p", `本轮摘要：${verification}`));
-  for (const feedback of run.feedback ?? []) detail.append(el("p", `${feedbackLabel(feedback.kind)} · ${feedback.text}`));
+  for (const feedback of run.feedback ?? []) {
+    detail.append(el("p", `${feedbackLabel(feedback.kind)} · ${feedback.text}`));
+    if (feedback.reply) detail.append(el("p", `回复：${feedback.reply}`));
+  }
   for (const step of run.steps ?? [])
     detail.append(el("p", `${time(step.at)} · ${step.stage === "development" ? "开发" : "需求对齐"}会话${sessionKinds[step.kind] ?? step.kind}`));
   for (const card of cards) {
