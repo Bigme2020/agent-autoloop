@@ -67,10 +67,10 @@ export function verifiedFeedbackDelivery(stateDir: string, configPath: string, i
   const intents = join(stateDir, "commit-intents");
   const candidates = readdirSync(intents)
     .filter((name) => /^[a-f0-9]{64}\.json$/.test(name))
-    .map((name) => JSON.parse(readFileSync(join(intents, name), "utf8")))
-    .filter((entry) => entry.itemId === itemId && entry.commit === commit && entry.installed === commit);
+    .map((name) => ({ key: name.slice(0, -5), intent: JSON.parse(readFileSync(join(intents, name), "utf8")) }))
+    .filter(({ intent }) => intent.itemId === itemId && intent.commit === commit && intent.installed === commit);
   if (candidates.length !== 1) throw new Error("找不到唯一的已交付记录，请核对工作项和提交。");
-  const intent = candidates[0];
+  const { key, intent } = candidates[0];
   if (intent.project !== undefined && (typeof intent.project !== "string" || !intent.project))
     throw new Error("交付记录的项目不匹配，请检查原交付记录。");
   const agreementPath = join(stateDir, "agreements", `${digest}.${intent.agreement}.json`);
@@ -79,9 +79,9 @@ export function verifiedFeedbackDelivery(stateDir: string, configPath: string, i
     throw new Error("原约定无法核实，请检查交付记录。");
   const agreement = JSON.parse(agreementRaw);
   const projectRepo =
-    intent.project === undefined
-      ? undefined
-      : confirmedWorkProject(config.businessProjects, agreement.workPlan, config, intent.project);
+    config.workAssignmentPolicy === "avatar-market-frontend"
+      ? confirmedWorkProject(config.businessProjects, agreement.workPlan, config, intent.project)
+      : undefined;
   const proof = () =>
     proveLocalCommitInstall({
       cwd: intent.path,
@@ -123,7 +123,7 @@ export function verifiedFeedbackDelivery(stateDir: string, configPath: string, i
   const slot = terminalSlot(stateDir, entry.session);
   if (existsSync(slot) && !existsSync(`${readlinkSync(slot)}.closed`))
     throw new Error("原会话仍在终端中，请关闭后再提交反馈。");
-  return { config, intent, agreement, projectRepo, proof, entry, sessionPath, route, current };
+  return { config, key, intent, agreement, projectRepo, proof, entry, sessionPath, route, current };
 }
 
 // A feedback event is a new claimed turn; it never inherits a terminal's settled capability.

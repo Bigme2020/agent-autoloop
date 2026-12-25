@@ -8,6 +8,7 @@ export function localInstallBlock(
   itemId: string,
   recoveringKey?: string,
   target?: { project: string; agreement: string },
+  revisionBase?: { project?: string; path: string; ref: string },
 ): Error | undefined {
   const directory = join(stateDirectory, "commit-intents");
   if (!existsSync(directory)) return;
@@ -24,8 +25,16 @@ export function localInstallBlock(
       intent.project !== target.project
     )
       continue;
-    if (intent.installed === intent.commit) confirmed = true;
-    else if (intent.installState === "attempted") attempted = true;
+    if (intent.installed === intent.commit) {
+      if (
+        revisionBase &&
+        revisionBase.project === intent.project &&
+        revisionBase.path === intent.path &&
+        revisionBase.ref === intent.ref
+      )
+        continue;
+      confirmed = true;
+    } else if (intent.installState === "attempted") attempted = true;
     else continue;
     // Only the original intent can reconcile an interrupted install.
     if (name.slice(0, -5) === recoveringKey) return;

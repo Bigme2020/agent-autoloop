@@ -1,3 +1,4 @@
+// Failure mode: a revision loses the delivered session or reuses stale evidence and receipts.
 // Failure mode: feedback after a checked delivery is dropped or reruns development instead of resuming a read-only discussion.
 // Failure mode: an interrupted native round restarts without consent, loses immediate input, or resumes a different session.
 // Failure modes: empty work is offered for verification, check failures leak private output, or isolated B starts another worktree.
@@ -176,6 +177,11 @@ import {readFileSync,statSync,writeFileSync,existsSync} from 'node:fs';
 import {spawnSync} from 'node:child_process';
 const agreement = JSON.parse(readFileSync(3, 'utf8'));
 if (existsSync('.git') || (statSync('file').mode & 0o222) !== 0 || readFileSync('file', 'utf8') !== readFileSync(${JSON.stringify(developmentEdit)}, 'utf8') || !agreement.text.includes('范围')) process.exit(2);
+if (agreement.text.includes('验收项：程序显示本轮约定的内容')) {
+  const actual = spawnSync(process.execPath, ['avatar.mjs'], {encoding: 'utf8'});
+  writeFileSync(${JSON.stringify(acceptanceOutput)}, actual.stdout ?? '');
+  if (actual.status !== 0 || actual.stdout.trim() !== readFileSync(${JSON.stringify(developmentEdit)}, 'utf8')) process.exit(4);
+}
 if (agreement.text.includes('验收项：程序显示 verified edit')) {
   const root = JSON.parse(readFileSync(${JSON.stringify(configPath)}, 'utf8')).developmentCheckRoot;
   if (root && (!process.cwd().startsWith(root + '/') || (statSync('file').mode & 0o444) !== 0o444)) process.exit(5);
@@ -7307,9 +7313,26 @@ async function checkedLocalCommit(
   t: import("node:test").TestContext,
   wrongResult = false,
   discuss = false,
+  revise = false,
 ) {
-  const id = wrongResult ? "ABC-interactive-wrong-result" : interactive ? "ABC-interactive-commit" : "ABC-3";
-  const title = wrongResult ? "确认错误结果用例" : interactive ? "确认终端开发需求" : "确认第三份需求";
+  const id = revise
+    ? "ABC-revise"
+    : discuss
+      ? "ABC-discuss"
+      : wrongResult
+        ? "ABC-interactive-wrong-result"
+        : interactive
+          ? "ABC-interactive-commit"
+          : "ABC-3";
+  const title = revise
+    ? "确认修改反馈用例"
+    : discuss
+      ? "确认讨论反馈用例"
+      : wrongResult
+        ? "确认错误结果用例"
+        : interactive
+          ? "确认终端开发需求"
+          : "确认第三份需求";
   t.after(() => {
     rmSync(alignmentOutput, { force: true });
     rmSync(developmentOutput, { force: true });
@@ -7349,7 +7372,7 @@ async function checkedLocalCommit(
         {
           key: "issue-confirm",
           title,
-          text: "范围：头像\n验收项：程序显示 verified edit\n待验项：无",
+          text: `范围：头像\n验收项：程序显示${revise ? "本轮约定的内容" : " verified edit"}\n待验项：无`,
           options: ["确认整份约定", "继续讨论"],
         },
       ],
@@ -7357,7 +7380,15 @@ async function checkedLocalCommit(
   );
   writeFileSync(developmentOutput, `${"长".repeat(600)}已完成开发`);
   const event = {
-    id: wrongResult ? "interactive-wrong-result" : interactive ? "interactive-commit" : "three",
+    id: revise
+      ? "revision-delivery"
+      : discuss
+        ? "discussion-delivery"
+        : wrongResult
+          ? "interactive-wrong-result"
+          : interactive
+            ? "interactive-commit"
+            : "three",
     type: "issue.ready",
     subject: next.id,
     summary: "ready",
@@ -7484,12 +7515,13 @@ async function checkedLocalCommit(
   );
   if (discuss) {
     const text = "为什么这里会换行？不要修改任何文件";
+    const feedbackId = (key: string) => (revise ? `${id}-${key}` : key);
     const feedback = {
-      id: "feedback-first",
+      id: feedbackId("feedback-first"),
       type: "issue.feedback",
       subject: id,
       summary: "本人提交了交付反馈",
-      detail: JSON.stringify({ itemId: id, commit: after, kind: "discuss", text, id: "feedback-first" }),
+      detail: JSON.stringify({ itemId: id, commit: after, kind: "discuss", text, id: feedbackId("feedback-first") }),
     };
     const current = JSON.parse(
       readFileSync(
@@ -7542,6 +7574,7 @@ async function checkedLocalCommit(
           .digest("hex")}.status.json`,
       );
     const submit = async (key: string, body: Record<string, unknown> = {}) => {
+      key = feedbackId(key);
       await source.event({
         ...feedback,
         id: key,
@@ -7559,6 +7592,88 @@ async function checkedLocalCommit(
     const second = await submit("feedback-second");
     assert.match(second.summary, /第二次讨论回复/);
     assert.equal(second.commit, after);
+    if (revise) {
+      writeFileSync(developmentEdit, "revised edit");
+      writeFileSync(developmentOutput, "已完成修改");
+      const revised = await submit("feedback-revise", { kind: "revise", text: "把按钮移到下一行" });
+      const revisedCommit = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
+      assert.notEqual(revisedCommit, after, revised.summary);
+      assert.equal(execFileSync("git", ["show", "HEAD:file"], { cwd: worktree, encoding: "utf8" }), "revised edit");
+      const git = (...args: string[]) => execFileSync("git", args, { cwd: worktree, encoding: "utf8" }).trim();
+      assert.equal(git("rev-parse", "HEAD^"), after);
+      assert.equal(git("branch", "--show-current"), `feature/jy/${id}-avatar`);
+      assert.equal(revised.deliveredCommit, revisedCommit);
+      assert.equal(readFileSync(acceptanceOutput, "utf8"), "revised edit\n");
+      assert.deepEqual(JSON.parse(readFileSync(developmentContext, "utf8")).feedback, {
+        commit: after,
+        text: "把按钮移到下一行",
+      });
+      const revisedArgs: string[] = JSON.parse(readFileSync(join(home, "development-args.json"), "utf8"));
+      assert.equal(revisedArgs[revisedArgs.indexOf("--session") + 1], sessionFile);
+      assert.ok(!revisedArgs.some((arg) => arg.includes("把按钮移到下一行")));
+      writeFileSync(developmentOutput, "新版讨论回复");
+      const discussion = await submit("feedback-new-discussion", { commit: revisedCommit });
+      assert.match(discussion.summary, /新版讨论回复/);
+      const stale = await submit("feedback-stale", { kind: "revise" });
+      assert.match(stale.summary, /原工作树或提交无法核实/);
+      assert.equal(git("rev-parse", "HEAD"), revisedCommit);
+      writeFileSync(checkAction, JSON.stringify({ fail: true }));
+      t.after(() => rmSync(checkAction, { force: true }));
+      writeFileSync(developmentEdit, "second revised edit");
+      writeFileSync(developmentOutput, "已完成第二次修改");
+      const retryKey = "feedback-failed-check";
+      const failed = await submit(retryKey, { commit: revisedCommit, kind: "revise", text: "再改一次" });
+      assert.equal(failed.deliveredCommit, undefined);
+      assert.equal(git("rev-parse", "HEAD"), revisedCommit);
+      const retry = (await owner.state()).cards.find((c: { title: string }) => c.title === "开发检查失败");
+      assert.ok(retry);
+      rmSync(checkAction);
+      await owner.answer(retry.id, { choice: 0 });
+      for (let i = 0; i < 200; i++) {
+        await worker.tick();
+        if (git("rev-parse", "HEAD") !== revisedCommit && worker.entries().length === 0) break;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      const secondCommit = git("rev-parse", "HEAD");
+      assert.notEqual(secondCommit, revisedCommit, readFileSync(statusFor(feedbackId(retryKey)), "utf8"));
+      assert.equal(git("rev-parse", "HEAD^"), revisedCommit);
+      assert.equal(git("show", "HEAD:file"), "second revised edit");
+      const oldFeedback = {
+        ...feedback,
+        id: feedbackId("feedback-revise"),
+        source: "issue-tracker",
+        detail: JSON.stringify({
+          itemId: id,
+          commit: after,
+          kind: "revise",
+          text: "把按钮移到下一行",
+          id: feedbackId("feedback-revise"),
+        }),
+      };
+      const replayPath = join(home, "revision-replay.json");
+      writeFileSync(replayPath, JSON.stringify({ events: [oldFeedback], answers: [], timers: [] }));
+      const launches = piLaunches().length;
+      const replayed = spawnSync(
+        process.execPath,
+        [fileURLToPath(new URL("../examples/recipes/issue-tracker/receive-run.ts", import.meta.url))],
+        {
+          cwd: repo,
+          encoding: "utf8",
+          env: { ...process.env, AGENT_AUTOLOOP_RUN: "90001", AGENT_AUTOLOOP_CONTEXT: replayPath },
+        },
+      );
+      assert.equal(replayed.status, 0, replayed.stderr);
+      assert.match(replayed.stdout, new RegExp(revisedCommit));
+      assert.equal(git("rev-parse", "HEAD"), secondCommit);
+      assert.equal(piLaunches().length, launches);
+      assert.deepEqual(
+        itemWrites()
+          .slice(1)
+          .map((entry) => entry.data.activity.content.match(/本地提交：([a-f0-9]+)/)?.[1]),
+        [after, revisedCommit, secondCommit],
+      );
+      return;
+    }
     const invalidRevision = await submit("feedback-invalid-revision", { kind: "revise", text: "" });
     assert.equal(invalidRevision.kind, "revise");
     assert.match(invalidRevision.summary, /待你处理/);
@@ -7585,6 +7700,9 @@ async function checkedLocalCommit(
     assert.equal(itemWrites().length, 2);
   }
 }
+
+test("explicit feedback resumes development and produces a checked successor commit", (t) =>
+  checkedLocalCommit(false, t, false, true, true));
 
 test("feedback after local delivery resumes discussion without changing the checked commit", (t) =>
   checkedLocalCommit(false, t, false, true));
