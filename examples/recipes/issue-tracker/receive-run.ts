@@ -469,6 +469,18 @@ receiver: try {
     const records = join(stateDir, "feedback");
     mkdirSync(records, { recursive: true, mode: 0o700 });
     for (const event of feedback) {
+      const key = createHash("sha256")
+        .update(JSON.stringify([event.source, event.id]))
+        .digest("hex");
+      const requestHash = createHash("sha256").update(event.detail).digest("hex");
+      const statusPath = join(records, `${key}.status.json`);
+      if (existsSync(statusPath)) {
+        const saved = JSON.parse(readFileSync(statusPath, "utf8"));
+        if (saved.requestHash !== requestHash || typeof saved.summary !== "string")
+          throw new Error("Feedback status does not match event");
+        replies.push(saved.summary);
+        continue;
+      }
       let reply: string;
       try {
         reply = await discussFeedback(event, stateDir, dir, configPath, adapter);
@@ -479,21 +491,25 @@ receiver: try {
             : "暂时无法核对原交付或会话，请检查工作项、连接和本地记录后重试。";
         reply = `待你处理：${reason}`;
       }
-      const key = createHash("sha256")
-        .update(JSON.stringify([event.source, event.id]))
-        .digest("hex");
       let commit: unknown;
       try {
         commit = JSON.parse(event.detail).commit;
       } catch {
         /* malformed input is reported above */
       }
-      durableMarker(join(records, `${key}.status.json`), {
+      let text: unknown;
+      if (reply.startsWith("讨论回复：") && existsSync(join(records, `${key}.json`))) {
+        const saved = JSON.parse(readFileSync(join(records, `${key}.json`), "utf8"));
+        if (saved.reply === reply && typeof saved.text === "string") text = saved.text;
+      }
+      durableMarker(statusPath, {
+        requestHash,
         itemId: event.subject,
         id: event.id,
         ...(typeof commit === "string" && /^[a-f0-9]{40,64}$/.test(commit) ? { commit } : {}),
         kind: "discuss",
         summary: reply,
+        ...(typeof text === "string" ? { text } : {}),
       });
       replies.push(reply);
     }

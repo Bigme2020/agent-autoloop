@@ -7558,7 +7558,12 @@ async function checkedLocalCommit(
     writeFileSync(developmentOutput, "第二次讨论回复");
     const second = await submit("feedback-second");
     assert.match(second.summary, /第二次讨论回复/);
+    assert.equal(second.text, "第二次讨论回复");
     assert.equal(second.commit, after);
+    writeFileSync(join(worktree, "file"), "unchecked change");
+    const dirty = await submit("feedback-dirty");
+    assert.match(dirty.summary, /工作树有未核对的文件/);
+    writeFileSync(join(worktree, "file"), "verified edit");
     const slot = terminalSlot(stateDir, current.entry.session);
     writeFileSync(join(home, "live-feedback-terminal"), "{}");
     symlinkSync(join(home, "live-feedback-terminal"), slot);
