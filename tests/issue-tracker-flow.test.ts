@@ -54,6 +54,7 @@ import { stopActiveRuns } from "../examples/recipes/issue-tracker/stop-active.ts
 import { stopFencePath } from "../examples/recipes/issue-tracker/stop-fence.ts";
 import { lockWorkspace } from "../examples/recipes/issue-tracker/workspace-lock.ts";
 import { availabilityTitle } from "../examples/recipes/issue-tracker/continuation-card.ts";
+import { executeWorkItemOperation } from "../examples/recipes/issue-tracker/push-task-branch.ts";
 
 const screenshotReader = screenshotReaderFixture();
 after(screenshotReader.cleanup);
@@ -3115,7 +3116,16 @@ test("assignment requests fresh confirmation when the logic skill was added afte
   t.after(() => {
     writeFileSync(configPath, original);
     writeFileSync(itemPath, JSON.stringify(item));
-    for (const path of [alignmentOutput, cmuxState, piLog, launchLog, itemLaunchLog]) rmSync(path, { force: true });
+    for (const path of [
+      alignmentOutput,
+      developmentOutput,
+      developmentEdit,
+      cmuxState,
+      piLog,
+      launchLog,
+      itemLaunchLog,
+    ])
+      rmSync(path, { force: true });
   });
   writeFileSync(configPath, JSON.stringify({ ...config, developmentSkill: undefined }));
   writeFileSync(
@@ -3166,10 +3176,28 @@ test("assignment requests fresh confirmation when the logic skill was added afte
   assert.notEqual(updated.id, confirmation.id);
   assert.deepEqual(updated.options, ["确认逻辑开发", "继续讨论"]);
   assert.equal(updated.text, confirmation.text);
+  writeFileSync(developmentEdit, "single project delivery");
+  writeFileSync(developmentOutput, "已完成开发");
   await owner.answer(updated.id, { choice: 0 });
   await drain();
   assert.match(git("worktree", "list", "--porcelain"), /ABC-SKILL-CHANGE/);
   assert.match(readFileSync(itemLaunchLog, "utf8"), /"phase":"development"/);
+  const stateDirectory = join(repo, ".git", "issue-tracker-workspaces");
+  const installed = readdirSync(join(stateDirectory, "commit-intents"))
+    .map((name) => JSON.parse(readFileSync(join(stateDirectory, "commit-intents", name), "utf8")))
+    .find((intent) => intent.itemId === id && intent.installed === intent.commit);
+  assert.ok(installed);
+  assert.equal(installed.project, undefined);
+  const remote = join(home, "remote.git");
+  const pushed = executeWorkItemOperation(
+    { itemId: id, commit: installed.commit, kind: "push" },
+    { stateDirectory, gitCommonDirectory: join(repo, ".git"), project: "hasaki", remote },
+  );
+  assert.equal(pushed.status, "pushed");
+  assert.equal(
+    execFileSync("git", ["--git-dir", remote, "rev-parse", installed.ref], { encoding: "utf8" }).trim(),
+    installed.commit,
+  );
 });
 
 test("development cards distinguish no changes, missing configuration and failed checks without leaking output", async (t) => {
