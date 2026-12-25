@@ -8,6 +8,7 @@ export type TrustedReleaseConfig = TrustedPushConfig & {
   prismUrl: string;
   jenkinsUrl: string;
   jenkinsJob: string;
+  jenkinsAuth?: { username: string; token: string };
   prismToken: string;
   testUrlTemplate: string;
   pollIntervalMs?: number;
@@ -80,6 +81,16 @@ export async function executeLocalWorkItemOperation(
     const prism = endpoint(trusted.prismUrl),
       jenkins = endpoint(trusted.jenkinsUrl);
     if (!/^[A-Za-z0-9_.-]+$/.test(trusted.jenkinsJob)) throw new Error("Jenkins 任务配置无效");
+    if (
+      trusted.jenkinsAuth &&
+      (!trusted.jenkinsAuth.username || trusted.jenkinsAuth.username.includes(":") || !trusted.jenkinsAuth.token)
+    )
+      throw new Error("Jenkins 凭据配置无效");
+    const jenkinsHeaders = trusted.jenkinsAuth
+      ? {
+          Authorization: `Basic ${Buffer.from(`${trusted.jenkinsAuth.username}:${trusted.jenkinsAuth.token}`).toString("base64")}`,
+        }
+      : undefined;
     const template = trusted.testUrlTemplate;
     if (!template.includes("{env}") || template.indexOf("{env}") !== template.lastIndexOf("{env}"))
       throw new Error("试用入口配置无效");
@@ -122,8 +133,12 @@ export async function executeLocalWorkItemOperation(
             ? history.buildNo
             : history.jenkinsBuildNo;
         if (!positive(number)) throw new Error("构建编号无效");
-        const build = object(await json(new URL(`${jobPath}/${number}/api/json`, jenkins)));
+        const build = object(
+          await json(new URL(`${jobPath}/${number}/api/json`, jenkins), { headers: jenkinsHeaders }),
+        );
         if (build.number !== number || !revision(build, request.commit)) throw new Error("Jenkins 构建与提交不一致");
+        if (build.building !== true && build.building !== false) throw new Error("无法确认 Jenkins 构建是否结束");
+        if (build.building === true) continue;
         if (build.result === "SUCCESS") {
           buildNo = history.buildNo;
           break;
@@ -132,7 +147,10 @@ export async function executeLocalWorkItemOperation(
       }
       if (buildNo !== undefined) break;
       const list = object(
-        await json(new URL(`${jobPath}/api/json?tree=builds[number,result,actions[lastBuiltRevision[SHA1]]]`, jenkins)),
+        await json(
+          new URL(`${jobPath}/api/json?tree=builds[number,result,building,actions[lastBuiltRevision[SHA1]]]`, jenkins),
+          { headers: jenkinsHeaders },
+        ),
       );
       if (!Array.isArray(list.builds)) throw new Error("Jenkins 构建列表无效");
       let latest: Record<string, unknown> | undefined;
@@ -145,7 +163,8 @@ export async function executeLocalWorkItemOperation(
         )
           latest = build;
       }
-      if (latest && latest.result !== null && latest.result !== "SUCCESS") throw new Error("Jenkins 构建失败");
+      if (latest && latest.building === false && latest.result !== null && latest.result !== "SUCCESS")
+        throw new Error("Jenkins 构建失败");
       await delay(interval);
     }
     if (buildNo === undefined) throw new Error("等待构建超时或无法确认版本");

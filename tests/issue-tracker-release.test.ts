@@ -54,6 +54,8 @@ test("pushes, verifies the exact successful build and deploys only that version"
   const calls: string[] = [];
   let wrongHash = false;
   let buildResult = "SUCCESS";
+  let building: boolean | undefined = false;
+  let wrongCheckout = false;
   let deployState = 3;
   let pendingHistory = false;
   const server = createServer(async (req, res) => {
@@ -62,6 +64,8 @@ test("pushes, verifies the exact successful build and deploys only that version"
     let body = "";
     for await (const chunk of req) body += chunk;
     res.setHeader("content-type", "application/json");
+    if (url.pathname.startsWith("/job/"))
+      assert.equal(req.headers.authorization, `Basic ${Buffer.from("tester:token").toString("base64")}`);
     if (url.pathname === "/api/histories/query") {
       assert.equal(url.searchParams.get("hash"), commit);
       if (pendingHistory) {
@@ -85,13 +89,20 @@ test("pushes, verifies the exact successful build and deploys only that version"
       res.end(
         JSON.stringify({
           builds: [
-            { number: 43, result: "SUCCESS", actions: [{ lastBuiltRevision: { SHA1: commit } }] },
-            { number: 42, result: "FAILURE", actions: [{ lastBuiltRevision: { SHA1: commit } }] },
+            { number: 43, building: false, result: "SUCCESS", actions: [{ lastBuiltRevision: { SHA1: commit } }] },
+            { number: 42, building: false, result: "FAILURE", actions: [{ lastBuiltRevision: { SHA1: commit } }] },
           ],
         }),
       );
     } else if (url.pathname === "/job/hasaki/43/api/json")
-      res.end(JSON.stringify({ number: 43, result: buildResult, actions: [{ lastBuiltRevision: { SHA1: commit } }] }));
+      res.end(
+        JSON.stringify({
+          number: 43,
+          building,
+          result: buildResult,
+          actions: [{ lastBuiltRevision: { SHA1: wrongCheckout ? head : commit } }],
+        }),
+      );
     else if (url.pathname === "/api/agent/envies" && req.method === "POST") {
       assert.equal(req.headers["x-auth-token"], "secret");
       assert.deepEqual(JSON.parse(body), {
@@ -133,6 +144,7 @@ test("pushes, verifies the exact successful build and deploys only that version"
       prismUrl: base,
       jenkinsUrl: base,
       jenkinsJob: "hasaki",
+      jenkinsAuth: { username: "tester", token: "token" },
       prismToken: "secret",
       testUrlTemplate: `${base}/test/{env}`,
       pollIntervalMs: 1,
@@ -178,13 +190,34 @@ test("pushes, verifies the exact successful build and deploys only that version"
     calls.length = 0;
     const pushFailure = await executeLocalWorkItemOperation({ kind: "release", itemId: "item", commit: head }, trusted);
     assert.equal(pushFailure.status, "failed");
-    assert.deepEqual(calls, []);
+    assert.equal(calls.length, 0);
     const invalid = await executeLocalWorkItemOperation(
       JSON.parse(JSON.stringify({ kind: "unknown", itemId: "item", commit })),
       trusted,
     );
     assert.equal(invalid.status, "failed");
-    assert.deepEqual(calls, []);
+    assert.equal(calls.length, 0);
+    building = true;
+    calls.length = 0;
+    const unfinished = await executeLocalWorkItemOperation({ kind: "release", itemId: "item", commit }, trusted);
+    assert.equal(unfinished.status, "failed");
+    assert(!calls.some((call) => call.startsWith("POST ")));
+    building = undefined;
+    calls.length = 0;
+    assert.equal(
+      (await executeLocalWorkItemOperation({ kind: "release", itemId: "item", commit }, trusted)).status,
+      "failed",
+    );
+    assert(!calls.some((call) => call.startsWith("POST ")));
+    building = false;
+    wrongCheckout = true;
+    calls.length = 0;
+    assert.equal(
+      (await executeLocalWorkItemOperation({ kind: "release", itemId: "item", commit }, trusted)).status,
+      "failed",
+    );
+    assert(!calls.some((call) => call.startsWith("POST ")));
+    wrongCheckout = false;
     deployState = 3;
     pendingHistory = true;
     const retry = await executeLocalWorkItemOperation({ kind: "release", itemId: "item", commit }, trusted);
