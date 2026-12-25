@@ -1,3 +1,4 @@
+// Failure mode: feedback after a checked delivery is dropped or reruns development instead of resuming a read-only discussion.
 // Failure mode: an interrupted native round restarts without consent, loses immediate input, or resumes a different session.
 // Failure modes: empty work is offered for verification, check failures leak private output, or isolated B starts another worktree.
 // Failure mode: a completed sibling blocks reopening an unfinished project's original development session.
@@ -35,6 +36,7 @@ import {
   renameSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { basename, join, dirname } from "node:path";
@@ -54,6 +56,7 @@ import { stopActiveRuns } from "../examples/recipes/issue-tracker/stop-active.ts
 import { stopFencePath } from "../examples/recipes/issue-tracker/stop-fence.ts";
 import { lockWorkspace } from "../examples/recipes/issue-tracker/workspace-lock.ts";
 import { availabilityTitle } from "../examples/recipes/issue-tracker/continuation-card.ts";
+import { terminalSlot } from "../examples/recipes/issue-tracker/run-in-terminal.ts";
 
 const screenshotReader = screenshotReaderFixture();
 after(screenshotReader.cleanup);
@@ -330,7 +333,7 @@ const rules = {
   rules: [
     {
       name: "Receive",
-      when: { source: "issue-tracker", types: ["issue.ready", "issue.resume"] },
+      when: { source: "issue-tracker", types: ["issue.ready", "issue.resume", "issue.feedback"] },
       to: "receiver",
       cwd: repo,
       parallel: 2,
@@ -3844,6 +3847,41 @@ async function multiProjectFlow(t: TestContext, scenario: "start" | "stop" | "re
     .filter((entry) => entry.data.target.id === id && entry.data.activity.content.startsWith("本地提交："));
   assert.equal(commits.length, 4);
   assert.equal(new Set(commits.map((entry) => entry.metadata.idempotencyKey)).size, 2);
+  if (scenario === "start") {
+    const firstCommit = execFileSync("git", ["rev-parse", "HEAD"], { cwd: firstPath, encoding: "utf8" }).trim();
+    const firstSession = development.find(({ entry }) => entry.session === initial.session).entry.session;
+    writeFileSync(
+      join(home, `fixture_${firstSession}.jsonl`),
+      `${JSON.stringify({ type: "session", id: firstSession, cwd: firstPath })}\n${JSON.stringify({ type: "message", message: { role: "assistant", content: [] } })}\n`,
+    );
+    rmSync(developmentEdit, { force: true });
+    writeFileSync(developmentOutput, "项目讨论回复");
+    const event = {
+      id: "multi-feedback",
+      type: "issue.feedback",
+      subject: id,
+      summary: "本人提交了交付反馈",
+      detail: JSON.stringify({
+        itemId: id,
+        commit: firstCommit,
+        kind: "discuss",
+        text: "为什么换行",
+        id: "multi-feedback",
+      }),
+    };
+    await source.event(event);
+    for (let i = 0; i < 200; i++) {
+      await worker.tick();
+      if (
+        (await owner.state()).runs.some((run: { summary?: string }) => run.summary?.includes("项目讨论回复")) &&
+        worker.entries().length === 0
+      )
+        break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok((await owner.state()).runs.some((run: { summary?: string }) => run.summary?.includes("项目讨论回复")));
+    assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: firstPath, encoding: "utf8" }).trim(), firstCommit);
+  }
   for (const original of commits.slice(0, 2)) {
     assert.deepEqual(
       commits.filter((entry) => entry.metadata.idempotencyKey === original.metadata.idempotencyKey),
@@ -7264,7 +7302,12 @@ test("a hub restart preserves the winning agreement decision and wakes it once",
 
 // Failure mode: a checked local commit loses product evidence or publishes files outside the evidence directory.
 // A private worker umask must not leave the separate check account with unreadable snapshot files.
-async function checkedLocalCommit(interactive: boolean, t: import("node:test").TestContext, wrongResult = false) {
+async function checkedLocalCommit(
+  interactive: boolean,
+  t: import("node:test").TestContext,
+  wrongResult = false,
+  discuss = false,
+) {
   const id = wrongResult ? "ABC-interactive-wrong-result" : interactive ? "ABC-interactive-commit" : "ABC-3";
   const title = wrongResult ? "确认错误结果用例" : interactive ? "确认终端开发需求" : "确认第三份需求";
   t.after(() => {
@@ -7439,7 +7482,109 @@ async function checkedLocalCommit(interactive: boolean, t: import("node:test").T
     }).trim(),
     "",
   );
+  if (discuss) {
+    const text = "为什么这里会换行？不要修改任何文件";
+    const feedback = {
+      id: "feedback-first",
+      type: "issue.feedback",
+      subject: id,
+      summary: "本人提交了交付反馈",
+      detail: JSON.stringify({ itemId: id, commit: after, kind: "discuss", text, id: "feedback-first" }),
+    };
+    const current = JSON.parse(
+      readFileSync(
+        join(
+          repo,
+          ".git",
+          "issue-tracker-workspaces",
+          `${createHash("sha256").update(id).digest("hex")}.development-current.json`,
+        ),
+        "utf8",
+      ),
+    );
+    const sessionFile = join(home, `fixture_${current.entry.session}.jsonl`);
+    writeFileSync(
+      sessionFile,
+      `${JSON.stringify({ type: "session", id: current.entry.session, cwd: worktree })}\n${JSON.stringify({ type: "message", message: { role: "assistant", content: [] } })}\n`,
+    );
+    writeFileSync(developmentOutput, "这里换行是因为容器宽度不足。");
+    const accepted = await source.event(feedback);
+    assert.deepEqual(accepted.routed, ["Receive"]);
+    for (let i = 0; i < 200; i++) {
+      await worker.tick();
+      if (
+        (await owner.state()).runs.some((run: { summary?: string }) =>
+          run.summary?.includes("这里换行是因为容器宽度不足"),
+        ) &&
+        worker.entries().length === 0
+      )
+        break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok(
+      (await owner.state()).runs.some((run: { summary?: string }) =>
+        run.summary?.includes("这里换行是因为容器宽度不足"),
+      ),
+    );
+    assert.equal(JSON.parse(readFileSync(developmentContext, "utf8")).text, text);
+    assert.ok(!readFileSync(join(home, "development-args.json"), "utf8").includes(text));
+    assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), after);
+    assert.equal(execFileSync("git", ["status", "--porcelain"], { cwd: worktree, encoding: "utf8" }), "");
+    assert.equal(itemWrites().length, 2);
+    assert.equal((await source.event(feedback)).duplicate, true);
+    const stateDir = join(repo, ".git", "issue-tracker-workspaces");
+    const statusFor = (key: string) =>
+      join(
+        stateDir,
+        "feedback",
+        `${createHash("sha256")
+          .update(JSON.stringify(["issue-tracker", key]))
+          .digest("hex")}.status.json`,
+      );
+    const submit = async (key: string, body: Record<string, unknown> = {}) => {
+      await source.event({
+        ...feedback,
+        id: key,
+        detail: JSON.stringify({ itemId: id, commit: after, kind: "discuss", text, id: key, ...body }),
+      });
+      for (let i = 0; i < 200; i++) {
+        await worker.tick();
+        if (existsSync(statusFor(key)) && worker.entries().length === 0)
+          return JSON.parse(readFileSync(statusFor(key), "utf8"));
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      throw new Error(`feedback ${key} was not processed`);
+    };
+    writeFileSync(developmentOutput, "第二次讨论回复");
+    const second = await submit("feedback-second");
+    assert.match(second.summary, /第二次讨论回复/);
+    assert.equal(second.commit, after);
+    const slot = terminalSlot(stateDir, current.entry.session);
+    writeFileSync(join(home, "live-feedback-terminal"), "{}");
+    symlinkSync(join(home, "live-feedback-terminal"), slot);
+    try {
+      const busy = await submit("feedback-live");
+      assert.match(busy.summary, /原会话仍在终端中/);
+    } finally {
+      rmSync(slot, { force: true });
+    }
+    rmSync(sessionFile);
+    const missing = await submit("feedback-missing");
+    assert.match(missing.summary, /原开发会话缺失/);
+    writeFileSync(itemPath, JSON.stringify({ ...next, ownerId: "other" }));
+    writeFileSync(
+      sessionFile,
+      `${JSON.stringify({ type: "session", id: current.entry.session, cwd: worktree })}\n${JSON.stringify({ type: "message" })}\n`,
+    );
+    const ineligible = await submit("feedback-ineligible");
+    assert.match(ineligible.summary, /资格或原工作树已变化/);
+    assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), after);
+    assert.equal(itemWrites().length, 2);
+  }
 }
+
+test("feedback after local delivery resumes discussion without changing the checked commit", (t) =>
+  checkedLocalCommit(false, t, false, true));
 
 test("approved agreement, passed checks and fresh eligibility produce one local commit", (t) =>
   checkedLocalCommit(false, t));
