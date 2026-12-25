@@ -1,3 +1,4 @@
+// Failure mode: a co-batched revision can consume a confirmation answer or be lost when an older receipt is replayed.
 // Failure mode: a revision loses the delivered session or reuses stale evidence and receipts.
 // Failure mode: feedback after a checked delivery is dropped or reruns development instead of resuming a read-only discussion.
 // Failure mode: an interrupted native round restarts without consent, loses immediate input, or resumes a different session.
@@ -7695,6 +7696,12 @@ async function checkedLocalCommit(
       assert.ok(retry);
       rmSync(checkAction);
       await owner.answer(retry.id, { choice: 0 });
+      const staleId = feedbackId("feedback-stale-with-retry");
+      await source.event({
+        ...feedback,
+        id: staleId,
+        detail: JSON.stringify({ itemId: id, commit: after, kind: "revise", text: "旧版修改", id: staleId }),
+      });
       for (let i = 0; i < 200; i++) {
         await worker.tick();
         if (git("rev-parse", "HEAD") !== revisedCommit && worker.entries().length === 0) break;
@@ -7752,12 +7759,51 @@ async function checkedLocalCommit(
           ],
         })}\n\`\`\``,
       );
-      const realignmentKey = "feedback-realign";
-      const realignment = await submit(realignmentKey, {
-        commit: secondCommit,
-        kind: "revise",
-        text: "改成侧边栏交互",
+      const realignmentKey = feedbackId("feedback-realign");
+      await source.event({
+        ...feedback,
+        id: realignmentKey,
+        detail: JSON.stringify({
+          itemId: id,
+          commit: secondCommit,
+          kind: "revise",
+          text: "改成侧边栏交互",
+          id: realignmentKey,
+        }),
       });
+      const cachedJob = hub.claimNext("receiver", "revision-merged-into-cached-turn", Date.now());
+      assert.ok(cachedJob);
+      assert.ok(cachedJob.context.events.some((event) => event.id === realignmentKey));
+      const cachedKey = createHash("sha256").update(`issue-receiver-run:${cachedJob.run}`).digest("hex");
+      const cachedPath = join(receiptDir, `${cachedKey}.txt`);
+      writeFileSync(cachedPath, "此前的回执");
+      writeFileSync(`${cachedPath}.inputs`, JSON.stringify({ events: [], answers: [], timers: [] }));
+      writeFileSync(replayPath, JSON.stringify(cachedJob.context));
+      const cachedRun = spawnSync(
+        process.execPath,
+        [fileURLToPath(new URL("../examples/recipes/issue-tracker/receive-run.ts", import.meta.url))],
+        {
+          cwd: repo,
+          encoding: "utf8",
+          env: { ...process.env, AGENT_AUTOLOOP_RUN: String(cachedJob.run), AGENT_AUTOLOOP_CONTEXT: replayPath },
+        },
+      );
+      const queuedRevision = resultFrom(readMessage(cachedRun.stdout), {});
+      assert.equal(queuedRevision.problem, undefined, cachedRun.stderr);
+      assert.equal(queuedRevision.result.summary, "此前的回执");
+      assert.equal(queuedRevision.result.later?.length, 1);
+      assert.ok(!existsSync(statusFor(realignmentKey)));
+      hub.finish(cachedJob.run, cachedJob.token, queuedRevision.result, Date.now());
+      let realignment;
+      for (let i = 0; i < 200; i++) {
+        await worker.tick();
+        if (existsSync(statusFor(realignmentKey)) && worker.entries().length === 0) {
+          realignment = JSON.parse(readFileSync(statusFor(realignmentKey), "utf8"));
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      assert.ok(realignment);
       assert.match(realignment.summary, /重新确认修改范围/);
       const realignCard = (await owner.state()).cards.find((c: { title: string }) => c.title === "请重新确认修改范围");
       assert.ok(realignCard);
@@ -7782,6 +7828,11 @@ async function checkedLocalCommit(
           ],
         })}\n\`\`\``,
       );
+      const alignmentTranscript = join(home, `fixture_${alignmentSession(id)}.jsonl`);
+      writeFileSync(
+        alignmentTranscript,
+        `${JSON.stringify({ type: "session", id: alignmentSession(id), cwd: worktree })}\n${JSON.stringify({ type: "message", message: { role: "assistant", content: [] } })}\n`,
+      );
       await owner.answer(realignCard.id, { choice: 0 });
       let revisedAgreement;
       for (let i = 0; i < 200; i++) {
@@ -7790,8 +7841,12 @@ async function checkedLocalCommit(
         if (revisedAgreement && worker.entries().length === 0) break;
         await new Promise((resolve) => setTimeout(resolve, 20));
       }
-      assert.ok(revisedAgreement, readFileSync(statusFor(feedbackId(realignmentKey)), "utf8"));
-      assert.deepEqual(alignmentSessions().slice(-2), [alignmentSession(id), alignmentSession(id)]);
+      assert.ok(revisedAgreement, readFileSync(statusFor(realignmentKey), "utf8"));
+      const reopened = piLaunches()
+        .map((line) => JSON.parse(line) as string[])
+        .findLast((args) => args.some((arg) => arg.includes("整篇正文")));
+      assert.ok(reopened);
+      assert.equal(reopened[reopened.indexOf("--session") + 1], alignmentTranscript);
       assert.equal(git("rev-parse", "HEAD"), secondCommit);
       writeFileSync(developmentEdit, "realigned edit");
       writeFileSync(developmentOutput, "已按新约定完成修改");
@@ -7801,11 +7856,7 @@ async function checkedLocalCommit(
         if (git("rev-parse", "HEAD") !== secondCommit && worker.entries().length === 0) break;
         await new Promise((resolve) => setTimeout(resolve, 20));
       }
-      assert.notEqual(
-        git("rev-parse", "HEAD"),
-        secondCommit,
-        readFileSync(statusFor(feedbackId(realignmentKey)), "utf8"),
-      );
+      assert.notEqual(git("rev-parse", "HEAD"), secondCommit, readFileSync(statusFor(realignmentKey), "utf8"));
       assert.equal(git("rev-parse", "HEAD^"), secondCommit);
       assert.equal(git("show", "HEAD:file"), "realigned edit");
       assert.match(JSON.parse(readFileSync(join(home, "agreement.json"), "utf8")).text, /头像和侧边栏交互/);

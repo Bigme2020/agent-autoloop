@@ -11,6 +11,7 @@ import {
 } from "node:fs";
 import { randomBytes, randomUUID } from "node:crypto";
 import { basename, join } from "node:path";
+import { parseFeedback } from "./discuss-feedback.ts";
 import type { WorkItem } from "./eligibility.ts";
 import { HubError } from "../../../protocol/client.ts";
 import {
@@ -148,22 +149,16 @@ function readyItem(event: Record<string, unknown>) {
 }
 
 function feedbackItem(event: Record<string, unknown>) {
-  if (event.source !== "issue-tracker" || event.type !== "issue.feedback" || typeof event.detail !== "string") return;
+  if (typeof event.key !== "string" || typeof event.subject !== "string" || typeof event.detail !== "string") return;
   try {
-    const detail = object(JSON.parse(event.detail));
-    if (
-      typeof detail?.itemId === "string" &&
-      detail.itemId &&
-      detail.itemId === event.subject &&
-      typeof detail.id === "string" &&
-      detail.id === event.key &&
-      detail.kind === "discuss" &&
-      typeof detail.text === "string" &&
-      detail.text.trim() &&
-      typeof detail.commit === "string" &&
-      /^[a-f0-9]{40,64}$/.test(detail.commit)
-    )
-      return detail.itemId;
+    return parseFeedback({
+      ...event,
+      id: event.key,
+      source: String(event.source),
+      type: String(event.type),
+      subject: event.subject,
+      detail: event.detail,
+    }).itemId;
   } catch {
     return;
   }
@@ -236,6 +231,11 @@ function claimEventItem(
     const pending = object(
       JSON.parse(readFileSync(join(stateDirectory, "pending-dispatches", `${pendingKey}.json`), "utf8")),
     );
+    const feedback = object(pending?.feedback);
+    if (feedback && feedback.subject === timer.lane) {
+      const id = feedbackItem({ ...feedback, key: feedback.id });
+      if (id) return { id, project: true };
+    }
     const answer = object(pending?.answer);
     if (answer && typeof pending?.reference === "string") {
       const id = projectAnswerItem(stateDirectory, answer, pending.reference);

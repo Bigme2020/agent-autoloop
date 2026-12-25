@@ -53,6 +53,22 @@ export function parseFeedback(event: Event): FeedbackRequest {
   return { itemId: request.itemId, commit: request.commit, kind: request.kind, text: request.text, id: event.id };
 }
 
+export function verifiedPiSession(directory: string, session: string, cwd: string, stage = "") {
+  const sessions = readdirSync(directory).filter((name) => name.endsWith(`_${session}.jsonl`));
+  if (sessions.length !== 1) throw new Error(`原${stage}会话缺失或不唯一，请检查会话目录。`);
+  const path = join(directory, sessions[0]);
+  const [first, ...history] = readFileSync(path, "utf8").trim().split("\n");
+  const header = JSON.parse(first);
+  if (
+    header.type !== "session" ||
+    header.id !== session ||
+    realpathSync(header.cwd) !== realpathSync(cwd) ||
+    !history.some((line) => JSON.parse(line).type === "message")
+  )
+    throw new Error(`原${stage}会话内容不匹配，请检查会话目录。`);
+  return path;
+}
+
 export function verifiedFeedbackDelivery(stateDir: string, configPath: string, itemId: string, commit: string) {
   const digest = createHash("sha256").update(itemId).digest("hex");
   const config = JSON.parse(readFileSync(configPath, "utf8"));
@@ -136,18 +152,7 @@ export function verifiedFeedbackDelivery(stateDir: string, configPath: string, i
     !/^[a-f0-9-]{36}$/.test(entry.session)
   )
     throw new Error("原开发会话与交付记录不匹配，请检查原会话。");
-  const sessions = readdirSync(config.developmentSessionDir).filter((name) => name.endsWith(`_${entry.session}.jsonl`));
-  if (sessions.length !== 1) throw new Error("原开发会话缺失或不唯一，请检查会话目录。");
-  const sessionPath = join(config.developmentSessionDir, sessions[0]);
-  const [first, ...history] = readFileSync(sessionPath, "utf8").trim().split("\n");
-  const header = JSON.parse(first);
-  if (
-    header.type !== "session" ||
-    header.id !== entry.session ||
-    realpathSync(header.cwd) !== realpathSync(intent.path) ||
-    !history.some((line) => JSON.parse(line).type === "message")
-  )
-    throw new Error("原开发会话内容不匹配，请检查会话目录。");
+  const sessionPath = verifiedPiSession(config.developmentSessionDir, entry.session, intent.path, "开发");
   const slot = terminalSlot(stateDir, entry.session);
   if (existsSync(slot) && !existsSync(`${readlinkSync(slot)}.closed`))
     throw new Error("原会话仍在终端中，请关闭后再提交反馈。");
