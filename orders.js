@@ -172,6 +172,18 @@ function renderProductEvidence(order, existing) {
 }
 
 const releaseStages = { push: "推送", build: "打包", deploy: "部署" };
+const releaseRequests = new Map();
+
+async function requestRelease({ id, commit }) {
+  const response = await fetch("/api/operations", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ kind: "release", itemId: id, commit }),
+  });
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.message);
+  await refresh();
+  await refresh();
+}
 
 function renderOperation(order, { canPublish, releases = [] }) {
   const section = el("section", null, "commit-section commit-release");
@@ -209,27 +221,28 @@ function renderOperation(order, { canPublish, releases = [] }) {
     const release = el("button", operation?.status === "failed" ? "重试发布" : "发布测试环境", "primary");
     release.type = "button";
     release.disabled = ["running", "unknown"].includes(operation?.status);
-    release.addEventListener("click", async () => {
-      if (release.disabled) return;
+    const key = JSON.stringify([order.id, order.commit]);
+    const trackRequest = async request => {
       release.disabled = true;
       status.setAttribute("data-state", "running");
       status.textContent = "正在提交发布请求…";
       try {
-        const response = await fetch("/api/operations", {
-          method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ kind: "release", itemId: order.id, commit: order.commit }),
-        });
-        const result = await response.json();
-        if (!response.ok) throw new Error(result.message);
-        await refresh();
-        await refresh();
-        if (release.isConnected) status.textContent = "发布请求已接收，等待进度更新。";
+        await request;
+        status.textContent = "发布请求已接收，等待进度更新。";
       } catch (error) {
         status.setAttribute("data-state", "failed");
         status.textContent = error.message || "操作提交失败";
         release.disabled = false;
       }
+    };
+    release.addEventListener("click", () => {
+      if (release.disabled || releaseRequests.has(key)) return;
+      const request = requestRelease(order).finally(() => releaseRequests.delete(key));
+      releaseRequests.set(key, request);
+      return trackRequest(request);
     });
+    const pending = releaseRequests.get(key);
+    if (pending && !release.disabled) trackRequest(pending);
     section.append(release);
   }
   if (!canPublish && !published.length && !status.textContent)
@@ -475,7 +488,7 @@ function createCommitDetail(card) {
   };
 }
 
-function createRecordDrawer() {
+function createRecordDrawer(reveal) {
   const drawer = el("aside", null, "record-drawer");
   drawer.id = "record-drawer";
   drawer.hidden = true;
@@ -513,6 +526,7 @@ function createRecordDrawer() {
     if (!active) return;
     const { button } = active;
     active = null;
+    reader.ownerDocument?.removeEventListener("keydown", onKey);
     closeEvidenceDialog();
     button.setAttribute("aria-expanded", "false");
     drawer.remove();
@@ -539,17 +553,19 @@ function createRecordDrawer() {
     if (drawer.hidden) {
       drawer.hidden = false;
       reader.after(drawer);
+      reader.ownerDocument?.addEventListener("keydown", onKey);
     }
+    reveal(view.node);
     body.scrollTop = 0;
     close.focus({ preventScroll: true });
   }
 
-  close.addEventListener("click", () => dismiss());
-  drawer.addEventListener("keydown", event => {
-    if (event.key !== "Escape" || event.defaultPrevented) return;
+  function onKey(event) {
+    if (event.key !== "Escape" || event.defaultPrevented || get("evidence-dialog").open) return;
     event.preventDefault();
     dismiss();
-  });
+  }
+  close.addEventListener("click", () => dismiss());
   return { open, update, dismiss, setReader: node => { reader = node; }, isActive: view => view === active };
 }
 
@@ -582,7 +598,12 @@ function createOrderHistory() {
   status.setAttribute("role", "status");
   section.append(head, track, status);
   const views = new Map();
-  const drawer = createRecordDrawer();
+  const drawer = createRecordDrawer(node => {
+    const card = node.getBoundingClientRect();
+    const viewport = track.getBoundingClientRect();
+    if (card.left < viewport.left) track.scrollBy({ left: card.left - viewport.left, behavior: "instant" });
+    else if (card.right > viewport.right) track.scrollBy({ left: card.right - viewport.right, behavior: "instant" });
+  });
   let order, cards = [], selected = 0, announced = 0, timer, frame;
   const offset = node => node.getBoundingClientRect().left - track.getBoundingClientRect().left;
   const position = () => cards.reduce((best, card, i) =>

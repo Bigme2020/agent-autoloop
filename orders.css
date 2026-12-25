@@ -235,7 +235,7 @@
 @container (min-width: 40rem) {
   .record-drawer { inline-size: min(32rem, 62%); }
   #reader:has(+ .record-drawer) { margin-inline-end: min(32rem, 62%); }
-  #reader:has(+ .record-drawer) .detail-body { padding-inline: 1rem; }
+  #reader:has(+ .record-drawer) .detail-body { padding-inline: 1rem; transition: none; }
 }
 @container (width < 40rem) {
   #reader:has(+ .record-drawer) { visibility: hidden; }
