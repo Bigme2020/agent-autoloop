@@ -390,7 +390,7 @@ function renderRunRecord(run, cards, { hasVerification, disclosure }) {
   const verification = hasVerification && developmentBlocker(run.summary);
   const summary = hasVerification
     ? verification ? `本轮摘要：${verification}` : cards[0]?.title
-    : cards[0]?.title || run.summary;
+    : run.summary || cards[0]?.title;
   if (summary) fragment.append(el("p", summary, "run-summary"));
   if (problem) {
     const note = el("div", null, "run-problem");

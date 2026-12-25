@@ -594,6 +594,8 @@ setInterval(() => {
 }, 30_000);
 setInterval(() => {
   const tracking = latest?.orders.some(order => order.id === selectedKey && (order.active.length || order.status === '等待接单'));
-  const operating = latest?.orders.some(order => order.id === selectedKey && order.operation?.status === 'running');
+  const operating = latest?.orders.some(order => order.id === selectedKey && (
+    order.operation?.status === 'running' || order.history?.some(entry => entry.kind === 'commit' && entry.operation?.status === 'running')
+  ));
   if (!document.hidden && !document.querySelector('.card-answer:focus-within') && (operating || (tracking && !document.querySelector('#detail-body details[open]')))) refresh();
 }, 3000);

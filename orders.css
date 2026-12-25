@@ -282,6 +282,10 @@
   .history-track { --history-width: 94%; --history-gap: .5rem; }
   .commit-header code { font-size: .72rem; }
 }
+@media (max-width: 38rem) and (max-height: 41rem) {
+  .detail-body:has(.history-commit[data-current-commit=true]) { display: flex; flex-direction: column; }
+  .detail-body:has(.history-commit[data-current-commit=true]) > .order-steps { order: 1; }
+}
 .product-evidence { margin-block: 1.65rem; }
 .product-evidence h2, #evidence-title { font-size: 1rem; font-weight: 600; }
 .product-evidence > p { margin-top: .5rem; font-size: .9rem; }

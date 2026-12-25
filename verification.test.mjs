@@ -84,6 +84,13 @@ function render(card, runs, overrides = {}) {
   };
 }
 
+test("ordinary rounds keep their reply summary even when a card provides the title", () => {
+  const card = { ...verification, title: "确认范围", state: "decided" };
+  const view = render(card, [{ ...run, summary: "讨论回复：优惠可以叠加。" }], { open: [], active: [{ id: 15, state: "unknown" }] });
+  assert.match(view.all, /讨论回复：优惠可以叠加。/);
+  assert.match(view.details, /确认范围/);
+});
+
 test("verification shows the same turn's preflight failure without claiming a launch or commit", () => {
   const view = render(verification, [run]);
   assert.match(view.header, /开发与验证/);
