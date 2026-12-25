@@ -234,6 +234,7 @@ function renderWorkbench(groups) {
   const content = get('detail-body');
   if (selected) renderOrder(content, selected);
   else {
+    closeRecordDrawer(content);
     closeEvidenceDialog();
     delete content.dataset.order;
     delete content.dataset.commit;

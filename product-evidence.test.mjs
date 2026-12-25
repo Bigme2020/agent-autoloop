@@ -318,12 +318,15 @@ test('detail keeps the player connected through polling and renders text as data
     querySelectorAll() { return []; },
     querySelector(selector) { return this.children.find(node => '.' + node.className === selector); },
     getBoundingClientRect: () => ({ left: 0 }), scrollBy() {}, removeAttribute() {},
-    addEventListener() {}, setAttribute() {}, remove() {}, before() {}, after() {},
+    addEventListener(name, callback) { this[name] = callback; }, setAttribute() {}, remove() {}, before() {}, after() {}, focus() {},
   });
+  let drawer;
+  const reader = el('section');
+  reader.after = node => { drawer = node; };
   const dialogImage = { removeAttribute() {} };
   const dialog = { open: false, querySelector: () => dialogImage };
   const render = runInNewContext(source + '\nrenderOrder', {
-    el, get: id => id === 'evidence-dialog' ? dialog : el(id), badge: el, timestamp: el, runState: () => '已完成',
+    el, get: id => id === 'evidence-dialog' ? dialog : id === 'reader' ? reader : el(id), badge: el, timestamp: el, runState: () => '已完成',
     fetch: async path => ({ ok: path === base + encodeURIComponent(note), text: async () => content }),
   });
   const body = el('div');
@@ -334,21 +337,26 @@ test('detail keeps the player connected through polling and renders text as data
     ],
   };
   const flatten = node => [node, ...node.children.flatMap(flatten)];
-  const find = tag => flatten(body).find(node => node.tag === tag);
+  const find = tag => flatten(drawer).find(node => node.tag === tag);
+  const showCommit = root => flatten(root).find(node => node.className === 'history-record' &&
+    flatten(node).some(child => child.tag === 'code' && child.textContent === commit.slice(0, 8))).click();
   render(body, order);
+  assert.equal(drawer, undefined);
+  showCommit(body);
   await new Promise(resolve => setImmediate(resolve));
   const video = find('video');
   assert.equal(video?.src, clip);
   assert.equal(video.controls, true);
   assert.equal(find('pre').textContent, content);
   assert.equal(find('img').alt, '截图.png');
-  assert.ok(flatten(body).some(node => node.tag === 'textarea'));
-  assert.ok(flatten(body).some(node => node.tag === 'button' && node.textContent === '提交反馈'));
-  assert.ok(flatten(body).some(node => node.tag === 'input' && node.type === 'checkbox' && !node.checked));
+  assert.ok(flatten(drawer).some(node => node.tag === 'textarea'));
+  assert.ok(flatten(drawer).some(node => node.tag === 'button' && node.textContent === '提交反馈'));
+  assert.ok(flatten(drawer).some(node => node.tag === 'input' && node.type === 'checkbox' && !node.checked));
   body.replaceChildren = () => assert.fail('the player would be detached');
   render(body, structuredClone(order));
   assert.equal(find('video'), video);
   const pending = el('div');
   render(pending, { ...order, status: '待核实' });
-  assert.ok(flatten(pending).some(node => node.tag === 'video'));
+  showCommit(pending);
+  assert.ok(find('video'));
 });

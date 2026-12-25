@@ -378,15 +378,19 @@ const sessionKinds = {
 };
 const feedbackLabel = kind => kind === "revise" ? "要求修改" : "提问";
 
+function recordState(run) {
+  if (run.state === "cancelled" || run.steps?.some(step => step.kind === "interrupted")) return "已中断";
+  if (run.state === "failed" || run.error || run.steps?.some(step => step.kind === "failed")) return "执行失败";
+  return runState(run);
+}
+
 function renderRunRecord(run, cards, { hasVerification, disclosure }) {
   const fragment = el("div", null, "run-record");
-  const interrupted = run.state === "cancelled" || run.steps?.some(step => step.kind === "interrupted");
-  const failed = run.state === "failed" || !!run.error || run.steps?.some(step => step.kind === "failed");
-  const problem = failed || interrupted || !!run.reason;
-  const state = interrupted ? "已中断" : failed ? "执行失败" : runState(run);
+  const state = recordState(run);
+  const problem = state === "执行失败" || state === "已中断" || !!run.reason;
   const header = el("div", null, "history-card-meta");
-  header.append(el("span", "执行记录"), badge(state, problem ? "blocked" : ""));
-  fragment.append(header, el("h3", `第 ${run.id} 轮`), timestamp(run.finishedAt ?? run.createdAt));
+  header.append(badge(state, problem ? "blocked" : ""), timestamp(run.finishedAt ?? run.createdAt));
+  fragment.append(header);
   const verification = hasVerification && developmentBlocker(run.summary);
   const summary = hasVerification
     ? verification ? `本轮摘要：${verification}` : cards[0]?.title
@@ -429,7 +433,7 @@ function renderCommitFeedback(entries) {
   return section;
 }
 
-function createCommitCard(card) {
+function createCommitDetail(card) {
   const header = el("div", null, "commit-header");
   const actions = el("div", null, "commit-actions");
   const feedback = el("div", null, "commit-feedback-block");
@@ -445,14 +449,13 @@ function createCommitCard(card) {
     const canPublish = current && order.status === "已本地提交" && entry.canPublish !== false;
     const canFeedback = current && !["已停止", "本轮已停止"].includes(order.status) && entry.canFeedback !== false;
     const version = { id: order.id, ...entry };
-    card.dataset.currentCommit = String(current);
-    const nextInfo = JSON.stringify([current, entry.runId, entry.at, entry.summary]);
+    const nextInfo = JSON.stringify([entry.runId, entry.at, entry.summary]);
     if (infoKey !== nextInfo) {
+      header.replaceChildren(el("code", entry.commit));
       const meta = el("div", null, "history-card-meta");
-      meta.append(el("span", entry.runId ? `提交记录 · 第 ${entry.runId} 轮` : "提交记录"),
-        badge(current ? "当前提交" : "历史提交", current ? "good" : ""));
-      header.replaceChildren(meta, el("h3", `提交 ${entry.commit.slice(0, 8)}`), el("code", entry.commit));
-      if (entry.at) header.append(timestamp(entry.at));
+      if (entry.runId) meta.append(el("span", `第 ${entry.runId} 轮`));
+      if (entry.at) meta.append(timestamp(entry.at));
+      if (meta.children.length) header.append(meta);
       if (entry.summary) header.append(el("p", entry.summary, "run-summary"));
       infoKey = nextInfo;
     }
@@ -472,7 +475,89 @@ function createCommitCard(card) {
   };
 }
 
+function createRecordDrawer() {
+  const drawer = el("aside", null, "record-drawer");
+  drawer.id = "record-drawer";
+  drawer.hidden = true;
+  drawer.setAttribute("aria-labelledby", "record-drawer-title");
+  const head = el("header", null, "record-drawer-head");
+  const label = el("p", "工单记录", "record-drawer-label");
+  const title = el("h2");
+  title.id = "record-drawer-title";
+  const headings = el("div");
+  headings.append(label, title);
+  const close = el("button", "关闭", "record-close");
+  close.type = "button";
+  close.setAttribute("aria-label", "关闭记录详情");
+  head.append(headings, close);
+  const body = el("div", null, "record-drawer-body");
+  drawer.append(head, body);
+  let reader, active, renderCommit, turnKey, savedScroll;
+
+  function update(view, order) {
+    if (view !== active) return;
+    const { entry } = view;
+    if (entry.kind === "commit") {
+      title.textContent = `提交 ${entry.commit.slice(0, 8)}`;
+      label.textContent = entry.commit === order.commit ? "当前提交" : "历史提交";
+      renderCommit(order, entry);
+    } else if (turnKey !== view.turnKey) {
+      title.textContent = `第 ${entry.run.id} 轮`;
+      label.textContent = "执行记录";
+      body.replaceChildren(renderRunRecord(entry.run, view.runCards, view.runContext));
+      turnKey = view.turnKey;
+    }
+  }
+
+  function dismiss(restoreFocus = true) {
+    if (!active) return;
+    const { button } = active;
+    active = null;
+    closeEvidenceDialog();
+    button.setAttribute("aria-expanded", "false");
+    drawer.remove();
+    drawer.hidden = true;
+    body.replaceChildren();
+    if (restoreFocus) {
+      reader.scrollTop = savedScroll;
+      button.focus();
+    }
+  }
+
+  function open(view, order) {
+    if (view === active) { close.focus({ preventScroll: true }); return; }
+    if (active) {
+      active.button.setAttribute("aria-expanded", "false");
+      closeEvidenceDialog();
+    } else savedScroll = reader.scrollTop;
+    active = view;
+    view.button.setAttribute("aria-expanded", "true");
+    body.replaceChildren();
+    turnKey = undefined;
+    if (view.entry.kind === "commit") renderCommit = createCommitDetail(body);
+    update(view, order);
+    if (drawer.hidden) {
+      drawer.hidden = false;
+      reader.after(drawer);
+    }
+    body.scrollTop = 0;
+    close.focus({ preventScroll: true });
+  }
+
+  close.addEventListener("click", () => dismiss());
+  drawer.addEventListener("keydown", event => {
+    if (event.key !== "Escape" || event.defaultPrevented) return;
+    event.preventDefault();
+    dismiss();
+  });
+  return { open, update, dismiss, setReader: node => { reader = node; }, isActive: view => view === active };
+}
+
 const historyViews = new WeakMap();
+
+function closeRecordDrawer(content) {
+  historyViews.get(content.querySelector(".order-history"))?.drawer.dismiss(false);
+}
 
 function createOrderHistory() {
   const section = el("section", null, "order-history");
@@ -493,24 +578,20 @@ function createOrderHistory() {
   track.tabIndex = 0;
   track.setAttribute("role", "list");
   track.setAttribute("aria-label", "按时间排列的记录，使用左右方向键浏览");
-  const markers = el("nav", null, "history-markers");
-  markers.setAttribute("aria-label", "跳到工单记录");
   const status = el("p", "", "history-visually-hidden");
   status.setAttribute("role", "status");
-  section.append(head, track, markers, status);
+  section.append(head, track, status);
   const views = new Map();
-  let cards = [], selected = 0, announced = 0, timer, frame;
+  const drawer = createRecordDrawer();
+  let order, cards = [], selected = 0, announced = 0, timer, frame;
   const offset = node => node.getBoundingClientRect().left - track.getBoundingClientRect().left;
   const position = () => cards.reduce((best, card, i) =>
     Math.abs(offset(card)) < Math.abs(offset(cards[best])) ? i : best, 0);
   function reflect(index) {
     selected = index;
-    previous.setAttribute("aria-disabled", String(index <= 0));
-    next.setAttribute("aria-disabled", String(index >= cards.length - 1));
-    count.textContent = cards.length ? `${index + 1} / ${cards.length}` : "";
-    for (const [i, marker] of [...markers.children].entries())
-      if (i === index) marker.setAttribute("aria-current", "true");
-      else marker.removeAttribute("aria-current");
+    previous.setAttribute("aria-disabled", String(track.scrollLeft <= 1));
+    next.setAttribute("aria-disabled", String(track.scrollLeft + track.clientWidth >= track.scrollWidth - 1));
+    count.textContent = `${cards.length} 条`;
   }
   function jump(index) {
     if (!cards[index]) return;
@@ -545,41 +626,73 @@ function createOrderHistory() {
   }, { passive: true });
   if (nativeScrollEnd) track.addEventListener("scrollend", settle);
 
-  function update(order, { verificationRuns, disclosure, sameCommit }) {
+  function update(nextOrder, { verificationRuns, disclosure, sameCommit, reader }) {
+    order = nextOrder;
+    drawer.setReader(reader);
     const entries = detailHistory(order);
     const previousCard = cards[selected];
     const nextCards = [];
     const used = new Set();
-    for (const [index, entry] of entries.entries()) {
+    for (const entry of entries) {
       const commit = entry.kind === "commit";
       const key = commit ? `commit-${entry.commit}` : `run-${entry.run.id}`;
       if (used.has(key)) continue;
       used.add(key);
       let view = views.get(key);
       if (!view) {
-        const node = el("li", null, `history-card ${commit ? "history-commit" : "history-run"}`);
-        node.setAttribute("aria-roledescription", "记录");
-        view = { node, update: commit ? createCommitCard(node) : null };
+        const node = el("li", null, "history-card");
+        const button = el("button", null, "history-record");
+        button.type = "button";
+        button.setAttribute("aria-controls", "record-drawer");
+        button.setAttribute("aria-expanded", "false");
+        view = { node, button };
+        const record = view;
+        button.addEventListener("click", () => drawer.open(record, order));
+        node.append(button);
         views.set(key, view);
       }
-      const { node } = view;
-      const label = commit ? `提交 ${entry.commit.slice(0, 8)}${entry.commit === order.commit ? "，当前提交" : ""}` : `第 ${entry.run.id} 轮`;
-      node.dataset.label = label;
-      node.setAttribute("aria-label", `第 ${index + 1} 条，共 ${entries.length} 条：${label}`);
-      if (commit) view.update(order, entry);
-      else {
-        const run = entry.run;
-        const runCards = order.cards.filter(card => card.runId === run.id);
-        const hasVerification = verificationRuns.has(run.id);
-        const turnKey = JSON.stringify([run, runCards, hasVerification]);
-        if (view.turnKey !== turnKey) {
-          node.replaceChildren(renderRunRecord(run, runCards, { hasVerification, disclosure }));
-          view.turnKey = turnKey;
-        }
+      const { node, button } = view;
+      const current = commit && entry.commit === order.commit;
+      const label = commit ? `提交 ${entry.commit.slice(0, 8)}` : `第 ${entry.run.id} 轮`;
+      node.dataset.label = current ? `${label}，当前提交` : label;
+      node.dataset.currentCommit = String(current);
+      view.entry = entry;
+      const run = entry.run;
+      const runCards = commit ? [] : order.cards.filter(card => card.runId === run.id);
+      const hasVerification = !commit && verificationRuns.has(run.id);
+      const verification = hasVerification && developmentBlocker(run.summary);
+      const summary = commit ? entry.summary : hasVerification
+        ? verification || runCards[0]?.title : run.summary || runCards[0]?.title;
+      const when = commit ? entry.at : run.finishedAt ?? run.createdAt;
+      const status = commit ? current ? "当前提交" : "已提交" : recordState(run);
+      const previewKey = JSON.stringify([label, current, status, summary, when]);
+      if (view.previewKey !== previewKey) {
+        const meta = el("span", null, "history-record-meta");
+        meta.append(el("span", commit ? "提交" : "执行"),
+          el("span", status, current ? "history-current" : ""));
+        const heading = el("span", null, "history-record-title");
+        heading.append(el(commit ? "code" : "span", commit ? entry.commit.slice(0, 8) : label));
+        const arrow = el("span", "›", "history-record-arrow");
+        arrow.setAttribute("aria-hidden", "true");
+        heading.append(arrow);
+        const date = when ? timestamp(when) : el("span");
+        if (when && typeof date.textContent === "string")
+          date.textContent = date.textContent.replace(/(\d{2}:\d{2}):\d{2}$/, "$1");
+        button.replaceChildren(meta, heading,
+          el("span", summary || (commit ? "本地交付" : status), "history-record-summary"), date);
+        view.previewKey = previewKey;
       }
+      view.turnKey = JSON.stringify([run, runCards, hasVerification]);
+      view.runCards = runCards;
+      view.runContext = { hasVerification, disclosure };
+      drawer.update(view, order);
       nextCards.push(node);
     }
-    for (const [key, view] of views) if (!used.has(key)) { view.node.remove(); views.delete(key); }
+    for (const [key, view] of views) if (!used.has(key)) {
+      if (drawer.isActive(view)) drawer.dismiss(false);
+      view.node.remove();
+      views.delete(key);
+    }
     const structureChanged = cards.length !== nextCards.length || cards.some((card, i) => card !== nextCards[i]);
     if (structureChanged) {
       for (const [i, card] of nextCards.entries()) {
@@ -590,22 +703,18 @@ function createOrderHistory() {
       cards = nextCards;
     }
     if (structureChanged || !sameCommit) {
-      markers.replaceChildren(...cards.map((card, i) => {
-        const marker = el("button", String(i + 1));
-        marker.type = "button";
-        marker.setAttribute("aria-label", `第 ${i + 1} 条，${card.dataset.label}`);
-        marker.addEventListener("click", () => jump(i));
-        return marker;
-      }));
-      controls.hidden = markers.hidden = cards.length < 2;
+      controls.hidden = cards.length < 2;
       const current = cards.findIndex(card => card.dataset.currentCommit === "true");
       const preserved = sameCommit && previousCard ? cards.indexOf(previousCard) : -1;
       const target = preserved >= 0 ? preserved : current >= 0 ? current : cards.length - 1;
-      announced = target;
-      jump(target);
+      if (target >= 0) {
+        announced = target;
+        if (preserved >= 0 || offset(cards[target]) + cards[target].offsetWidth > track.clientWidth) jump(target);
+        else reflect(position());
+      }
     }
   }
-  const view = { section, update };
+  const view = { section, update, drawer };
   historyViews.set(section, view);
   return view;
 }
@@ -627,6 +736,7 @@ function renderOrder(content, order) {
   );
   const same = content.dataset.order === order.id;
   const sameCommit = same && content.dataset.commit === (order.commit || "");
+  if (content.dataset.order && !same) closeRecordDrawer(content);
   if (content.dataset.order && !sameCommit) closeEvidenceDialog();
   content.dataset.commit = order.commit || "";
   const reader = get("reader");
@@ -804,6 +914,6 @@ function renderOrder(content, order) {
     priorHistory.before(...nodes.slice(0, at));
     priorHistory.after(...nodes.slice(at + 1));
   } else content.replaceChildren(...nodes);
-  history.update(order, { verificationRuns, disclosure, sameCommit });
+  history.update(order, { verificationRuns, disclosure, sameCommit, reader });
   reader.scrollTop = scroll;
 }

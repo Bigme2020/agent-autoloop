@@ -36,7 +36,8 @@ function render(card, runs, overrides = {}) {
       replaceChildren(...items) {
         this.children = items;
       },
-      addEventListener() {},
+      addEventListener(name, callback) { this[name] = callback; },
+      focus() {}, after() {},
       setAttribute() {},
       removeAttribute() {},
       scrollBy() {},
@@ -49,7 +50,7 @@ function render(card, runs, overrides = {}) {
   }
   const renderOrder = runInNewContext(source + "\nrenderOrder", {
     el,
-    get: el,
+    get: (id) => id === "evidence-dialog" ? { querySelector: () => ({ removeAttribute() {} }) } : el(id),
     badge: (label) => el("badge", label),
     timestamp: () => el("time"),
     runState: (run) => run.state,
@@ -73,8 +74,11 @@ function render(card, runs, overrides = {}) {
     development: false,
     ...overrides,
   });
-  const text = (node) =>
-    [node.text, ...node.children.map(text)].filter(Boolean).join(" ");
+  const button = nodes.find(n => n.className === "history-record" && n.children[1]?.children[0]?.text === `第 ${card.runId} 轮`);
+  button?.click();
+  const text = (node) => node
+    ? [node.text, ...node.children.map(text)].filter(Boolean).join(" ")
+    : "";
   return {
     all: text(main),
     header: text(nodes.find((n) => n.tag === "badge")),

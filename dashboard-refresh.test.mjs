@@ -29,12 +29,19 @@ test('finished item, feedback, polling, item switch and successive evidence stay
     crypto: { randomUUID: () => '123e4567-e89b-42d3-a456-426614174000' },
     fetch: async (url, options) => { requests.push([url, options && JSON.parse(options.body)]); return { ok: true, json: async () => ({ message: '已接收' }) }; },
   });
+  const pane = el('section');
   const body = el('div');
+  pane.append(nodes.reader);
+  nodes.reader.append(body);
   const make = (id, commit, evidence, status = '已本地提交', operation) => ({ id, commit, title: id, status, operation, runs: [{ id: 1 }], cards: [], open: [], active: [], productEvidence: evidence });
   const image = [{ name: 'first.png', kind: 'image', modified: 1 }];
   const a = 'a'.repeat(40), b = 'b'.repeat(40), c = 'c'.repeat(40);
-  const find = (tag, text) => body.descendants().find(node => node.tag === tag && (!text || node.textContent.includes(text)));
+  const find = (tag, text) => pane.descendants().find(node => node.tag === tag && (!text || node.textContent.includes(text)));
+  const openCommit = commit => body.descendants().find(node => node.className === 'history-record' &&
+    node.descendants().some(child => child.tag === 'code' && child.textContent === commit.slice(0, 8))).handlers.click();
   render(body, make('T-1', a, image));
+  assert.equal(find('textarea'), undefined);
+  openCommit(a);
   const text = find('textarea'); text.value = '第一轮'; text.handlers.input(); text.focus();
   const running = { status: 'running', stage: 'deploy', stages: ['push', 'build', 'deploy'] };
   render(body, make('T-1', a, image, '处理中', running));
@@ -46,16 +53,20 @@ test('finished item, feedback, polling, item switch and successive evidence stay
   assert.equal(requests[0][1].commit, a);
   render(body, make('T-1', a, image, '处理中', { status: 'failed', stage: 'deploy', reason: 'fixture failure' }));
   assert.ok(find('p', '部署失败：fixture failure'));
-  body.querySelector('.evidence-zoom').handlers.click();
+  pane.querySelector('.evidence-zoom').handlers.click();
   assert.equal(nodes['evidence-dialog'].open, true);
   render(body, make('T-2', a, image));
+  assert.equal(find('aside'), undefined);
   assert.equal(nodes['evidence-dialog'].open, false); assert.equal(nodes['evidence-dialog'].querySelector('img').src, undefined);
   render(body, make('T-1', a, image));
-  body.querySelector('.evidence-zoom').handlers.click();
+  openCommit(a);
+  pane.querySelector('.evidence-zoom').handlers.click();
   render(body, make('T-1', b, [{ name: 'second.webm', kind: 'video', modified: 2 }]));
   assert.equal(nodes['evidence-dialog'].open, false); assert.equal(nodes['evidence-dialog'].querySelector('img').src, undefined);
+  openCommit(b);
   assert.ok(find('video')); assert.equal(find('img'), undefined);
   render(body, make('T-1', c, []));
+  openCommit(c);
   assert.ok(find('p', '暂无产品证据'));
   const again = find('textarea'); again.value = '第二轮'; again.handlers.input();
   const modify = find('input'); modify.checked = true; modify.handlers.change();
