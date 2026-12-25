@@ -773,7 +773,7 @@ receiver: try {
           pendingTimers: [...pendingTimers.values()].sort((a, b) => a.key.localeCompare(b.key)),
         });
       }
-      process.stdout.write(withPendingTimer(savedReceipt, true));
+      process.stdout.write(savedReceipt);
       break receiver;
     }
   }
