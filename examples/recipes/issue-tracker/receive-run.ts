@@ -483,8 +483,13 @@ receiver: try {
         .update(JSON.stringify([event.source, event.id]))
         .digest("hex");
       let commit: unknown;
+      let kind = "discuss";
       try {
-        commit = JSON.parse(event.detail).commit;
+        const request: unknown = JSON.parse(event.detail);
+        if (request && typeof request === "object") {
+          if ("commit" in request) commit = request.commit;
+          if ("kind" in request && request.kind === "revise") kind = "revise";
+        }
       } catch {
         /* malformed input is reported above */
       }
@@ -492,7 +497,7 @@ receiver: try {
         itemId: event.subject,
         id: event.id,
         ...(typeof commit === "string" && /^[a-f0-9]{40,64}$/.test(commit) ? { commit } : {}),
-        kind: "discuss",
+        kind,
         summary: reply,
       });
       replies.push(reply);

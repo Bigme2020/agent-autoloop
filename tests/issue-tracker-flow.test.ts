@@ -7559,6 +7559,9 @@ async function checkedLocalCommit(
     const second = await submit("feedback-second");
     assert.match(second.summary, /第二次讨论回复/);
     assert.equal(second.commit, after);
+    const invalidRevision = await submit("feedback-invalid-revision", { kind: "revise", text: "" });
+    assert.equal(invalidRevision.kind, "revise");
+    assert.match(invalidRevision.summary, /待你处理/);
     const slot = terminalSlot(stateDir, current.entry.session);
     writeFileSync(join(home, "live-feedback-terminal"), "{}");
     symlinkSync(join(home, "live-feedback-terminal"), slot);
