@@ -282,7 +282,7 @@
   .history-track { --history-width: 94%; --history-gap: .5rem; }
   .commit-header code { font-size: .72rem; }
 }
-@media (max-width: 38rem) and (max-height: 41rem) {
+@media (max-width: 38rem) and (max-height: 48rem) {
   .detail-body:has(.history-commit[data-current-commit=true]) { display: flex; flex-direction: column; }
   .detail-body:has(.history-commit[data-current-commit=true]) > .order-steps { order: 1; }
 }
