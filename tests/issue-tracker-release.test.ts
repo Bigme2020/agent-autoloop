@@ -1,4 +1,5 @@
-// Prevent deploying a build that cannot be tied to the requested work item and exact commit.
+// Prevent deploying a build that cannot be tied to the requested work item and exact commit,
+// or returning a build number in place of the verified environment number.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -171,6 +172,8 @@ test("pushes, verifies the exact successful build and deploys only that version"
     assert.equal(result.status, "released");
     if (result.status === "released") {
       assert.equal(result.buildNo, 42);
+      assert.equal("environment" in result && result.environment, "001");
+      assert.equal(result.project, "hasaki");
       assert.equal(result.url, `${base}/test/001`);
     }
     assert.deepEqual(progress, ["push", "build", "deploy"]);

@@ -15,7 +15,15 @@ export type TrustedReleaseConfig = TrustedPushConfig & {
   timeoutMs?: number;
 };
 export type ReleaseResult =
-  | { itemId: string; commit: string; status: "released"; project: string; buildNo: number; url: string }
+  | {
+      itemId: string;
+      commit: string;
+      status: "released";
+      project: string;
+      buildNo: number;
+      environment: string;
+      url: string;
+    }
   | { itemId: string; commit: string; status: "failed"; stage: ReleaseStage; reason: string };
 
 function object(value: unknown): Record<string, unknown> {
@@ -217,6 +225,7 @@ export async function executeLocalWorkItemOperation(
           status: "released",
           project: pushed.target.project,
           buildNo,
+          environment: code,
           url: template.replace("{env}", code),
         };
       await delay(interval);

@@ -191,6 +191,7 @@ test("two releases of one item keep their own commit and isolated environment wh
       status: "released",
       project: "hasaki",
       buildNo: 102,
+      environment: "002",
       url: `${base}/test/002`,
     });
     unblockOld();
@@ -201,6 +202,7 @@ test("two releases of one item keep their own commit and isolated environment wh
       status: "released",
       project: "hasaki",
       buildNo: 101,
+      environment: "001",
       url: `${base}/test/001`,
     });
     assert.deepEqual([...started], ["old", "new"]);
