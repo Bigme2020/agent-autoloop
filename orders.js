@@ -368,7 +368,8 @@ const fullCommit = /^[0-9a-f]{40,64}$/;
 
 // The projection may supply ordered, version-owned records. Keep the existing read model usable until it does.
 function detailHistory(order) {
-  if (order.history) return order.history;
+  if (order.history) return order.history.map(entry => entry.kind === "commit" && entry.commit === order.commit
+    ? { ...entry, productEvidence: order.productEvidence ?? entry.productEvidence, operation: order.operation ?? entry.operation } : entry);
   const records = [...order.runs].reverse().map(run => ({ kind: "run", run }));
   if (!fullCommit.test(order.commit)) return records;
   const index = records.findLastIndex(({ run }) =>

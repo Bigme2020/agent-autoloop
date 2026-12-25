@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { runInNewContext } from 'node:vm';
+import { buildOrders } from './orders.mjs';
 
 test('finished item, feedback, polling, item switch and successive evidence stay in sync', async () => {
   let active;
@@ -16,16 +17,25 @@ test('finished item, feedback, polling, item switch and successive evidence stay
     querySelectorAll(selector) { const nodes = this.children.flatMap(node => [node, ...node.querySelectorAll(selector)]); if (selector === 'details[open]') return nodes.filter(node => node.tag === 'details' && node.open); if (selector === '.card-answer') return nodes.filter(node => node.className === 'card-answer'); return []; }
     querySelector(selector) { return this.children.flatMap(node => [node, ...node.descendants()]).find(node => selector === 'img' ? node.tag === 'img' : node.className.split(' ').includes(selector.slice(1))); }
     descendants() { return this.children.flatMap(node => [node, ...node.descendants()]); }
-    setAttribute() {} removeAttribute(name) { delete this[name]; } scrollBy() {} getBoundingClientRect() { return { left: 0 }; } addEventListener(name, handler) { this.handlers[name] = handler; }
+    setAttribute() {} removeAttribute(name) { delete this[name]; }
+    scrollBy({ left }) { this.scrollLeft = (this.scrollLeft || 0) + left; }
+    getBoundingClientRect() {
+      if (this.className === 'history-track') return { left: 0, right: 200 };
+      if (this.className === 'history-card') { const left = this.parent.children.indexOf(this) * 120 - (this.parent.scrollLeft || 0); return { left, right: left + 100 }; }
+      return { left: 0, right: 0 };
+    }
+    get offsetWidth() { return 100; }
+    get clientWidth() { return 200; }
+    addEventListener(name, handler) { this.handlers[name] = handler; }
     focus() { active = this; } showModal() { this.open = true; } close() { this.open = false; }
   }
   const el = (...args) => new Node(...args);
   const nodes = Object.fromEntries(['reader', 'detail-id', 'detail-title', 'evidence-dialog', 'evidence-title'].map(id => [id, el('div')]));
   nodes['evidence-dialog'].append(el('img'));
-  const requests = []; const storage = new Map();
+  const requests = []; const storage = new Map(); let copied;
   const render = runInNewContext((await readFile(new URL('./orders.js', import.meta.url), 'utf8')) + '\nrenderOrder', {
     el, get: id => nodes[id], badge: el, timestamp: el, timelineEntry: el, runState: () => '完成',
-    document: { querySelector: () => null }, sessionStorage: { getItem: k => storage.get(k), setItem: (k,v) => storage.set(k,v) },
+    document: { querySelector: () => null }, navigator: { clipboard: { writeText: async value => { copied = value; } } }, sessionStorage: { getItem: k => storage.get(k), setItem: (k,v) => storage.set(k,v) },
     crypto: { randomUUID: () => '123e4567-e89b-42d3-a456-426614174000' },
     fetch: async (url, options) => { requests.push([url, options && JSON.parse(options.body)]); return { ok: true, json: async () => ({ message: '已接收' }) }; },
   });
@@ -72,4 +82,31 @@ test('finished item, feedback, polling, item switch and successive evidence stay
   const modify = find('input'); modify.checked = true; modify.handlers.change();
   await find('form').handlers.submit({ preventDefault() {} });
   assert.equal(requests[1][1].commit, c); assert.equal(requests[1][1].kind, 'revise');
+
+  const delivery = (id, commit) => ({ id, rule: 'issue-tracker-receive', state: 'done', events: [{ source: 'issue-tracker', subject: 'REAL-42' }], summary: `检查通过，本地提交 ${commit}；完成` });
+  const discussion = { ...delivery(4, b), summary: '后续讨论', feedback: [
+    { itemId: 'REAL-42', commit: a, kind: 'discuss', text: '旧版本反馈' },
+    { itemId: 'REAL-42', commit: b, kind: 'revise', text: '当前版本反馈' },
+    { itemId: 'REAL-42', commit: c, kind: 'discuss', text: '未知版本资料' },
+  ] };
+  const [real] = buildOrders({ runs: [discussion, delivery(3, b), delivery(2, a), delivery(1, a)], cards: [], recentCards: [] }, []);
+  render(body, real);
+  await find('button', '复制编号').handlers.click();
+  assert.equal(copied, 'REAL-42');
+  assert.equal(body.descendants().filter(node => node.className === 'history-card' && node.dataset.currentCommit === 'true').length, 1);
+  assert.equal(body.descendants().filter(node => node.className === 'history-card').length, 4);
+  const track = body.querySelector('.history-track');
+  const currentCard = body.descendants().find(node => node.className === 'history-card' && node.dataset.currentCommit === 'true');
+  assert.ok(currentCard.getBoundingClientRect().right <= track.getBoundingClientRect().right);
+  openCommit(a);
+  assert.ok(find('p', '历史提交'));
+  assert.ok(find('p', '旧版本反馈'));
+  assert.equal(find('p', '当前版本反馈'), undefined);
+  assert.equal(body.descendants().find(node => node.className === 'history-card' && node.dataset.currentCommit === 'true'), currentCard);
+  openCommit(b);
+  assert.ok(find('p', '当前版本反馈'));
+  assert.equal(find('p', '旧版本反馈'), undefined);
+  const discussionButton = body.descendants().find(node => node.className === 'history-card' && node.dataset.label === '第 4 轮').children[0];
+  discussionButton.handlers.click();
+  assert.ok(find('p', '提问 · 未知版本资料'));
 });

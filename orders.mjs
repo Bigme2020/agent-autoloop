@@ -146,9 +146,35 @@ export function buildOrders(state, facts) {
     );
     const pending = order.open[0];
     order.active = order.runs.filter(active);
-    order.commit = order.runs.filter((run) => run.state === "done").map((run) =>
-      /^检查通过，本地提交 ([0-9a-f]{40,64})；/.exec(run.summary ?? "")?.[1],
-    ).find(Boolean);
+    const delivery = run => run.state === "done"
+      ? /^检查通过，本地提交 ((?:[0-9a-f]{40}|[0-9a-f]{64}))；(.*)/s.exec(run.summary ?? "") : null;
+    order.commit = order.runs.map(run => delivery(run)?.[1]).find(Boolean);
+    const latestDeliveries = new Map();
+    for (const run of order.runs) {
+      const match = delivery(run);
+      if (match && !latestDeliveries.has(match[1])) latestDeliveries.set(match[1], run.id);
+    }
+    const versions = new Map();
+    order.history = [];
+    for (const run of [...order.runs].reverse()) {
+      const match = delivery(run);
+      if (match && latestDeliveries.get(match[1]) === run.id) {
+        const entry = { kind: "commit", commit: match[1], runId: run.id,
+          at: run.finishedAt ?? run.createdAt, summary: match[2], feedback: [] };
+        versions.set(match[1], entry);
+        order.history.push(entry);
+      }
+      if (!match || latestDeliveries.get(match[1]) !== run.id || run.feedback?.length || order.cards.some(card => card.runId === run.id))
+        order.history.push({ kind: "run", run });
+    }
+    order.history.sort((a, b) => {
+      const time = entry => Date.parse(entry.kind === "commit" ? entry.at : entry.run.finishedAt ?? entry.run.createdAt);
+      const left = time(a), right = time(b);
+      return Number.isFinite(left) && Number.isFinite(right) ? left - right : 0;
+    });
+    for (const run of order.runs) for (const feedback of run.feedback ?? []) {
+      if (feedback.itemId === order.id) versions.get(feedback.commit)?.feedback.push(feedback);
+    }
     order.status = pending
       ? pending.retry
         ? "核对中断"
