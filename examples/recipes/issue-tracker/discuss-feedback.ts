@@ -53,6 +53,79 @@ export function parseFeedback(event: Event): FeedbackRequest {
   return { itemId: request.itemId, commit: request.commit, kind: request.kind, text: request.text, id: event.id };
 }
 
+export function verifiedFeedbackDelivery(stateDir: string, configPath: string, itemId: string, commit: string) {
+  const digest = createHash("sha256").update(itemId).digest("hex");
+  const config = JSON.parse(readFileSync(configPath, "utf8"));
+  if (
+    typeof config.repo !== "string" ||
+    typeof config.developmentSessionDir !== "string" ||
+    typeof config.developmentLauncher !== "string" ||
+    typeof config.developmentSkill !== "string" ||
+    typeof config.mcpConfig !== "string"
+  )
+    throw new Error("接单配置不完整，请检查配置。");
+  const intents = join(stateDir, "commit-intents");
+  const candidates = readdirSync(intents)
+    .filter((name) => /^[a-f0-9]{64}\.json$/.test(name))
+    .map((name) => JSON.parse(readFileSync(join(intents, name), "utf8")))
+    .filter((entry) => entry.itemId === itemId && entry.commit === commit && entry.installed === commit);
+  if (candidates.length !== 1) throw new Error("找不到唯一的已交付记录，请核对工作项和提交。");
+  const intent = candidates[0];
+  if (intent.project !== undefined && (typeof intent.project !== "string" || !intent.project))
+    throw new Error("交付记录的项目不匹配，请检查原交付记录。");
+  const agreementPath = join(stateDir, "agreements", `${digest}.${intent.agreement}.json`);
+  const agreementRaw = readFileSync(agreementPath, "utf8");
+  if (createHash("sha256").update(agreementRaw).digest("hex") !== intent.agreement)
+    throw new Error("原约定无法核实，请检查交付记录。");
+  const agreement = JSON.parse(agreementRaw);
+  const projectRepo =
+    intent.project === undefined
+      ? undefined
+      : confirmedWorkProject(config.businessProjects, agreement.workPlan, config, intent.project);
+  const proof = () =>
+    proveLocalCommitInstall({
+      cwd: intent.path,
+      stateDirectory: stateDir,
+      intent,
+      gitCommonDirectory: projectRepo ? dirname(workspaceStateDir(projectRepo)) : undefined,
+    });
+  if (proof().kind !== "installed") throw new Error("原工作树或提交无法核实，请检查原交付记录。");
+  const developmentDigest = createHash("sha256").update(workDevelopmentIdentity(itemId, intent.project)).digest("hex");
+  const current = JSON.parse(readFileSync(join(stateDir, `${developmentDigest}.development-current.json`), "utf8"));
+  const entry = JSON.parse(readFileSync(join(stateDir, `${developmentDigest}.development.json`), "utf8"));
+  const route = current.route;
+  if (
+    route?.itemId !== itemId ||
+    route.hash !== intent.agreement ||
+    route.project !== intent.project ||
+    typeof current.token !== "string" ||
+    !/^[a-f0-9]{64}$/.test(current.token) ||
+    JSON.stringify(JSON.parse(readFileSync(join(stateDir, "agreement-routes", `${current.token}.json`), "utf8"))) !==
+      JSON.stringify(route) ||
+    current.entry?.session !== entry.session ||
+    route.session !== entry.session ||
+    typeof entry.session !== "string" ||
+    !/^[a-f0-9-]{36}$/.test(entry.session)
+  )
+    throw new Error("原开发会话与交付记录不匹配，请检查原会话。");
+  const sessions = readdirSync(config.developmentSessionDir).filter((name) => name.endsWith(`_${entry.session}.jsonl`));
+  if (sessions.length !== 1) throw new Error("原开发会话缺失或不唯一，请检查会话目录。");
+  const sessionPath = join(config.developmentSessionDir, sessions[0]);
+  const [first, ...history] = readFileSync(sessionPath, "utf8").trim().split("\n");
+  const header = JSON.parse(first);
+  if (
+    header.type !== "session" ||
+    header.id !== entry.session ||
+    realpathSync(header.cwd) !== realpathSync(intent.path) ||
+    !history.some((line) => JSON.parse(line).type === "message")
+  )
+    throw new Error("原开发会话内容不匹配，请检查会话目录。");
+  const slot = terminalSlot(stateDir, entry.session);
+  if (existsSync(slot) && !existsSync(`${readlinkSync(slot)}.closed`))
+    throw new Error("原会话仍在终端中，请关闭后再提交反馈。");
+  return { config, intent, agreement, projectRepo, proof, entry, sessionPath, route, current };
+}
+
 // A feedback event is a new claimed turn; it never inherits a terminal's settled capability.
 export async function discussFeedback(
   event: Event,
@@ -81,78 +154,12 @@ export async function discussFeedback(
       throw new Error("上次讨论的结果尚未确认，请检查原会话后重新提交反馈。");
     }
     if (existsSync(stopFencePath(stateDir, itemId))) throw new Error("工作项已停止或停止待确认，请先按停止流程处理。");
-    const config = JSON.parse(readFileSync(configPath, "utf8"));
-    if (
-      typeof config.repo !== "string" ||
-      typeof config.developmentSessionDir !== "string" ||
-      typeof config.developmentLauncher !== "string" ||
-      typeof config.developmentSkill !== "string" ||
-      typeof config.mcpConfig !== "string"
-    )
-      throw new Error("接单配置不完整，请检查配置。");
-    const intents = join(stateDir, "commit-intents");
-    const candidates = readdirSync(intents)
-      .filter((name) => /^[a-f0-9]{64}\.json$/.test(name))
-      .map((name) => JSON.parse(readFileSync(join(intents, name), "utf8")))
-      .filter((entry) => entry.itemId === itemId && entry.commit === commit && entry.installed === commit);
-    if (candidates.length !== 1) throw new Error("找不到唯一的已交付记录，请核对工作项和提交。");
-    const intent = candidates[0];
-    if (intent.project !== undefined && (typeof intent.project !== "string" || !intent.project))
-      throw new Error("交付记录的项目不匹配，请检查原交付记录。");
-    const agreementPath = join(stateDir, "agreements", `${digest}.${intent.agreement}.json`);
-    const agreementRaw = readFileSync(agreementPath, "utf8");
-    if (createHash("sha256").update(agreementRaw).digest("hex") !== intent.agreement)
-      throw new Error("原约定无法核实，请检查交付记录。");
-    const agreement = JSON.parse(agreementRaw);
-    const projectRepo =
-      intent.project === undefined
-        ? undefined
-        : confirmedWorkProject(config.businessProjects, agreement.workPlan, config, intent.project);
-    const proof = () =>
-      proveLocalCommitInstall({
-        cwd: intent.path,
-        stateDirectory: stateDir,
-        intent,
-        gitCommonDirectory: projectRepo ? dirname(workspaceStateDir(projectRepo)) : undefined,
-      });
-    if (proof().kind !== "installed") throw new Error("原工作树或提交无法核实，请检查原交付记录。");
-    const developmentDigest = createHash("sha256")
-      .update(workDevelopmentIdentity(itemId, intent.project))
-      .digest("hex");
-    const current = JSON.parse(readFileSync(join(stateDir, `${developmentDigest}.development-current.json`), "utf8"));
-    const entry = JSON.parse(readFileSync(join(stateDir, `${developmentDigest}.development.json`), "utf8"));
-    const route = current.route;
-    if (
-      route?.itemId !== itemId ||
-      route.hash !== intent.agreement ||
-      route.project !== intent.project ||
-      typeof current.token !== "string" ||
-      !/^[a-f0-9]{64}$/.test(current.token) ||
-      JSON.stringify(JSON.parse(readFileSync(join(stateDir, "agreement-routes", `${current.token}.json`), "utf8"))) !==
-        JSON.stringify(route) ||
-      current.entry?.session !== entry.session ||
-      route.session !== entry.session ||
-      typeof entry.session !== "string" ||
-      !/^[a-f0-9-]{36}$/.test(entry.session)
-    )
-      throw new Error("原开发会话与交付记录不匹配，请检查原会话。");
-    const sessions = readdirSync(config.developmentSessionDir).filter((name) =>
-      name.endsWith(`_${entry.session}.jsonl`),
+    const { config, intent, agreement, projectRepo, proof, sessionPath } = verifiedFeedbackDelivery(
+      stateDir,
+      configPath,
+      itemId,
+      commit,
     );
-    if (sessions.length !== 1) throw new Error("原开发会话缺失或不唯一，请检查会话目录。");
-    const sessionPath = join(config.developmentSessionDir, sessions[0]);
-    const [first, ...history] = readFileSync(sessionPath, "utf8").trim().split("\n");
-    const header = JSON.parse(first);
-    if (
-      header.type !== "session" ||
-      header.id !== entry.session ||
-      realpathSync(header.cwd) !== realpathSync(intent.path) ||
-      !history.some((line) => JSON.parse(line).type === "message")
-    )
-      throw new Error("原开发会话内容不匹配，请检查会话目录。");
-    const slot = terminalSlot(stateDir, entry.session);
-    if (existsSync(slot) && !existsSync(`${readlinkSync(slot)}.closed`))
-      throw new Error("原会话仍在终端中，请关闭后再提交反馈。");
     const materials = join(stateDir, `${digest}.materials.json`);
     const output = join(tempDir, "feedback-inspection.json");
     rmSync(output, { force: true });
