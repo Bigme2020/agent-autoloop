@@ -7507,6 +7507,12 @@ async function checkedLocalCommit(
       sessionFile,
       `${JSON.stringify({ type: "session", id: current.entry.session, cwd: worktree })}\n${JSON.stringify({ type: "message", message: { role: "assistant", content: [] } })}\n`,
     );
+    const excludePath = join(home, "feedback-excludes");
+    writeFileSync(excludePath, "node_modules/\n");
+    git("config", "core.excludesFile", excludePath);
+    t.after(() => git("config", "--unset", "core.excludesFile"));
+    mkdirSync(join(worktree, "node_modules"));
+    writeFileSync(join(worktree, "node_modules", "installed.txt"), "dependency");
     writeFileSync(developmentOutput, "这里换行是因为容器宽度不足。");
     const accepted = await source.event(feedback);
     assert.deepEqual(accepted.routed, ["Receive"]);
@@ -7532,6 +7538,24 @@ async function checkedLocalCommit(
     assert.equal(execFileSync("git", ["status", "--porcelain"], { cwd: worktree, encoding: "utf8" }), "");
     assert.equal(itemWrites().length, 2);
     assert.equal((await source.event(feedback)).duplicate, true);
+    const replayContext = join(home, "feedback-replay.json");
+    writeFileSync(
+      replayContext,
+      JSON.stringify({ events: [{ ...feedback, source: "issue-tracker" }], answers: [], timers: [] }),
+    );
+    const beforeReplay = readFileSync(piLog, "utf8");
+    const replayReceiver = spawnSync(
+      process.execPath,
+      [join(dirname(fileURLToPath(import.meta.url)), "../examples/recipes/issue-tracker/receive-run.ts")],
+      {
+        cwd: repo,
+        env: { ...process.env, AGENT_AUTOLOOP_CONTEXT: replayContext, AGENT_AUTOLOOP_RUN: "99999999" },
+        encoding: "utf8",
+      },
+    );
+    assert.equal(replayReceiver.status, 0, replayReceiver.stderr);
+    assert.match(replayReceiver.stdout, /这里换行是因为容器宽度不足/);
+    assert.equal(readFileSync(piLog, "utf8"), beforeReplay, "replaying the receiver must not launch the agent again");
     const stateDir = join(repo, ".git", "issue-tracker-workspaces");
     const statusFor = (key: string) =>
       join(

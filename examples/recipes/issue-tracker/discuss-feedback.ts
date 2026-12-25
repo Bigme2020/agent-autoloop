@@ -116,7 +116,6 @@ export async function discussFeedback(
           "status",
           "--porcelain=v1",
           "--untracked-files=all",
-          "--ignored=matching",
         ],
         {
           cwd: intent.path,
