@@ -310,8 +310,15 @@ function runEventBinding(
     const items = members.map(
       (event) => event && claimEventItem(timerBinding.stateDirectory, timerBinding.rule, event, facts),
     );
-    const id = items[0]?.id;
-    return id && items.every((item) => item?.id === id) ? { id } : null;
+    const id = items.find((item) => item)?.id;
+    return id &&
+      members.every(
+        (event, index) =>
+          items[index]?.id === id ||
+          (event?.source === "issue-tracker" && event.type === "issue.feedback" && event.subject === id),
+      )
+      ? { id }
+      : null;
   }
   if (
     timerBinding &&
