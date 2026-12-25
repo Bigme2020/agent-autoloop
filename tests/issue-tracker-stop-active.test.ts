@@ -1,3 +1,4 @@
+// Failure mode: reassignment leaves a claimed post-delivery feedback discussion running.
 // Failure modes: a cancellation request unlocks recovery while the prior claim may still be running; unknown tracker identity or ancestry cancels work; an event-text identity stops a different run; cancellation precedes the durable fence; replay or concurrent cmux sends duplicate notice; a concurrent commit crosses a confirmed stop; rollback removes a marker during receiver classification.
 import {
   issueResumeChallenge,
@@ -140,6 +141,32 @@ function deps(directory: string, detail: (id: string) => Promise<unknown>, cance
   };
   return { dependencies, calls };
 }
+
+test("reassignment cancels a claimed feedback round after binding it to the event and item", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "stop-feedback-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const fixture = deps(directory, async () => ({ ...item, status: "CANCELLED" }));
+  const event = {
+    source: "issue-tracker",
+    type: "issue.feedback",
+    subject: item.id,
+    key: "feedback-1",
+    id: 78,
+    detail: JSON.stringify({ itemId: item.id, commit: "a".repeat(40), kind: "discuss", text: "why", id: "feedback-1" }),
+  };
+  fixture.dependencies.state = async () => ({ runs: [{ ...run, events: [event] }] });
+  fixture.dependencies.why = async () => [
+    {
+      changes: [
+        { table: "events", key: "78", row: event },
+        { table: "run_events", key: "41:78", row: { run_id: 41, event_id: 78 } },
+        { table: "runs", key: "41", row: { id: 41 } },
+      ],
+    },
+  ];
+  assert.deepEqual((await stopActiveRuns(fixture.dependencies)).stopped, [item.id]);
+  assert.deepEqual(fixture.calls, ["cancel:41", "notice:A-13:Avatar"]);
+});
 
 test("a timer driving confirmed development is stopped by its protected project route", async (t) => {
   const directory = mkdtempSync(join(tmpdir(), "issue-stop-project-timer-"));
