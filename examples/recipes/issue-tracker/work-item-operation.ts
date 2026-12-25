@@ -117,6 +117,7 @@ export async function executeLocalWorkItemOperation(
       query.search = new URLSearchParams({ project: pushed.target.project, branch, hash: request.commit }).toString();
       const histories = await json(query);
       if (!Array.isArray(histories)) throw new Error("构建记录格式无效");
+      let pendingBuild = false;
       for (const entry of histories) {
         const history = object(entry);
         if (
@@ -138,7 +139,10 @@ export async function executeLocalWorkItemOperation(
         );
         if (build.number !== number) throw new Error("Jenkins 构建编号不一致");
         if (build.building !== true && build.building !== false) throw new Error("无法确认 Jenkins 构建是否结束");
-        if (build.building === true) continue;
+        if (build.building === true) {
+          pendingBuild = true;
+          continue;
+        }
         if (!revision(build, request.commit)) throw new Error("Jenkins 构建与提交不一致");
         if (build.result === "SUCCESS") {
           buildNo = history.buildNo;
@@ -147,6 +151,10 @@ export async function executeLocalWorkItemOperation(
         if (build.result !== null) throw new Error("Jenkins 构建失败");
       }
       if (buildNo !== undefined) break;
+      if (pendingBuild) {
+        await delay(interval);
+        continue;
+      }
       const list = object(
         await json(
           new URL(`${jobPath}/api/json?tree=builds[number,result,building,actions[lastBuiltRevision[SHA1]]]`, jenkins),

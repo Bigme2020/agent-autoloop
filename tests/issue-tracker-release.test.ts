@@ -57,6 +57,7 @@ test("pushes, verifies the exact successful build and deploys only that version"
   let building: boolean | undefined = false;
   let wrongCheckout = false;
   let runningOnce = false;
+  let awaitingCheckout = false;
   let deployState = 3;
   let pendingHistory = false;
   const server = createServer(async (req, res) => {
@@ -89,17 +90,21 @@ test("pushes, verifies the exact successful build and deploys only that version"
     } else if (url.pathname === "/job/hasaki/api/json") {
       res.end(
         JSON.stringify({
-          builds: [
-            { number: 43, building: false, result: "SUCCESS", actions: [{ lastBuiltRevision: { SHA1: commit } }] },
-            { number: 42, building: false, result: "FAILURE", actions: [{ lastBuiltRevision: { SHA1: commit } }] },
-          ],
+          builds: awaitingCheckout
+            ? [{ number: 42, building: false, result: "FAILURE", actions: [{ lastBuiltRevision: { SHA1: commit } }] }]
+            : [
+                { number: 43, building: false, result: "SUCCESS", actions: [{ lastBuiltRevision: { SHA1: commit } }] },
+                { number: 42, building: false, result: "FAILURE", actions: [{ lastBuiltRevision: { SHA1: commit } }] },
+              ],
         }),
       );
     } else if (url.pathname === "/job/hasaki/43/api/json") {
       if (runningOnce) {
         runningOnce = false;
+        awaitingCheckout = true;
         res.end(JSON.stringify({ number: 43, building: true, result: null, actions: [] }));
-      } else
+      } else {
+        awaitingCheckout = false;
         res.end(
           JSON.stringify({
             number: 43,
@@ -108,6 +113,7 @@ test("pushes, verifies the exact successful build and deploys only that version"
             actions: [{ lastBuiltRevision: { SHA1: wrongCheckout ? head : commit } }],
           }),
         );
+      }
     } else if (url.pathname === "/api/agent/envies" && req.method === "POST") {
       assert.equal(req.headers["x-auth-token"], "secret");
       assert.deepEqual(JSON.parse(body), {
