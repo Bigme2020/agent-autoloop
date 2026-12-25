@@ -208,7 +208,7 @@ function renderOperation(order, { canPublish, releases = [] }) {
   const published = releases.length ? releases : operation?.status === "released" ? [operation] : [];
   for (const result of published) {
     const row = el("div", null, "release-success");
-    row.append(el("strong", `已发布到测试环境 ${result.buildNo}`));
+    row.append(el("strong", `已发布到测试环境 ${result.environment}`));
     if (result.url) {
       const link = el("a", "打开试用入口");
       link.href = result.url;
