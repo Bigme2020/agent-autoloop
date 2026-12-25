@@ -23,17 +23,14 @@ import { confirmedWorkProject, projectWorkAgreement, workDevelopmentIdentity } f
 import { prepareWorkspace, workspaceStateDir } from "./workspace.ts";
 
 type Event = { id: string; source: string; type: string; subject: string; detail: string };
+type FeedbackRequest = { itemId: string; commit: string; kind: "discuss" | "revise"; text: string; id: string };
 
-// A feedback event is a new claimed turn; it never inherits a terminal's settled capability.
-export async function discussFeedback(
-  event: Event,
-  stateDir: string,
-  tempDir: string,
-  configPath: string,
-  adapter: string,
-): Promise<string> {
+// Feedback text is data; the source, item, event and commit must all be bound before use.
+export function parseFeedback(event: Event): FeedbackRequest {
   const request: unknown = JSON.parse(event.detail);
   if (
+    event.source !== "issue-tracker" ||
+    event.type !== "issue.feedback" ||
     !request ||
     typeof request !== "object" ||
     !("itemId" in request) ||
@@ -43,7 +40,7 @@ export async function discussFeedback(
     typeof request.commit !== "string" ||
     !/^[a-f0-9]{40,64}$/.test(request.commit) ||
     !("kind" in request) ||
-    request.kind !== "discuss" ||
+    (request.kind !== "discuss" && request.kind !== "revise") ||
     !("text" in request) ||
     typeof request.text !== "string" ||
     !request.text.trim() ||
@@ -53,6 +50,19 @@ export async function discussFeedback(
     event.subject !== request.itemId
   )
     throw new Error("反馈内容或工作项编号不匹配。");
+  return { itemId: request.itemId, commit: request.commit, kind: request.kind, text: request.text, id: event.id };
+}
+
+// A feedback event is a new claimed turn; it never inherits a terminal's settled capability.
+export async function discussFeedback(
+  event: Event,
+  stateDir: string,
+  tempDir: string,
+  configPath: string,
+  adapter: string,
+): Promise<string> {
+  const request = parseFeedback(event);
+  if (request.kind !== "discuss") throw new Error("反馈内容或工作项编号不匹配。");
   const { itemId, commit, text } = request;
   const digest = createHash("sha256").update(itemId).digest("hex");
   const eventKey = createHash("sha256")
