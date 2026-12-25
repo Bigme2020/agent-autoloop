@@ -297,19 +297,16 @@ test('release controls are inert until clicked and submit the displayed identity
     el, fetch: async (url, options) => { calls.push([url, JSON.parse(options.body)]); return { ok: true, json: async () => ({}) }; }, refresh: async () => {},
   });
   const order = { id: 'T-1', commit, status: '已本地提交' };
-  const section = render(order, (_, label) => { const details = el('details'); details.append(el('summary', label)); return details; });
-  const details = section.children.find(node => node.tag === 'details');
-  assert.equal(details.open, undefined);
+  const section = render(order, { canPublish: true });
   assert.equal(calls.length, 0);
-  details.open = true;
-  assert.equal(calls.length, 0);
-  details.children.find(node => node.tag === 'button').handlers.click();
-  await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(calls[0][1], { kind: 'push', itemId: 'T-1', commit });
-  const next = render(order, () => el('details'));
-  next.children.find(node => node.tag === 'button').handlers.click();
-  await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(calls[1][1], { kind: 'release', itemId: 'T-1', commit });
+  assert.equal(section.children.some(node => node.textContent === '提交分支'), false);
+  const publish = section.children.find(node => node.tag === 'button');
+  assert.equal(publish.textContent, '发布测试环境');
+  const pending = publish.handlers.click();
+  assert.equal(publish.disabled, true);
+  await publish.handlers.click();
+  await pending;
+  assert.deepEqual(calls.map(call => call[1]), [{ kind: 'release', itemId: 'T-1', commit }]);
 });
 
 test('detail keeps the player connected through polling and renders text as data', async () => {
@@ -320,12 +317,13 @@ test('detail keeps the player connected through polling and renders text as data
     replaceChildren(...nodes) { this.children = nodes; },
     querySelectorAll() { return []; },
     querySelector(selector) { return this.children.find(node => '.' + node.className === selector); },
+    getBoundingClientRect: () => ({ left: 0 }), scrollBy() {}, removeAttribute() {},
     addEventListener() {}, setAttribute() {}, remove() {}, before() {}, after() {},
   });
   const dialogImage = { removeAttribute() {} };
   const dialog = { open: false, querySelector: () => dialogImage };
   const render = runInNewContext(source + '\nrenderOrder', {
-    el, get: id => id === 'evidence-dialog' ? dialog : el(id), badge: el, timestamp: el, timelineEntry: el,
+    el, get: id => id === 'evidence-dialog' ? dialog : el(id), badge: el, timestamp: el, runState: () => '已完成',
     fetch: async path => ({ ok: path === base + encodeURIComponent(note), text: async () => content }),
   });
   const body = el('div');
@@ -345,8 +343,8 @@ test('detail keeps the player connected through polling and renders text as data
   assert.equal(find('pre').textContent, content);
   assert.equal(find('img').alt, '截图.png');
   assert.ok(flatten(body).some(node => node.tag === 'textarea'));
-  assert.ok(flatten(body).some(node => node.tag === 'button' && node.textContent === '继续讨论'));
-  assert.ok(flatten(body).some(node => node.tag === 'button' && node.textContent === '要求修改'));
+  assert.ok(flatten(body).some(node => node.tag === 'button' && node.textContent === '提交反馈'));
+  assert.ok(flatten(body).some(node => node.tag === 'input' && node.type === 'checkbox' && !node.checked));
   body.replaceChildren = () => assert.fail('the player would be detached');
   render(body, structuredClone(order));
   assert.equal(find('video'), video);

@@ -16,8 +16,8 @@ test('finished item, feedback, polling, item switch and successive evidence stay
     querySelectorAll(selector) { const nodes = this.children.flatMap(node => [node, ...node.querySelectorAll(selector)]); if (selector === 'details[open]') return nodes.filter(node => node.tag === 'details' && node.open); if (selector === '.card-answer') return nodes.filter(node => node.className === 'card-answer'); return []; }
     querySelector(selector) { return this.children.flatMap(node => [node, ...node.descendants()]).find(node => selector === 'img' ? node.tag === 'img' : node.className.split(' ').includes(selector.slice(1))); }
     descendants() { return this.children.flatMap(node => [node, ...node.descendants()]); }
-    setAttribute() {} addEventListener(name, handler) { this.handlers[name] = handler; }
-    focus() { active = this; } showModal() { this.open = true; } close() { this.open = false; } removeAttribute(name) { delete this[name]; }
+    setAttribute() {} removeAttribute(name) { delete this[name]; } scrollBy() {} getBoundingClientRect() { return { left: 0 }; } addEventListener(name, handler) { this.handlers[name] = handler; }
+    focus() { active = this; } showModal() { this.open = true; } close() { this.open = false; }
   }
   const el = (...args) => new Node(...args);
   const nodes = Object.fromEntries(['reader', 'detail-id', 'detail-title', 'evidence-dialog', 'evidence-title'].map(id => [id, el('div')]));
@@ -42,7 +42,7 @@ test('finished item, feedback, polling, item switch and successive evidence stay
   text.value += '继续输入'; text.handlers.input();
   assert.equal(text.value, '第一轮继续输入');
   assert.ok(find('p', '正在部署'));
-  const form = find('form'); await form.handlers.submit({ preventDefault() {}, submitter: find('button', '继续讨论') });
+  const form = find('form'); await form.handlers.submit({ preventDefault() {} });
   assert.equal(requests[0][1].commit, a);
   render(body, make('T-1', a, image, '处理中', { status: 'failed', stage: 'deploy', reason: 'fixture failure' }));
   assert.ok(find('p', '部署失败：fixture failure'));
@@ -56,8 +56,9 @@ test('finished item, feedback, polling, item switch and successive evidence stay
   assert.equal(nodes['evidence-dialog'].open, false); assert.equal(nodes['evidence-dialog'].querySelector('img').src, undefined);
   assert.ok(find('video')); assert.equal(find('img'), undefined);
   render(body, make('T-1', c, []));
-  assert.ok(find('p', '本次提交还没有产品证据'));
+  assert.ok(find('p', '暂无产品证据'));
   const again = find('textarea'); again.value = '第二轮'; again.handlers.input();
-  await find('form').handlers.submit({ preventDefault() {}, submitter: find('button', '要求修改') });
+  const modify = find('input'); modify.checked = true; modify.handlers.change();
+  await find('form').handlers.submit({ preventDefault() {} });
   assert.equal(requests[1][1].commit, c); assert.equal(requests[1][1].kind, 'revise');
 });

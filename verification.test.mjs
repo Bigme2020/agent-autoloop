@@ -38,6 +38,10 @@ function render(card, runs, overrides = {}) {
       },
       addEventListener() {},
       setAttribute() {},
+      removeAttribute() {},
+      scrollBy() {},
+      getBoundingClientRect: () => ({ left: 0 }),
+      querySelector: () => null,
       querySelectorAll: () => [],
     };
     nodes.push(node);

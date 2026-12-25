@@ -150,13 +150,13 @@ function renderProductEvidence(order, existing) {
   section.dataset.commit = order.commit;
   const files = order.productEvidence ?? [];
   if (!files.length) {
-    section.replaceChildren(el("h2", "产品证据"), el("p", "本次提交还没有产品证据。", "muted"));
+    section.replaceChildren(el("h4", "产品证据"), el("p", "暂无产品证据", "commit-empty"));
     return section;
   }
   let grid = section.querySelector(".evidence-grid");
   if (!grid) {
     grid = el("div", null, "evidence-grid");
-    section.replaceChildren(el("h2", "产品证据"), grid);
+    section.replaceChildren(el("h4", "产品证据"), grid);
   }
   const previous = new Map([...grid.children].map(node => [node.dataset.file, node]));
   for (const file of files) {
@@ -171,50 +171,75 @@ function renderProductEvidence(order, existing) {
   return section;
 }
 
-function renderOperation(order, disclosure) {
-  const section = el("section", null, "order-next");
-  section.append(el("h2", "测试环境"));
+const releaseStages = { push: "推送", build: "打包", deploy: "部署" };
+
+function renderOperation(order, { canPublish, releases = [] }) {
+  const section = el("section", null, "commit-section commit-release");
+  section.append(el("h4", "测试发布"));
   const operation = order.operation;
-  const status = el("p", null, "muted");
+  const status = el("p", null, "release-status");
   status.setAttribute("role", "status");
-  const labels = { push: "推送", build: "打包", deploy: "部署" };
-  if (operation?.stages?.length) section.append(el("p", operation.stages.map(stage => labels[stage]).join(" → "), "muted"));
-  if (operation?.status === "running") status.textContent = `正在${labels[operation.stage]} · ${order.commit}`;
-  else if (operation?.status === "failed") status.textContent = `${labels[operation.stage] || "操作"}失败：${operation.reason}`;
-  else if (["pushed", "already-pushed"].includes(operation?.status)) status.textContent = "分支已提交";
-  else if (operation?.status === "released") {
-    status.textContent = `发布成功 · ${operation.project} · 版本 ${operation.buildNo}`;
-    const link = el("a", "打开试用入口");
-    link.href = operation.url;
-    status.append(link);
+  const stage = releaseStages[operation?.stage];
+  if (operation?.status === "running") status.textContent = `正在${stage || "发布"}…`;
+  if (operation?.status === "failed") status.textContent = `${stage || "发布"}失败：${operation.reason || "未记录具体原因。"}`;
+  if (operation?.status === "unknown") status.textContent = "结果待核实 · 请先核对测试环境的部署结果。";
+  if (status.textContent) status.setAttribute("data-state", operation.status);
+  if (operation?.status === "running") {
+    const steps = el("ol", null, "release-steps");
+    for (const [key, label] of Object.entries(releaseStages)) {
+      const step = el("li", label);
+      if (key === operation.stage) step.setAttribute("aria-current", "step");
+      steps.append(step);
+    }
+    section.append(steps);
   }
-  const start = (kind) => {
-    if (operation?.status === "running") return;
-    release.disabled = true;
-    push.disabled = true;
-    status.textContent = "正在提交操作…";
-    fetch('/api/operations', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ kind, itemId: order.id, commit: order.commit }) })
-      .then(async response => { const result = await response.json(); if (!response.ok) throw new Error(result.message); await refresh(); return refresh(); })
-      .catch(error => { status.textContent = error.message || "操作提交失败"; release.disabled = false; push.disabled = false; });
-  };
-  const release = el("button", "一键发布到测试环境", "primary");
-  release.type = "button";
-  release.disabled = operation?.status === "running";
-  release.addEventListener("click", () => start("release"));
-  const more = disclosure("branch-operation", "更多选项");
-  const push = el("button", "提交分支");
-  push.type = "button";
-  push.disabled = release.disabled;
-  push.addEventListener("click", () => start("push"));
-  more.append(push);
-  if (order.status === "已本地提交") section.append(release, more);
+  const published = releases.length ? releases : operation?.status === "released" ? [operation] : [];
+  for (const result of published) {
+    const row = el("div", null, "release-success");
+    row.append(el("strong", `已发布到测试环境 ${result.buildNo}`));
+    if (result.url) {
+      const link = el("a", "打开试用入口");
+      link.href = result.url;
+      row.append(link);
+    }
+    section.append(row);
+  }
   section.append(status);
+  if (canPublish) {
+    const release = el("button", operation?.status === "failed" ? "重试发布" : "发布测试环境", "primary");
+    release.type = "button";
+    release.disabled = ["running", "unknown"].includes(operation?.status);
+    release.addEventListener("click", async () => {
+      if (release.disabled) return;
+      release.disabled = true;
+      status.setAttribute("data-state", "running");
+      status.textContent = "正在提交发布请求…";
+      try {
+        const response = await fetch("/api/operations", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ kind: "release", itemId: order.id, commit: order.commit }),
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.message);
+        await refresh();
+        await refresh();
+        if (release.isConnected) status.textContent = "发布请求已接收，等待进度更新。";
+      } catch (error) {
+        status.setAttribute("data-state", "failed");
+        status.textContent = error.message || "操作提交失败";
+        release.disabled = false;
+      }
+    });
+    section.append(release);
+  }
+  if (!canPublish && !published.length && !status.textContent)
+    status.textContent = "暂无测试发布记录";
   return section;
 }
 
 function feedbackForm(order) {
-  const section = el("section", null, "order-next feedback-section");
-  section.append(el("h2", "继续讨论"));
+  const section = el("section", null, "feedback-section");
+  section.append(el("h4", "写反馈"));
   const form = el("form", null, "card-text feedback-form");
   const label = el("label", "问题或修改意见");
   label.htmlFor = "feedback-text";
@@ -227,33 +252,59 @@ function feedbackForm(order) {
   let draft = {};
   try { draft = JSON.parse(sessionStorage.getItem(key) || "{}"); } catch {}
   text.value = typeof draft.text === "string" ? draft.text : "";
+  text.rows = 3;
+  text.placeholder = "写下你想问的问题，或希望修改的地方";
+  const modify = el("input");
+  modify.type = "checkbox";
+  modify.checked = draft.kind === "revise";
+  const choice = el("label", null, "feedback-choice");
+  choice.append(modify, el("span", "要求修改"));
+  const selectedKind = () => modify.checked ? "revise" : "discuss";
   const save = () => { try { sessionStorage.setItem(key, JSON.stringify(draft)); } catch {} };
-  text.addEventListener("input", () => { draft = { text: text.value, commit: draft.commit || order.commit }; save(); });
+  const remember = () => {
+    const kind = selectedKind();
+    if (!text.value && kind === "discuss" && !awaitingConfirmation) { draft = {}; save(); return; }
+    if (draft.text !== text.value || draft.kind !== kind) delete draft.id;
+    draft = { ...draft, text: text.value, commit: draft.commit || order.commit, kind };
+    save();
+  };
+  text.addEventListener("input", remember);
+  modify.addEventListener("change", remember);
   const status = el("p", typeof draft.message === "string" ? draft.message : "", "answer-feedback");
   status.setAttribute("role", "status");
-  if (draft.text && draft.commit && draft.commit !== order.commit) {
-    status.textContent = `这段反馈原本针对提交 ${draft.commit}。请核对当前提交后再关联。`;
-    const rebind = el("button", "改为针对当前提交");
+  const submit = el("button", "提交反馈", "primary");
+  submit.type = "submit";
+  let awaitingConfirmation = Boolean(draft.commit && draft.commit !== order.commit && (draft.text || draft.kind === "revise"));
+  submit.disabled = awaitingConfirmation;
+  let confirmation;
+  if (awaitingConfirmation) {
+    confirmation = el("div", null, "feedback-confirmation");
+    const ids = el("p");
+    ids.append("原提交 ", el("code", draft.commit), el("br"), "当前提交 ", el("code", order.commit));
+    const rebind = el("button", "确认关联当前提交");
     rebind.type = "button";
-    rebind.addEventListener("click", () => { draft = { text: text.value, commit: order.commit }; save(); status.textContent = "反馈已关联当前提交。"; rebind.remove(); });
-    form.append(rebind);
+    rebind.addEventListener("click", () => {
+      draft = { text: text.value, commit: order.commit, kind: selectedKind() };
+      awaitingConfirmation = submit.disabled = false;
+      save();
+      status.textContent = "草稿已关联当前提交。";
+      confirmation.hidden = true;
+      submit.focus();
+    });
+    confirmation.append(el("strong", "提交已更新，草稿已保留"),
+      el("p", "请先核对当前提交的内容，再确认是否将草稿关联到当前提交。"), ids, rebind);
   }
-  const discuss = el("button", "继续讨论", "primary");
-  const revise = el("button", "要求修改");
-  for (const [button, kind] of [[discuss, "discuss"], [revise, "revise"]]) {
-    button.type = "submit";
-    button.value = kind;
-  }
+  let sending = false;
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
+    if (sending || awaitingConfirmation) return;
     if (!text.value.trim()) { text.focus(); status.textContent = "请先填写反馈内容。"; return; }
-    if (draft.commit && draft.commit !== order.commit) { status.textContent = "请先确认这段反馈要关联当前提交。"; return; }
-    const kind = event.submitter?.value || "discuss";
+    const kind = selectedKind();
     if (!draft.id || draft.commit !== order.commit || draft.kind !== kind || draft.text !== text.value)
       draft = { id: crypto.randomUUID(), commit: order.commit, kind, text: text.value };
     const submitted = { id: draft.id, itemId: order.id, commit: draft.commit, kind: draft.kind, text: draft.text };
     save();
-    discuss.disabled = revise.disabled = true;
+    sending = submit.disabled = true;
     status.textContent = "正在提交…";
     try {
       const response = await fetch("/api/feedback", { method: "POST", headers: { "Content-Type": "application/json" },
@@ -263,18 +314,300 @@ function feedbackForm(order) {
       let stored;
       try { stored = JSON.parse(sessionStorage.getItem(key) || '{}'); } catch { stored = draft; }
       if (stored.id === submitted.id && stored.text === submitted.text && stored.commit === submitted.commit && stored.kind === submitted.kind) {
-        if (response.ok) { text.value = ""; draft = {}; }
+        if (response.ok) { text.value = ""; modify.checked = false; draft = {}; }
         if (result.code === "unrouted") delete draft.id;
         draft.message = status.textContent;
         save();
       }
       if (response.ok && typeof refresh === "function") await refresh();
     } catch { status.textContent = "暂时无法确认反馈结果，请保留内容并重试。"; }
-    finally { discuss.disabled = revise.disabled = false; }
+    finally { sending = submit.disabled = false; }
   });
-  form.append(label, text, discuss, revise, status);
+  form.append(label, text, choice);
+  if (confirmation) form.append(confirmation);
+  form.append(submit, status);
   section.append(form);
   return section;
+}
+
+function renderOrderIdentity(id) {
+  const row = el("div", null, "order-identity");
+  const copy = el("button", "复制编号");
+  copy.type = "button";
+  const status = el("span", "", "history-visually-hidden");
+  status.setAttribute("role", "status");
+  copy.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(id);
+      status.textContent = "已复制工单编号";
+      copy.textContent = "已复制";
+      setTimeout(() => { copy.textContent = "复制编号"; status.textContent = ""; }, 1600);
+    } catch {
+      status.textContent = "复制失败，请手动选择并复制编号";
+      copy.textContent = "请手动复制";
+    }
+  });
+  row.append(el("span", "工单编号"), el("code", id), copy, status);
+  return row;
+}
+
+const fullCommit = /^[0-9a-f]{40,64}$/;
+
+// The projection may supply ordered, version-owned records. Keep the existing read model usable until it does.
+function detailHistory(order) {
+  if (order.history) return order.history;
+  const records = [...order.runs].reverse().map(run => ({ kind: "run", run }));
+  if (!fullCommit.test(order.commit)) return records;
+  const index = records.findLastIndex(({ run }) =>
+    run.state === "done" && run.summary?.startsWith(`检查通过，本地提交 ${order.commit}；`));
+  const entry = { kind: "commit", commit: order.commit, productEvidence: order.productEvidence, operation: order.operation };
+  if (index < 0) records.push(entry);
+  else {
+    const run = records[index].run;
+    Object.assign(entry, { runId: run.id, at: run.finishedAt ?? run.createdAt,
+      summary: run.summary.split("；").slice(1).join("；") });
+    if (run.feedback?.length || order.cards.some(card => card.runId === run.id)) records.splice(index + 1, 0, entry);
+    else records[index] = entry;
+  }
+  return records;
+}
+
+const sessionKinds = {
+  started: "启动", completed: "本轮处理完毕", exited: "退出", failed: "执行失败",
+  interrupted: "中断", "waiting-confirmation": "等待确认", paused: "暂停",
+};
+const feedbackLabel = kind => kind === "revise" ? "要求修改" : "提问";
+
+function renderRunRecord(run, cards, { hasVerification, disclosure }) {
+  const fragment = el("div", null, "run-record");
+  const interrupted = run.state === "cancelled" || run.steps?.some(step => step.kind === "interrupted");
+  const failed = run.state === "failed" || !!run.error || run.steps?.some(step => step.kind === "failed");
+  const problem = failed || interrupted || !!run.reason;
+  const state = interrupted ? "已中断" : failed ? "执行失败" : runState(run);
+  const header = el("div", null, "history-card-meta");
+  header.append(el("span", "执行记录"), badge(state, problem ? "blocked" : ""));
+  fragment.append(header, el("h3", `第 ${run.id} 轮`), timestamp(run.finishedAt ?? run.createdAt));
+  const verification = hasVerification && developmentBlocker(run.summary);
+  const summary = hasVerification
+    ? verification ? `本轮摘要：${verification}` : cards[0]?.title
+    : cards[0]?.title || run.summary;
+  if (summary) fragment.append(el("p", summary, "run-summary"));
+  if (problem) {
+    const note = el("div", null, "run-problem");
+    note.append(el("p", `原因：${run.reason || (!hasVerification && run.error) || "未记录具体原因。"}`),
+      el("p", `下一步：${run.nextStep || (cards.some(card => card.state === "open") ? "查看待处理卡片。" : "核对原会话或查看后续记录。")}`));
+    fragment.append(note);
+  }
+  const detail = disclosure(`run-${run.id}`, "查看本轮详情");
+  if (verification) detail.append(el("p", `本轮摘要：${verification}`));
+  for (const feedback of run.feedback ?? []) detail.append(el("p", `${feedbackLabel(feedback.kind)} · ${feedback.text}`));
+  for (const step of run.steps ?? [])
+    detail.append(el("p", `${time(step.at)} · ${step.stage === "development" ? "开发" : "需求对齐"}会话${sessionKinds[step.kind] ?? step.kind}`));
+  for (const card of cards) {
+    const answer = card.answer ?? card.options?.[card.choice];
+    detail.append(el("p", `卡片 #${card.id} · ${card.title}\n${productView(card)?.full ?? (card.text ?? "").split("打开会话：")[0]}`));
+    if (answer) detail.append(el("p", `已回答 · ${answer}`));
+    if (card.state === "closed") detail.append(el("p", "卡片已关闭"));
+  }
+  if (detail.children.length > 1) fragment.append(detail);
+  return fragment;
+}
+
+function renderCommitFeedback(entries) {
+  const section = el("section", null, "commit-section commit-feedback");
+  section.append(el("h4", "反馈记录"));
+  if (!entries?.length) section.append(el("p", "暂无反馈", "commit-empty"));
+  for (const entry of entries ?? []) {
+    const item = el("div", null, "commit-feedback-item");
+    const meta = el("div", null, "history-card-meta");
+    meta.append(badge(feedbackLabel(entry.kind)));
+    if (entry.at) meta.append(timestamp(entry.at));
+    item.append(meta, el("p", entry.text));
+    if (entry.reply) item.append(el("p", `回复：${entry.reply}`, "commit-reply"));
+    section.append(item);
+  }
+  return section;
+}
+
+function createCommitCard(card) {
+  const header = el("div", null, "commit-header");
+  const actions = el("div", null, "commit-actions");
+  const feedback = el("div", null, "commit-feedback-block");
+  const evidence = el("section", null, "product-evidence");
+  card.append(header, evidence, actions, feedback);
+  let infoKey, operationKey, feedbackKey, editor;
+  const release = el("div");
+  const records = el("div");
+  feedback.append(records);
+  actions.append(release);
+  return (order, entry) => {
+    const current = entry.commit === order.commit;
+    const canPublish = current && order.status === "已本地提交" && entry.canPublish !== false;
+    const canFeedback = current && !["已停止", "本轮已停止"].includes(order.status) && entry.canFeedback !== false;
+    const version = { id: order.id, ...entry };
+    card.dataset.currentCommit = String(current);
+    const nextInfo = JSON.stringify([current, entry.runId, entry.at, entry.summary]);
+    if (infoKey !== nextInfo) {
+      const meta = el("div", null, "history-card-meta");
+      meta.append(el("span", entry.runId ? `提交记录 · 第 ${entry.runId} 轮` : "提交记录"),
+        badge(current ? "当前提交" : "历史提交", current ? "good" : ""));
+      header.replaceChildren(meta, el("h3", `提交 ${entry.commit.slice(0, 8)}`), el("code", entry.commit));
+      if (entry.at) header.append(timestamp(entry.at));
+      if (entry.summary) header.append(el("p", entry.summary, "run-summary"));
+      infoKey = nextInfo;
+    }
+    renderProductEvidence(version, evidence);
+    const nextOperation = JSON.stringify([canPublish, entry.operation, entry.releases]);
+    if (operationKey !== nextOperation) {
+      release.replaceChildren(renderOperation(version, { canPublish, releases: entry.releases }));
+      operationKey = nextOperation;
+    }
+    const nextFeedback = JSON.stringify(entry.feedback ?? []);
+    if (feedbackKey !== nextFeedback) {
+      records.replaceChildren(renderCommitFeedback(entry.feedback));
+      feedbackKey = nextFeedback;
+    }
+    if (!canFeedback && editor) { editor.remove(); editor = undefined; }
+    if (canFeedback && !editor) { editor = feedbackForm(version); feedback.append(editor); }
+  };
+}
+
+const historyViews = new WeakMap();
+
+function createOrderHistory() {
+  const section = el("section", null, "order-history");
+  section.setAttribute("aria-labelledby", "history-title");
+  section.setAttribute("aria-roledescription", "时间线");
+  const head = el("div", null, "history-head");
+  const title = el("h2", "工单记录");
+  title.id = "history-title";
+  const controls = el("div", null, "history-controls");
+  const previous = el("button", "← 上一条");
+  const next = el("button", "下一条 →");
+  const count = el("span", "", "history-count");
+  for (const button of [previous, next]) { button.type = "button"; button.setAttribute("aria-controls", "history-track"); }
+  controls.append(previous, count, next);
+  head.append(title, controls);
+  const track = el("ol", null, "history-track");
+  track.id = "history-track";
+  track.tabIndex = 0;
+  track.setAttribute("role", "list");
+  track.setAttribute("aria-label", "按时间排列的记录，使用左右方向键浏览");
+  const markers = el("nav", null, "history-markers");
+  markers.setAttribute("aria-label", "跳到工单记录");
+  const status = el("p", "", "history-visually-hidden");
+  status.setAttribute("role", "status");
+  section.append(head, track, markers, status);
+  const views = new Map();
+  let cards = [], selected = 0, announced = 0, timer, frame;
+  const offset = node => node.getBoundingClientRect().left - track.getBoundingClientRect().left;
+  const position = () => cards.reduce((best, card, i) =>
+    Math.abs(offset(card)) < Math.abs(offset(cards[best])) ? i : best, 0);
+  function reflect(index) {
+    selected = index;
+    previous.setAttribute("aria-disabled", String(index <= 0));
+    next.setAttribute("aria-disabled", String(index >= cards.length - 1));
+    count.textContent = cards.length ? `${index + 1} / ${cards.length}` : "";
+    for (const [i, marker] of [...markers.children].entries())
+      if (i === index) marker.setAttribute("aria-current", "true");
+      else marker.removeAttribute("aria-current");
+  }
+  function jump(index) {
+    if (!cards[index]) return;
+    track.scrollBy({ left: offset(cards[index]), behavior: "instant" });
+    reflect(index);
+  }
+  previous.addEventListener("click", () => jump(position() - 1));
+  next.addEventListener("click", () => jump(position() + 1));
+  track.addEventListener("keydown", event => {
+    if (event.target !== track || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    const index = position();
+    const target = { ArrowLeft: index - 1, ArrowRight: index + 1, Home: 0, End: cards.length - 1 }[event.key];
+    if (target === undefined) return;
+    event.preventDefault();
+    jump(target);
+  });
+  function settle() {
+    if (!cards.length) return;
+    const index = position();
+    reflect(index);
+    if (announced === index) return;
+    announced = index;
+    status.textContent = `第 ${index + 1} 条，共 ${cards.length} 条。${cards[index].dataset.label}`;
+  }
+  const nativeScrollEnd = "onscrollend" in track;
+  track.addEventListener("scroll", () => {
+    if (frame === undefined) frame = requestAnimationFrame(() => {
+      frame = undefined;
+      if (cards.length) reflect(position());
+    });
+    if (!nativeScrollEnd) { clearTimeout(timer); timer = setTimeout(settle, 130); }
+  }, { passive: true });
+  if (nativeScrollEnd) track.addEventListener("scrollend", settle);
+
+  function update(order, { verificationRuns, disclosure, sameCommit }) {
+    const entries = detailHistory(order);
+    const previousCard = cards[selected];
+    const nextCards = [];
+    const used = new Set();
+    for (const [index, entry] of entries.entries()) {
+      const commit = entry.kind === "commit";
+      const key = commit ? `commit-${entry.commit}` : `run-${entry.run.id}`;
+      if (used.has(key)) continue;
+      used.add(key);
+      let view = views.get(key);
+      if (!view) {
+        const node = el("li", null, `history-card ${commit ? "history-commit" : "history-run"}`);
+        node.setAttribute("aria-roledescription", "记录");
+        view = { node, update: commit ? createCommitCard(node) : null };
+        views.set(key, view);
+      }
+      const { node } = view;
+      const label = commit ? `提交 ${entry.commit.slice(0, 8)}${entry.commit === order.commit ? "，当前提交" : ""}` : `第 ${entry.run.id} 轮`;
+      node.dataset.label = label;
+      node.setAttribute("aria-label", `第 ${index + 1} 条，共 ${entries.length} 条：${label}`);
+      if (commit) view.update(order, entry);
+      else {
+        const run = entry.run;
+        const runCards = order.cards.filter(card => card.runId === run.id);
+        const hasVerification = verificationRuns.has(run.id);
+        const turnKey = JSON.stringify([run, runCards, hasVerification]);
+        if (view.turnKey !== turnKey) {
+          node.replaceChildren(renderRunRecord(run, runCards, { hasVerification, disclosure }));
+          view.turnKey = turnKey;
+        }
+      }
+      nextCards.push(node);
+    }
+    for (const [key, view] of views) if (!used.has(key)) { view.node.remove(); views.delete(key); }
+    const structureChanged = cards.length !== nextCards.length || cards.some((card, i) => card !== nextCards[i]);
+    if (structureChanged) {
+      for (const [i, card] of nextCards.entries()) {
+        const occupant = track.children[i];
+        if (!occupant) track.append(card);
+        else if (occupant !== card) track.insertBefore(card, occupant);
+      }
+      cards = nextCards;
+    }
+    if (structureChanged || !sameCommit) {
+      markers.replaceChildren(...cards.map((card, i) => {
+        const marker = el("button", String(i + 1));
+        marker.type = "button";
+        marker.setAttribute("aria-label", `第 ${i + 1} 条，${card.dataset.label}`);
+        marker.addEventListener("click", () => jump(i));
+        return marker;
+      }));
+      controls.hidden = markers.hidden = cards.length < 2;
+      const current = cards.findIndex(card => card.dataset.currentCommit === "true");
+      const preserved = sameCommit && previousCard ? cards.indexOf(previousCard) : -1;
+      const target = preserved >= 0 ? preserved : current >= 0 ? current : cards.length - 1;
+      announced = target;
+      jump(target);
+    }
+  }
+  const view = { section, update };
+  historyViews.set(section, view);
+  return view;
 }
 
 function renderOrder(content, order) {
@@ -322,7 +655,7 @@ function renderOrder(content, order) {
       blocked ? "blocked" : "current",
     ),
   );
-  const nodes = [el("h1", order.title), timestamp(latestRun.finishedAt ?? latestRun.createdAt)];
+  const nodes = [el("h1", order.title), renderOrderIdentity(order.id), timestamp(latestRun.finishedAt ?? latestRun.createdAt)];
   if (order.scope && !order.open.some(productView))
     nodes.push(el("p", order.scope, "order-scope"));
   const steps = el("ol", null, "order-steps");
@@ -371,20 +704,10 @@ function renderOrder(content, order) {
     note.setAttribute("role", "status");
     nodes.push(note);
   }
-  if (order.commit)
-    nodes.push(el("p", `本地提交 ${order.commit}`, "order-scope"));
-  let retained;
-  if (/^[0-9a-f]{40}$/.test(order.commit)) {
-    const existing = same && content.querySelector(".product-evidence");
-    if (existing && existing.dataset.commit === order.commit) retained = existing;
-    nodes.push(renderProductEvidence(order, retained));
-    if (order.status === "已本地提交" || order.operation) nodes.push(renderOperation(order, disclosure));
-  }
-  let retainedFeedback;
-  if (order.commit && !["已停止", "本轮已停止"].includes(order.status)) {
-    retainedFeedback = sameCommit && content.querySelector(".feedback-section");
-    nodes.push(retainedFeedback || feedbackForm(order));
-  }
+  const priorHistory = same && content.querySelector(".order-history");
+  const history = priorHistory ? historyViews.get(priorHistory) : createOrderHistory();
+  nodes.push(history.section);
+
   for (const card of order.open) {
     const retry = card.retry;
     const run = order.runs.find((r) => r.id === card.runId);
@@ -438,6 +761,13 @@ function renderOrder(content, order) {
     }
     block.append(panel ?? answerPanel(card));
     nodes.push(block);
+    const command = card.text?.split("打开会话：")[1];
+    if (command || card.kind === "ask") {
+      const tools = disclosure(`tools-${card.id}`, `卡片 #${card.id} 的会话与管理`);
+      if (command) tools.append(el("p", "在本机终端核对并执行以下命令。"), el("pre", command));
+      if (card.kind === "ask") tools.append(cancelButton({ card }));
+      nodes.push(tools);
+    }
   }
   for (const run of order.active) {
     const section = el("section", null, "order-next");
@@ -467,117 +797,13 @@ function renderOrder(content, order) {
         "order-scope",
       ),
     );
-  const history = el("section", null, "order-history");
-  history.append(el("h2", "工单记录"));
-  const list = el("ol", null, "timeline");
-  const kinds = {
-    started: "启动",
-    completed: "本轮处理完毕",
-    exited: "退出",
-    failed: "执行失败",
-    interrupted: "中断",
-    "waiting-confirmation": "等待确认",
-    paused: "暂停",
-  };
-  for (const run of order.runs) {
-    const events = [];
-    const cards = order.cards.filter((c) => c.runId === run.id);
-    const hasVerification = verificationRuns.has(run.id);
-    for (const c of cards) {
-      const answer = c.answer ?? c.options?.[c.choice];
-      if (answer) events.push([`已回答 · ${answer}`, c.decidedAt]);
-      if (c.state === "closed") events.push(["卡片已关闭", c.closedAt]);
-      events.push([c.title, c.createdAt]);
-    }
-    for (const feedback of run.feedback ?? [])
-      events.push([`${feedback.kind === "revise" ? "要求修改" : "继续讨论"} · ${feedback.text}`, run.createdAt]);
-    if (run.feedback?.length && (run.summary || run.error))
-      events.push([run.error || run.summary, run.finishedAt ?? run.createdAt]);
-    if (!events.length)
-      events.push([
-        run.error || run.summary || runState(run),
-        run.finishedAt ?? run.createdAt,
-      ]);
-    const answer = events.find(([text]) => text.startsWith("讨论回复：")) ?? events[0];
-    const item = timelineEntry(`第 ${run.id} 轮 · ${answer[0]}`, answer[1]);
-    if (run.reason && answer[0] !== run.reason)
-      item.append(el("p", run.reason, "muted"));
-    const detail = disclosure(`run-${run.id}`, "查看本轮详情");
-    for (const feedback of run.feedback ?? [])
-      detail.append(el("p", `${feedback.kind === "revise" ? "要求修改" : "继续讨论"} · ${feedback.text}`));
-    if (run.feedback?.length && (run.summary || run.error)) detail.append(el("p", run.error || run.summary));
-    const summary = hasVerification && developmentBlocker(run.summary);
-    if (summary) detail.append(el("p", `本轮摘要：${summary}`));
-    for (const e of run.steps ?? [])
-      detail.append(
-        el(
-          "p",
-          `${time(e.at)} · ${e.stage === "development" ? "开发" : "需求对齐"}会话${kinds[e.kind] ?? e.kind}`,
-        ),
-      );
-    for (const c of cards)
-      detail.append(
-        el(
-          "p",
-          `卡片 #${c.id} · ${c.title}\n${productView(c)?.full ?? (c.text ?? "").split("打开会话：")[0]}`,
-        ),
-      );
-    if (run.reason) detail.append(el("p", run.reason));
-    const log = disclosure(`log-${run.id}`, "查看执行日志");
-    const body = el("div");
-    log.append(body);
-    log.addEventListener("toggle", () => {
-      if (log.open && !body.childElementCount)
-        renderRunLog(body, run, hasVerification);
-    });
-    detail.append(log);
-    item.append(detail);
-    list.append(item);
-  }
-  history.append(list);
-  nodes.push(history);
-  const technical = disclosure("technical", "工单与会话信息");
-  const identity = el("div", null, "order-identity");
-  const copy = el("button", "复制编号");
-  copy.onclick = async () => {
-    try {
-      await navigator.clipboard.writeText(order.id);
-      copy.textContent = "已复制";
-      setTimeout(() => { copy.textContent = "复制编号"; }, 1500);
-    } catch {
-      copy.textContent = "请手动复制";
-    }
-  };
-  identity.append(el("span", "工单编号"), el("code", order.id), copy);
-  technical.append(identity);
-  const command = order.open
-    .map((c) => c.text?.split("打开会话：")[1])
-    .find(Boolean);
-  if (command)
-    technical.append(
-      el("p", "需要查看原会话时，在本机终端核对并执行以下命令。"),
-      el("pre", command),
-    );
-  for (const card of order.open)
-    if (card.kind === "ask") {
-      const row = el("div", null, "card-management");
-      row.append(el("p", `卡片 #${card.id} · ${card.title}`), cancelButton({ card }));
-      technical.append(row);
-    }
-  nodes.push(technical);
-  const anchors = [retained, retainedFeedback].filter(Boolean);
-  if (anchors.length) {
-    // Leave evidence and the feedback form connected to preserve playback and focus.
-    for (const node of [...content.children]) if (!anchors.includes(node)) node.remove();
-    let previous = 0;
-    for (const anchor of anchors) {
-      const index = nodes.indexOf(anchor);
-      anchor.before(...nodes.slice(previous, index));
-      previous = index + 1;
-    }
-    anchors.at(-1).after(...nodes.slice(previous));
-  } else {
-    content.replaceChildren(...nodes);
-  }
+  if (priorHistory) {
+    // Keep the track and unchanged cards connected during automatic refreshes.
+    for (const node of [...content.children]) if (node !== priorHistory) node.remove();
+    const at = nodes.indexOf(priorHistory);
+    priorHistory.before(...nodes.slice(0, at));
+    priorHistory.after(...nodes.slice(at + 1));
+  } else content.replaceChildren(...nodes);
+  history.update(order, { verificationRuns, disclosure, sameCommit });
   reader.scrollTop = scroll;
 }
