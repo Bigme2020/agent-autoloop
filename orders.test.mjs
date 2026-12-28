@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
+import { deliveredRuns, receiverFixture } from "./test-delivery-fixture.mjs";
 test("terminal preflight distinguishes missing authentication without exposing raw output", () => {
   assert.equal(terminalWarning(null), "");
   const warning = terminalWarning({
@@ -85,22 +86,22 @@ test("new turn takes over after answer, delivery needs explicit evidence", () =>
   s.runs[0].state = "done";
   assert.equal(buildOrders(s, rows)[0].status, "待核实");
   s.runs[0].summary = "检查通过，本地提交 " + "a".repeat(40) + "；已验收";
-  assert.equal(buildOrders(s, rows)[0].status, "已本地提交");
+  assert.equal(buildOrders(s, rows, deliveredRuns(s.runs))[0].status, "已本地提交");
 });
 test("feedback retains the latest genuine delivery through later turns and stops", () => {
   const first = { ...run(1, "a"), summary: `检查通过，本地提交 ${"a".repeat(40)}；完成` };
   const feedback = { ...run(2, "a", "claimed"), summary: "讨论中" };
   const s = { runs: [feedback, first], cards: [], recentCards: [] };
-  let order = buildOrders(s, [])[0];
+  let order = buildOrders(s, [], deliveredRuns([first]))[0];
   assert.equal(order.commit, "a".repeat(40));
   assert.equal(order.status, "处理中");
   feedback.state = "done";
   feedback.summary = "讨论回复：保持原样";
-  order = buildOrders(s, [])[0];
+  order = buildOrders(s, [], deliveredRuns([first]))[0];
   assert.equal(order.commit, "a".repeat(40));
   assert.equal(order.status, "已本地提交");
   feedback.summary = "工作项已停止，不能继续";
-  order = buildOrders(s, [])[0];
+  order = buildOrders(s, [], deliveredRuns([first]))[0];
   assert.equal(order.commit, "a".repeat(40));
   assert.equal(order.status, "已停止");
 });
@@ -131,6 +132,8 @@ test("real event links and receiver status bind replies to the original version"
   await writeFile(join(dir, `${key}.status.json`), JSON.stringify({ ...first, requestHash: createHash('sha256').update(JSON.stringify(first)).digest('hex'), text: '旧问题的回复', summary: '讨论回复：旧问题的回复' }));
   const delivery = (id, commit) => ({ ...run(id, 'a'), summary: `检查通过，本地提交 ${commit}；完成` });
   const state = { runs: [{ ...run(3, 'a'), summary: '讨论回复：不能猜测归属' }, delivery(2, b), delivery(1, a)], cards: [], recentCards: [] };
+  const install = await receiverFixture(home, linked);
+  await install(state.runs);
   const get = async path => path === '/v1/runs/3/why' ? [{ seq: 10, changes: [event(20, first), event(21, second), event(22, foreign), { table: 'run_events', key: '3:20', row: { run_id: 3, event_id: 20 } }, { table: 'run_events', key: '3:21', row: { run_id: 3, event_id: 21 } }, { table: 'run_events', key: '3:22', row: { run_id: 3, event_id: 22 } }] }, { seq: 11, changes: [{ table: 'run_events', key: '3:22', row: null }] }] : [];
   const [order] = await orderReader(home)(state, get);
   assert.deepEqual(order.history.find(x => x.commit === a).feedback.map(x => [x.text, x.reply]), [['旧问题', '旧问题的回复']]);
@@ -151,7 +154,8 @@ test("history groups verified deliveries by full commit and leaves unowned mater
     { itemId: "a", commit: a, kind: "discuss", text: "旧版本" },
     { itemId: "a", commit: unknown, kind: "discuss", text: "无法归属" },
   ] };
-  const [order] = buildOrders({ runs: [discussion, delivery(4, b), delivery(3, a), delivery(2, b), delivery(1, a)], cards: [], recentCards: [] }, []);
+  const runs = [discussion, delivery(4, b), delivery(3, a), delivery(2, b), delivery(1, a)];
+  const [order] = buildOrders({ runs, cards: [], recentCards: [] }, [], deliveredRuns(runs));
   assert.equal(order.commit, b);
   assert.deepEqual(order.history.filter(x => x.kind === "commit").map(x => x.commit), [a, b]);
   assert.deepEqual(order.history.find(x => x.commit === a).feedback.map(x => x.text), ["旧版本"]);
@@ -165,7 +169,7 @@ test("history follows displayed timestamps when runs overlap", () => {
     { ...run(2, "a", "queued"), createdAt: "2025-01-01T10:03:00Z" },
     { ...run(1, "a"), createdAt: "2025-01-01T10:00:00Z", finishedAt: "2025-01-01T10:05:00Z", summary: `检查通过，本地提交 ${"a".repeat(40)}；完成` },
   ], cards: [], recentCards: [] };
-  assert.deepEqual(buildOrders(s, [])[0].history.map(entry => entry.kind), ["run", "commit"]);
+  assert.deepEqual(buildOrders(s, [], deliveredRuns(s.runs))[0].history.map(entry => entry.kind), ["run", "commit"]);
 });
 
 test("incomplete hashes cannot replace a verified delivery", () => {
@@ -173,7 +177,7 @@ test("incomplete hashes cannot replace a verified delivery", () => {
     { ...run(2, "a"), summary: `检查通过，本地提交 ${"b".repeat(41)}；完成` },
     { ...run(1, "a"), summary: `检查通过，本地提交 ${"a".repeat(40)}；完成` },
   ], cards: [], recentCards: [] };
-  const [order] = buildOrders(s, []);
+  const [order] = buildOrders(s, [], deliveredRuns(s.runs));
   assert.equal(order.commit, "a".repeat(40));
   assert.equal(order.history.filter(entry => entry.kind === "commit").length, 1);
 });

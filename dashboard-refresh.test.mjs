@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { runInNewContext } from 'node:vm';
 import { buildOrders } from './orders.mjs';
+import { deliveredRuns } from './test-delivery-fixture.mjs';
 
 test('finished item, feedback, polling, item switch and successive evidence stay in sync', async () => {
   let active;
@@ -89,7 +90,8 @@ test('finished item, feedback, polling, item switch and successive evidence stay
     { itemId: 'REAL-42', commit: b, kind: 'revise', text: '当前版本反馈' },
     { itemId: 'REAL-42', commit: c, kind: 'discuss', text: '未知版本资料' },
   ] };
-  const [real] = buildOrders({ runs: [discussion, delivery(3, b), delivery(2, a), delivery(1, a)], cards: [], recentCards: [] }, []);
+  const runs = [discussion, delivery(3, b), delivery(2, a), delivery(1, a)];
+  const [real] = buildOrders({ runs, cards: [], recentCards: [] }, [], deliveredRuns(runs));
   render(body, real);
   await find('button', '复制编号').handlers.click();
   assert.equal(copied, 'REAL-42');
