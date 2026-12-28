@@ -37,6 +37,7 @@ function render(card, runs, overrides = {}) {
         this.children = items;
       },
       addEventListener(name, callback) { this[name] = callback; },
+      showModal() { this.open = true; },
       focus() {}, after() {},
       setAttribute() {},
       removeAttribute() {},

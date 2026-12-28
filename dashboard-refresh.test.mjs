@@ -1,4 +1,4 @@
-// Verify the detail view keeps current evidence, operations, and feedback aligned across refreshes.
+// Prevent stale detail views after refresh and reversed reading order in the record track.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
@@ -13,6 +13,11 @@ test('finished item, feedback, polling, item switch and successive evidence stay
     append(...nodes) { for (const node of nodes) { node.remove(); node.parent = this; this.children.push(node); } }
     remove() { if (this.parent) { if (this === active || this.descendants().includes(active)) active = undefined; this.parent.children.splice(this.parent.children.indexOf(this), 1); this.parent = null; } }
     replaceChildren(...nodes) { for (const node of [...this.children]) node.remove(); this.append(...nodes); }
+    insertBefore(node, reference) {
+      node.remove();
+      node.parent = this;
+      this.children.splice(this.children.indexOf(reference), 0, node);
+    }
     before(...nodes) { let i = this.parent.children.indexOf(this); for (const node of nodes) { node.remove(); node.parent = this.parent; this.parent.children.splice(i++, 0, node); } }
     after(...nodes) { let i = this.parent.children.indexOf(this) + 1; for (const node of nodes) { node.remove(); node.parent = this.parent; this.parent.children.splice(i++, 0, node); } }
     querySelectorAll(selector) { const nodes = this.children.flatMap(node => [node, ...node.querySelectorAll(selector)]); if (selector === 'details[open]') return nodes.filter(node => node.tag === 'details' && node.open); if (selector === '.card-answer') return nodes.filter(node => node.className === 'card-answer'); return []; }
@@ -28,7 +33,8 @@ test('finished item, feedback, polling, item switch and successive evidence stay
     get offsetWidth() { return 100; }
     get clientWidth() { return 200; }
     addEventListener(name, handler) { this.handlers[name] = handler; }
-    focus() { active = this; } showModal() { this.open = true; } close() { this.open = false; }
+    focus() { active = this; } showModal() { this.open = true; }
+    close() { this.open = false; this.handlers.close?.(); }
   }
   const el = (...args) => new Node(...args);
   const nodes = Object.fromEntries(['reader', 'detail-id', 'detail-title', 'evidence-dialog', 'evidence-title'].map(id => [id, el('div')]));
@@ -50,9 +56,15 @@ test('finished item, feedback, polling, item switch and successive evidence stay
   const find = (tag, text) => pane.descendants().find(node => node.tag === tag && (!text || node.textContent.includes(text)));
   const openCommit = commit => body.descendants().find(node => node.className === 'history-record' &&
     node.descendants().some(child => child.tag === 'code' && child.textContent === commit.slice(0, 8))).handlers.click();
-  render(body, make('T-1', a, image));
+  render(body, { ...make('T-1', a, image), history: [{
+    kind: 'commit', commit: a, summary: '\n  补齐配送地址。\n完整检查记录。',
+  }] });
   assert.equal(find('textarea'), undefined);
+  const drawer = () => pane.querySelector('.record-drawer');
   openCommit(a);
+  assert.equal(drawer().tag, 'dialog');
+  assert.equal(drawer().open, true);
+  assert.match(drawer().querySelector('.record-summary-preview').textContent, /^补齐配送地址。/);
   const text = find('textarea'); text.value = '第一轮'; text.handlers.input(); text.focus();
   const running = { status: 'running', stage: 'deploy', stages: ['push', 'build', 'deploy'] };
   render(body, make('T-1', a, image, '处理中', running));
@@ -67,7 +79,7 @@ test('finished item, feedback, polling, item switch and successive evidence stay
   pane.querySelector('.evidence-zoom').handlers.click();
   assert.equal(nodes['evidence-dialog'].open, true);
   render(body, make('T-2', a, image));
-  assert.equal(find('aside'), undefined);
+  assert.equal(drawer(), undefined);
   assert.equal(nodes['evidence-dialog'].open, false); assert.equal(nodes['evidence-dialog'].querySelector('img').src, undefined);
   render(body, make('T-1', a, image));
   openCommit(a);
@@ -98,13 +110,30 @@ test('finished item, feedback, polling, item switch and successive evidence stay
   assert.equal(body.descendants().filter(node => node.className === 'history-card' && node.dataset.currentCommit === 'true').length, 1);
   assert.equal(body.descendants().filter(node => node.className === 'history-card').length, 4);
   const track = body.querySelector('.history-track');
-  const currentCard = body.descendants().find(node => node.className === 'history-card' && node.dataset.currentCommit === 'true');
-  assert.ok(currentCard.getBoundingClientRect().right <= track.getBoundingClientRect().right);
+  assert.deepEqual(track.children.map(node => node.dataset.label), [
+    '第 4 轮', '提交 bbbbbbbb，当前提交', '提交 aaaaaaaa', '第 1 轮',
+  ]);
+  const currentCard = track.children[1];
+  assert.equal(track.children[0].getBoundingClientRect().left, track.getBoundingClientRect().left);
+  const press = key => track.handlers.keydown({ key, target: track, preventDefault() {} });
+  press('ArrowRight');
+  assert.equal(track.scrollLeft, 120);
+  press('ArrowLeft');
+  assert.equal(track.scrollLeft, 0);
   track.scrollLeft = 50;
   const partiallyVisible = body.descendants().find(node => node.className === 'history-card');
   partiallyVisible.children[0].handlers.click();
   assert.equal(track.scrollLeft, 50, 'opening a partially visible record keeps the track in place');
-  pane.descendants().find(node => node.className === 'record-close').handlers.click();
+  const panel = drawer();
+  let finishExit;
+  panel.getAnimations = () => [{ finished: new Promise(resolve => { finishExit = resolve; }) }];
+  panel.handlers.click({ target: panel, clientX: 1, clientY: 1 });
+  assert.equal(panel.open, false, 'clicking the backdrop in the fallback closes the drawer');
+  assert.equal(drawer(), panel, 'the drawer stays mounted while its exit transition runs');
+  finishExit();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(drawer(), undefined, 'the closed drawer is removed after its exit');
+  assert.equal(active, partiallyVisible.children[0], 'dismissal restores focus to the record');
   assert.equal(track.scrollLeft, 50, 'closing the record keeps the track in place');
   openCommit(a);
   assert.ok(find('p', '历史提交'));

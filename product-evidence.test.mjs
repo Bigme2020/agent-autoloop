@@ -559,6 +559,7 @@ test('detail keeps the player connected through polling and renders text as data
     querySelectorAll() { return []; },
     querySelector(selector) { return this.children.find(node => '.' + node.className === selector); },
     getBoundingClientRect: () => ({ left: 0 }), scrollBy() {}, removeAttribute() {},
+    showModal() { this.open = true; },
     addEventListener(name, callback) { this[name] = callback; }, setAttribute() {}, remove() {}, before() {}, after() {}, focus() {},
   });
   let drawer;

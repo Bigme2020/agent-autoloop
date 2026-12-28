@@ -25,6 +25,10 @@
   --radius-control: .5rem;
   --radius-card: .75rem;
   --radius-frame: 1.25rem;
+  --motion-curve: cubic-bezier(.32, .45, .25, 1);
+  --motion-fast: 140ms;
+  --motion-layout: 280ms;
+  --motion-overlay: 360ms;
   font: 100%/1.55 system-ui, 'PingFang SC', sans-serif;
   background: var(--bg);
   color: var(--ink);
@@ -65,6 +69,45 @@ p, dd, summary, h2, h3, .list-item { overflow-wrap: anywhere; }
   border-radius: var(--radius-card);
   box-shadow: 0 12px 40px #0008;
   font-size: .9rem;
+  transform-origin: top right;
+}
+:is(dialog, #stats) {
+  opacity: 0;
+  transform: var(--overlay-offset, none);
+  pointer-events: none;
+  transition-property: opacity, transform, overlay, display;
+  transition-duration: var(--motion-overlay);
+  transition-timing-function: var(--motion-curve);
+  transition-behavior: allow-discrete;
+}
+:is(dialog[open], #stats:popover-open) {
+  opacity: 1;
+  transform: none;
+  pointer-events: auto;
+  @starting-style {
+    opacity: 0;
+    transform: var(--overlay-offset, none);
+  }
+}
+dialog::backdrop {
+  background: transparent;
+  pointer-events: none;
+  transition-property: background-color, overlay, display;
+  transition-duration: var(--motion-overlay);
+  transition-timing-function: var(--motion-curve);
+  transition-behavior: allow-discrete;
+}
+dialog[open]::backdrop {
+  background: var(--scrim, transparent);
+  pointer-events: auto;
+  @starting-style { background: transparent; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  dialog { --overlay-offset: translateY(.5rem) scale(.975); }
+  #stats { --overlay-offset: translateY(-.25rem) scale(.975); }
+}
+@media (prefers-reduced-motion: reduce) {
+  :root { --motion-overlay: 120ms; }
 }
 #metrics { margin-block: .75rem; border-bottom: 1px solid var(--line); padding-bottom: .5rem; }
 .metric { display: flex; align-items: baseline; justify-content: space-between; gap: .75rem; padding-block: .25rem; }
@@ -101,10 +144,10 @@ body { overflow: clip; }
 .collapsed #splitter { display: none; }
 .resizing { user-select: none; cursor: col-resize; }
 @media (prefers-reduced-motion: no-preference) {
-  .workspace.animating { transition: grid-template-columns 210ms cubic-bezier(.2,.7,.2,1); }
-  .animating .queue { transition: visibility 210ms, opacity 150ms; }
+  .workspace.animating { transition: grid-template-columns var(--motion-layout) var(--motion-curve); }
+  .animating .queue { transition: visibility var(--motion-layout) var(--motion-curve), opacity var(--motion-layout) var(--motion-curve); }
   .animating.collapsed .queue { opacity: 0; }
-  .detail-body { transition: padding-inline 200ms ease; }
+  .detail-body { transition: padding-inline var(--motion-layout) var(--motion-curve); }
   .resizing .detail-body { transition: none; }
 }
 .queue, .detail, .item-list { min-inline-size: 0; min-block-size: 0; display: flex; flex-direction: column; }
@@ -180,7 +223,8 @@ button.cancel-work:not(:disabled):hover { background: #492327; border-color: #a0
 button.confirm-cancel { background: #c3343f; color: white; font-weight: 600; }
 button.confirm-cancel:not(:disabled):hover { background: #d23944; }
 #cancel-dialog { inline-size: min(28rem, calc(100% - 2rem)); padding: 1.5rem; background: #1c1c1c; color: var(--ink); border: 1px solid #414141; border-radius: var(--radius-frame); box-shadow: 0 16px 64px #0009; overscroll-behavior: contain; }
-#cancel-dialog::backdrop { background: rgb(0 0 0 / 62%); backdrop-filter: blur(4px); overflow: hidden; overscroll-behavior: contain; }
+#cancel-dialog { --scrim: rgb(0 0 0 / 62%); }
+#cancel-dialog::backdrop { overflow: hidden; overscroll-behavior: contain; }
 #cancel-dialog h2 { font-size: 1.15rem; }
 #cancel-description { margin-block-start: .75rem; color: #ccc; white-space: pre-line; font-size: .925rem; }
 #cancel-dialog form { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: .5rem; margin-block-start: 1.25rem; }
@@ -208,12 +252,18 @@ details > :last-child:not(summary) { margin-block-end: 1rem; }
 details > :nth-child(2) { margin-block-start: 1rem; }
 details::details-content { interpolate-size: allow-keywords; overflow: clip; contain: layout; }
 details:not([open])::details-content { block-size: 0; opacity: 0; }
+summary::after, button, summary, details, .card-choice {
+  transition: background-color var(--motion-fast) var(--motion-curve), border-color var(--motion-fast) var(--motion-curve), color var(--motion-fast) var(--motion-curve);
+}
 @media (prefers-reduced-motion: no-preference) {
-  details::details-content { transition: block-size 220ms cubic-bezier(.2,.7,.25,1), opacity 180ms, content-visibility 220ms allow-discrete; }
-  summary::after, button, summary, details { transition: transform 200ms, background-color 160ms, border-color 160ms, color 160ms; }
-  button:not(:disabled):active { transform: translateY(1px); }
-  #cancel-dialog[open] { animation: appear 180ms ease-out; }
-  @keyframes appear { from { opacity: 0; transform: translateY(6px) scale(.985); } }
+  details::details-content {
+    transition: block-size var(--motion-layout) var(--motion-curve), opacity var(--motion-layout) var(--motion-curve), content-visibility var(--motion-layout) var(--motion-curve);
+    transition-behavior: allow-discrete;
+  }
+  summary::after, button {
+    transition-property: transform, background-color, border-color, color;
+  }
+  button:not(:disabled):active { transform: scale(.98); transition-duration: 80ms; }
 }
 .original-options { margin-block-start: .75rem; }
 .original-options ol { margin-block: 0; padding-inline-start: 1.75rem; color: var(--muted); font-size: .875rem; overflow-wrap: anywhere; }

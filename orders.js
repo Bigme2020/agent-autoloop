@@ -90,18 +90,19 @@ async function loadEvidenceText(node, url) {
 
 function evidenceFigure(order, file) {
   const url = `/api/product-evidence/${encodeURIComponent(order.id)}/${order.commit}/${encodeURIComponent(file.name)}`;
-  const figure = el("figure", null, `evidence-${file.kind}`);
-  const caption = el("figcaption", file.name);
-  figure.append(caption);
   if (file.kind === "text") {
+    const details = el("details", null, "evidence-text record-disclosure");
     const text = el("pre", "正在读取…");
     text.tabIndex = 0;
     text.setAttribute("role", "region");
     text.setAttribute("aria-label", file.name);
-    figure.append(text);
+    details.append(el("summary", file.name), text);
     loadEvidenceText(text, url);
-    return figure;
+    return details;
   }
+  const figure = el("figure", null, `evidence-${file.kind}`);
+  const caption = el("figcaption", file.name);
+  figure.append(caption);
   const video = file.kind === "video";
   const media = el(video ? "video" : "img");
   media.width = 480;
@@ -153,21 +154,24 @@ function renderProductEvidence(order, existing) {
   section.dataset.commit = order.commit;
   const files = order.productEvidence ?? [];
   if (!files.length) {
-    section.replaceChildren(el("h4", "产品证据"), el("p", "暂无产品证据", "commit-empty"));
+    section.replaceChildren(el("h3", "产品证据"), el("p", "暂无产品证据", "commit-empty"));
     return section;
   }
   let grid = section.querySelector(".evidence-grid");
-  if (!grid) {
+  let notes = section.querySelector(".evidence-notes");
+  if (!grid || !notes) {
     grid = el("div", null, "evidence-grid");
-    section.replaceChildren(el("h4", "产品证据"), grid);
+    notes = el("div", null, "evidence-notes");
+    section.replaceChildren(el("h3", "产品证据"), grid, notes);
   }
-  const previous = new Map([...grid.children].map(node => [node.dataset.file, node]));
+  const previous = new Map([...grid.children, ...notes.children].map(node => [node.dataset.file, node]));
   for (const file of files) {
     const key = JSON.stringify([file.name, file.modified]);
     if (!previous.delete(key)) {
       const figure = evidenceFigure(order, file);
       figure.dataset.file = key;
-      grid.append(figure);
+      const group = file.kind === "text" ? notes : grid;
+      group.append(figure);
     }
   }
   for (const obsolete of previous.values()) obsolete.remove();
@@ -192,7 +196,7 @@ async function requestRelease({ id, commit }) {
 
 function renderOperation(order, { canPublish, releases = [] }) {
   const section = el("section", null, "commit-section commit-release");
-  section.append(el("h4", "测试发布"));
+  section.append(el("h3", "测试发布"));
   const operation = order.operation;
   const status = el("p", null, "release-status");
   status.setAttribute("role", "status");
@@ -257,7 +261,7 @@ function renderOperation(order, { canPublish, releases = [] }) {
 
 function feedbackForm(order) {
   const section = el("section", null, "feedback-section");
-  section.append(el("h4", "写反馈"));
+  section.append(el("h3", "写反馈"));
   const form = el("form", null, "card-text feedback-form");
   const label = el("label", "问题或修改意见");
   label.htmlFor = "feedback-text";
@@ -403,6 +407,23 @@ function recordState(run) {
   return runState(run);
 }
 
+function recordSummary(text) {
+  const section = el("section", null, "record-summary");
+  section.append(el("h3", "本轮摘要"));
+  const characters = Array.from(text);
+  if (characters.length <= 120 && !text.includes("\n")) {
+    section.append(el("p", text, "run-summary"));
+    return section;
+  }
+  const start = Array.from(text.trimStart().split("\n")[0]).slice(0, 120).join("").trimEnd();
+  const end = start.lastIndexOf("。");
+  const preview = end >= 30 ? start.slice(0, end + 1) : start;
+  const details = el("details", null, "record-disclosure");
+  details.append(el("summary", "完整摘要"), el("p", text, "run-summary"));
+  section.append(el("p", preview, "run-summary record-summary-preview"), details);
+  return section;
+}
+
 function renderRunRecord(run, cards, { hasVerification, disclosure }) {
   const fragment = el("div", null, "run-record");
   const state = recordState(run);
@@ -411,10 +432,8 @@ function renderRunRecord(run, cards, { hasVerification, disclosure }) {
   header.append(badge(state, problem ? "blocked" : ""), timestamp(run.finishedAt ?? run.createdAt));
   fragment.append(header);
   const verification = hasVerification && developmentBlocker(run.summary);
-  const summary = hasVerification
-    ? verification ? `本轮摘要：${verification}` : cards[0]?.title
-    : run.summary || cards[0]?.title;
-  if (summary) fragment.append(el("p", summary, "run-summary"));
+  const summary = hasVerification ? verification || cards[0]?.title : run.summary || cards[0]?.title;
+  if (summary) fragment.append(recordSummary(summary));
   if (problem) {
     const note = el("div", null, "run-problem");
     note.append(el("p", `原因：${run.reason || (!hasVerification && run.error) || "未记录具体原因。"}`),
@@ -441,7 +460,7 @@ function renderRunRecord(run, cards, { hasVerification, disclosure }) {
 
 function renderCommitFeedback(entries) {
   const section = el("section", null, "commit-section commit-feedback");
-  section.append(el("h4", "反馈记录"));
+  section.append(el("h3", "反馈记录"));
   if (!entries?.length) section.append(el("p", "暂无反馈", "commit-empty"));
   for (const entry of entries ?? []) {
     const item = el("div", null, "commit-feedback-item");
@@ -460,7 +479,10 @@ function createCommitDetail(card) {
   const actions = el("div", null, "commit-actions");
   const feedback = el("div", null, "commit-feedback-block");
   const evidence = el("section", null, "product-evidence");
-  card.append(header, evidence, actions, feedback);
+  const metadata = el("details", null, "commit-metadata record-disclosure");
+  const hash = el("code");
+  metadata.append(el("summary", "完整提交号"), hash);
+  card.append(header, evidence, actions, feedback, metadata);
   let infoKey, operationKey, feedbackKey, editor;
   const release = el("div");
   const records = el("div");
@@ -473,12 +495,13 @@ function createCommitDetail(card) {
     const version = { id: order.id, ...entry };
     const nextInfo = JSON.stringify([entry.runId, entry.at, entry.summary]);
     if (infoKey !== nextInfo) {
-      header.replaceChildren(el("code", entry.commit));
+      header.replaceChildren();
+      hash.textContent = entry.commit;
       const meta = el("div", null, "history-card-meta");
       if (entry.runId) meta.append(el("span", `第 ${entry.runId} 轮`));
       if (entry.at) meta.append(timestamp(entry.at));
       if (meta.children.length) header.append(meta);
-      if (entry.summary) header.append(el("p", entry.summary, "run-summary"));
+      if (entry.summary) header.append(recordSummary(entry.summary));
       infoKey = nextInfo;
     }
     renderProductEvidence(version, evidence);
@@ -498,14 +521,16 @@ function createCommitDetail(card) {
 }
 
 function createRecordDrawer() {
-  const drawer = el("aside", null, "record-drawer");
+  const drawer = el("dialog", null, "record-drawer");
   drawer.id = "record-drawer";
-  drawer.hidden = true;
+  drawer.setAttribute("closedby", "any");
   drawer.setAttribute("aria-labelledby", "record-drawer-title");
   const head = el("header", null, "record-drawer-head");
   const label = el("p", "工单记录", "record-drawer-label");
   const title = el("h2");
   title.id = "record-drawer-title";
+  title.tabIndex = -1;
+  title.setAttribute("autofocus", "");
   const headings = el("div");
   headings.append(label, title);
   const close = el("button", "关闭", "record-close");
@@ -514,7 +539,7 @@ function createRecordDrawer() {
   head.append(headings, close);
   const body = el("div", null, "record-drawer-body");
   drawer.append(head, body);
-  let reader, active, renderCommit, turnKey, savedScroll;
+  let reader, active, renderCommit, turnKey, savedScroll, pendingExit;
 
   function update(view, order) {
     if (view !== active) return;
@@ -535,16 +560,26 @@ function createRecordDrawer() {
     if (!active) return;
     const { button } = active;
     active = null;
-    reader.ownerDocument?.removeEventListener("keydown", onKey);
     closeEvidenceDialog();
+    if (drawer.open) drawer.close();
     button.setAttribute("aria-expanded", "false");
-    drawer.remove();
-    drawer.hidden = true;
-    body.replaceChildren();
     if (restoreFocus) {
       reader.scrollTop = savedScroll;
       button.focus({ preventScroll: true });
     }
+    const transitions = restoreFocus ? drawer.getAnimations?.() ?? [] : [];
+    const remove = () => {
+      pendingExit = undefined;
+      drawer.remove();
+      body.replaceChildren();
+    };
+    if (transitions.length) {
+      const exit = Promise.allSettled(transitions.map(transition => transition.finished));
+      pendingExit = exit;
+      exit.then(() => {
+        if (pendingExit === exit) remove();
+      });
+    } else remove();
   }
 
   function open(view, order) {
@@ -553,26 +588,30 @@ function createRecordDrawer() {
       active.button.setAttribute("aria-expanded", "false");
       closeEvidenceDialog();
     } else savedScroll = reader.scrollTop;
+    const exiting = pendingExit !== undefined;
+    pendingExit = undefined;
     active = view;
     view.button.setAttribute("aria-expanded", "true");
     body.replaceChildren();
     turnKey = undefined;
     if (view.entry.kind === "commit") renderCommit = createCommitDetail(body);
     update(view, order);
-    if (drawer.hidden) {
-      drawer.hidden = false;
-      reader.after(drawer);
-      reader.ownerDocument?.addEventListener("keydown", onKey);
+    if (!drawer.open) {
+      if (!exiting) reader.after(drawer);
+      drawer.showModal();
     }
     body.scrollTop = 0;
-    close.focus({ preventScroll: true });
   }
 
-  function onKey(event) {
-    if (event.key !== "Escape" || event.defaultPrevented || get("evidence-dialog").open) return;
-    event.preventDefault();
-    dismiss();
-  }
+  drawer.addEventListener("close", () => {
+    if (!drawer.open) dismiss();
+  });
+  if (!("closedBy" in drawer)) drawer.addEventListener("click", event => {
+    if (event.target !== drawer) return;
+    const { top, right, bottom, left } = drawer.getBoundingClientRect();
+    if (event.clientX < left || event.clientX > right || event.clientY < top || event.clientY > bottom)
+      dismiss();
+  });
   close.addEventListener("click", () => dismiss());
   return { open, update, dismiss, setReader: node => { reader = node; }, isActive: view => view === active };
 }
@@ -601,7 +640,7 @@ function createOrderHistory() {
   track.id = "history-track";
   track.tabIndex = 0;
   track.setAttribute("role", "list");
-  track.setAttribute("aria-label", "按时间排列的记录，使用左右方向键浏览");
+  track.setAttribute("aria-label", "从左到右由新到旧排列，使用左右方向键浏览");
   const status = el("p", "", "history-visually-hidden");
   status.setAttribute("role", "status");
   section.append(head, track, status);
@@ -653,7 +692,7 @@ function createOrderHistory() {
   function update(nextOrder, { verificationRuns, disclosure, sameCommit, reader }) {
     order = nextOrder;
     drawer.setReader(reader);
-    const entries = detailHistory(order);
+    const entries = detailHistory(order).reverse();
     const previousCard = cards[selected];
     const nextCards = [];
     const used = new Set();
@@ -728,13 +767,11 @@ function createOrderHistory() {
     }
     if (structureChanged || !sameCommit) {
       controls.hidden = cards.length < 2;
-      const current = cards.findIndex(card => card.dataset.currentCommit === "true");
       const preserved = sameCommit && previousCard ? cards.indexOf(previousCard) : -1;
-      const target = preserved >= 0 ? preserved : current >= 0 ? current : cards.length - 1;
-      if (target >= 0) {
+      if (cards.length) {
+        const target = Math.max(0, preserved);
         announced = target;
-        if (preserved >= 0 || offset(cards[target]) + cards[target].offsetWidth > track.clientWidth) jump(target);
-        else reflect(position());
+        jump(target);
       }
     }
   }
