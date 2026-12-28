@@ -6,6 +6,7 @@ import { evidenceRequest, productEvidence, serveEvidence } from './product-evide
 import { orderReader } from './orders.mjs';
 import { operationStore } from './operation.mjs';
 import { submitFeedback } from './feedback.mjs';
+import { desktopLogin } from './desktop-login.mjs';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 
 const port = Number(process.env.AUTOLOOP_DASHBOARD_PORT ?? 4321);
@@ -13,6 +14,7 @@ if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invali
 const address = `127.0.0.1:${port}`;
 const configPath = join(process.env.AGENT_AUTOLOOP_HOME ?? join(homedir(), '.agent-autoloop'), 'config.json');
 const home = dirname(configPath);
+const desktop = desktopLogin(home, port);
 const readOrders = orderReader(home);
 const { operationFor, releasesFor, startOperation } = operationStore(home);
 const assets = new Map([
@@ -58,8 +60,11 @@ createServer(async (request, response) => {
     let data = '';
     try { for await (const chunk of request) { data += chunk; if (data.length > 4096) return fail(413, '提交内容过长'); } }
     catch { return; }
-    if (!bootstrapAvailable || !equal(new URLSearchParams(data).get('secret'), launchSecret)) return fail(403, '启动密钥不正确或已使用');
-    bootstrapAvailable = false;
+    const input = new URLSearchParams(data);
+    if (!desktop.redeem(input.get('ticket'))) {
+      if (!bootstrapAvailable || !equal(input.get('secret'), launchSecret)) return fail(403, '登录凭据不正确或已使用');
+      bootstrapAvailable = false;
+    }
     return send(200, 'application/json', JSON.stringify({ token: session }));
   }
   const [, id, action] = cardAction.exec(path) ?? runAction.exec(path) ?? [];
@@ -202,4 +207,8 @@ createServer(async (request, response) => {
     if (error.code === 'ENOENT') return fail(503, '未找到本地中台配置');
     fail(503, writing ? '暂时无法确认提交结果，请刷新数据后再试' : '暂时无法读取中台数据');
   }
-}).listen(port, '127.0.0.1', () => console.log(`http://${address}/\n一次性启动密钥：${launchSecret}`));
+}).listen(port, '127.0.0.1', async () => {
+  try { await desktop.listen(); }
+  catch { console.error('桌面自动登录通道未启动'); }
+  console.log(`http://${address}/\n一次性启动密钥：${launchSecret}`);
+});

@@ -4,7 +4,8 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { spawn } from 'node:child_process';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, stat } from 'node:fs/promises';
+import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -24,4 +25,39 @@ test('launch secret creates one session and forged headers alone cannot write', 
   const token = (await response.json()).token; assert.equal(response.headers.get('set-cookie'), null);
   assert.equal((await login('test-launch-secret-12345678901234567890')).status, 403);
   assert.notEqual((await fetch(base + '/api/feedback', { method: 'POST', headers: { ...headers, 'x-dashboard-session': token }, body: '{}' })).status, 403);
+
+  const socketPath = join(home, `login-${port}.sock`);
+  const mode = (await stat(home)).mode & 0o777;
+  assert.equal(mode, 0o700);
+  const socket = await stat(socketPath);
+  assert.ok(socket.isSocket());
+  assert.equal(socket.mode & 0o777, 0o600);
+  const issue = () => new Promise((resolve, reject) => {
+    const req = request({ socketPath, path: '/', method: 'POST' }, res => {
+      let body = '';
+      res.setEncoding('utf8').on('data', chunk => { body += chunk; }).on('end', () => {
+        assert.equal(res.statusCode, 200);
+        resolve(JSON.parse(body).ticket);
+      });
+    });
+    req.on('error', reject).end();
+  });
+  const redeem = (ticket, origin = base) => fetch(base + '/api/session', {
+    method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', 'sec-fetch-site': 'same-origin', origin },
+    body: new URLSearchParams({ ticket }),
+  });
+  assert.equal((await fetch(base, { method: 'POST' })).status, 405);
+  assert.equal((await redeem('wrong')).status, 403);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const ticket = await issue();
+    assert.match(ticket, /^[a-f0-9]{64}$/);
+    assert.equal((await redeem(ticket, 'http://127.0.0.1:8000')).status, 403);
+    const accepted = await redeem(ticket);
+    assert.equal(accepted.status, 200);
+    const sessionCheck = await fetch(base + '/api/session', {
+      headers: { 'sec-fetch-site': 'same-origin', 'x-dashboard-session': (await accepted.json()).token },
+    });
+    assert.equal(sessionCheck.status, 200);
+    assert.equal((await redeem(ticket)).status, 403);
+  }
 });

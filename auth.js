@@ -3,20 +3,28 @@
   const originalFetch = window.fetch.bind(window);
   let token;
   try { token = sessionStorage.getItem('dashboard-session'); } catch { /* Storage can be disabled. */ }
+  const ticket = /^#desktop-login=([a-f0-9]{64})$/.exec(location.hash)?.[1];
+  if (ticket) history.replaceState(null, '', location.pathname + location.search);
+  const login = async credentials => {
+    const response = await originalFetch('/api/session', {
+      method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(credentials),
+    });
+    if (!response.ok) return false;
+    token = (await response.json()).token;
+    try { sessionStorage.setItem('dashboard-session', token); } catch { /* Keep this page authenticated. */ }
+    return true;
+  };
   const ready = (async () => {
+    if (ticket && await login({ ticket })) return;
     if (token) {
       const status = await originalFetch('/api/session', { headers: { 'X-Dashboard-Session': token } });
       if (status.ok) return;
       token = undefined;
     }
     while (!token) {
-      const secret = window.prompt('请输入启动终端中显示的一次性密钥：');
-      if (secret === null) return;
-      const response = await originalFetch('/api/session', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ secret }) });
-      if (response.ok) {
-        token = (await response.json()).token;
-        try { sessionStorage.setItem('dashboard-session', token); } catch { /* Keep this page authenticated. */ }
-      } else window.alert('密钥不正确或已使用。请检查终端；必要时重启工作台。');
+      const secret = window.prompt('请输入工作台启动日志里的一次性密钥：');
+      if (secret === null || await login({ secret })) return;
+      window.alert('密钥不正确或已使用。请打开桌面上的「事项工作台」重新登录。');
     }
   })();
   window.fetch = async (resource, options = {}) => {

@@ -9,9 +9,21 @@ cd /Users/shijunyu/work/code/agent-autoloop-dashboard
 node server.mjs
 ```
 
-打开 `http://127.0.0.1:4321/`，在提示框中输入启动终端显示的一次性密钥。当前浏览器标签页会保留本次工作台进程的登录状态，反馈和推送、发布无需每次重新输入密钥。密钥只能使用一次；更换标签页或清除登录状态后，重启工作台以获取新密钥。请勿把密钥分享给其他人。有端口冲突时可用 `AUTOLOOP_DASHBOARD_PORT=4322 node server.mjs`。终端内按 Ctrl+C 停止看板。
+桌面安装了「事项工作台」应用时，双击即可在默认浏览器自动登录。应用通过当前 macOS 用户的私有数据目录获取一次性登录凭据，凭据 30 秒内有效。手动启动服务时，也可打开 `http://127.0.0.1:4321/`，输入终端显示的一次性密钥。标签页会保留本次服务进程的登录状态。有端口冲突时可用 `AUTOLOOP_DASHBOARD_PORT=4322 node server.mjs`。终端内按 Ctrl+C 停止工作台。
 
 看板读取 `~/.agent-autoloop/config.json`。若中台使用另一个安装目录，启动时设置相同的 `AGENT_AUTOLOOP_HOME`。本人的密钥由本地服务读取。
+
+## 更新桌面事项工作台
+
+每次交付工作台改动，先将文件同步到本机工作台目录，再重启桌面「事项工作台」实际使用的服务。如果正有发布在执行，等它完成再重启。
+
+本机快捷方式使用 macOS 的 `local.agent-autoloop.hasaki-pilot.dashboard` 服务。用当前登录用户运行：
+
+```sh
+launchctl kickstart -k "gui/$(id -u)/local.agent-autoloop.hasaki-pilot.dashboard"
+```
+
+确认服务换了进程，再从桌面打开「事项工作台」，验证新版页面和自动登录。首次安装或改动启动器后，用 `bash install-desktop.sh <数据目录绝对路径> <端口> <应用绝对路径.app>` 构建，构建机需有 Swift 和 `rsvg-convert`。数据目录须由当前用户独占。
 
 每个 `AGENT_AUTOLOOP_HOME` 同时只运行一个工作台。按需推送或发布前，启动看板时还需设置 `DASHBOARD_OPERATION_EXECUTOR` 和 `DASHBOARD_OPERATION_CONFIG`，分别指向受信任的 `work-item-operation.ts` 模块和其私有 JSON 配置文件，均须使用绝对路径。配置文件须属于当前用户且不能允许其他用户读取或写入（例如权限 `600`）。运行该模块需要支持直接加载 TypeScript 的 Node.js 版本（例如 Node.js 24）。操作仅在点击按钮后启动；发布程序须在核实成功后返回字符串 `environment`、数字 `buildNo` 和试用链接 `url`，环境编号保留前导零。进度和结果按工单及完整提交号保存在中台数据目录的 `dashboard-operations` 中，刷新或重启后仍可回看；重启时未完成的操作显示「结果待核实」，需要先人工核对测试环境。发起前工作台会再次核对当前工单和提交，以服务端受理时的版本为准，执行程序还会核实实际 Git 提交。保存失败时显示「结果待核实」，请先人工核对。
 
