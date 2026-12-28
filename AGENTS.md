@@ -6,6 +6,7 @@
 
 - 用 `/to-spec` 等技能发布或读取规格、工单时，按[本地 Markdown 工单约定](docs/agents/issue-tracker.md)操作。
 - 用工程技能讨论领域术语或设计决策时，按[领域文档约定](docs/agents/domain.md)查阅术语表和相关 ADR。
+- 交付本机事项工作台的改动时，按[工作台 README 的重启步骤](../agent-autoloop-dashboard/README.md#更新桌面事项工作台)重启服务，并通过桌面「事项工作台」验证新版和自动登录。
 
 ## 原则
 
