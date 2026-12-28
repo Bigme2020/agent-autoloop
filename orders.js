@@ -176,6 +176,7 @@ function renderProductEvidence(order, existing) {
 
 const releaseStages = { push: "推送", build: "打包", deploy: "部署" };
 const releaseRequests = new Map();
+const acceptedReleases = new Map();
 
 async function requestRelease({ id, commit }) {
   const response = await fetch("/api/operations", {
@@ -184,6 +185,7 @@ async function requestRelease({ id, commit }) {
   });
   const result = await response.json();
   if (!response.ok) throw new Error(result.message);
+  acceptedReleases.set(JSON.stringify([id, commit]), { id, commit });
   await refresh();
   await refresh();
 }
@@ -495,7 +497,7 @@ function createCommitDetail(card) {
   };
 }
 
-function createRecordDrawer(reveal) {
+function createRecordDrawer() {
   const drawer = el("aside", null, "record-drawer");
   drawer.id = "record-drawer";
   drawer.hidden = true;
@@ -541,7 +543,7 @@ function createRecordDrawer(reveal) {
     body.replaceChildren();
     if (restoreFocus) {
       reader.scrollTop = savedScroll;
-      button.focus();
+      button.focus({ preventScroll: true });
     }
   }
 
@@ -562,7 +564,6 @@ function createRecordDrawer(reveal) {
       reader.after(drawer);
       reader.ownerDocument?.addEventListener("keydown", onKey);
     }
-    reveal(view.node);
     body.scrollTop = 0;
     close.focus({ preventScroll: true });
   }
@@ -605,12 +606,7 @@ function createOrderHistory() {
   status.setAttribute("role", "status");
   section.append(head, track, status);
   const views = new Map();
-  const drawer = createRecordDrawer(node => {
-    const card = node.getBoundingClientRect();
-    const viewport = track.getBoundingClientRect();
-    if (card.left < viewport.left) track.scrollBy({ left: card.left - viewport.left, behavior: "instant" });
-    else if (card.right > viewport.right) track.scrollBy({ left: card.right - viewport.right, behavior: "instant" });
-  });
+  const drawer = createRecordDrawer();
   let order, cards = [], selected = 0, announced = 0, timer, frame;
   const offset = node => node.getBoundingClientRect().left - track.getBoundingClientRect().left;
   const position = () => cards.reduce((best, card, i) =>

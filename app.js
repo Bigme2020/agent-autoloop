@@ -269,6 +269,7 @@ function refresh() {
   return refreshTask ??= loadState().finally(() => { refreshTask = undefined; });
 }
 async function loadState() {
+  const acceptedAtStart = new Map(acceptedReleases);
   const refreshButton = get('refresh');
   const wasFocused = document.activeElement === refreshButton;
   refreshButton.disabled = true;
@@ -278,6 +279,12 @@ async function loadState() {
     const state = await json('/api/state');
     if (!Array.isArray(state.orders)) throw new Error('工单读取失败，请刷新重试。');
     latest = state;
+    for (const [key, request] of acceptedAtStart) {
+      const order = state.orders.find(item => item.id === request.id);
+      const operation = (order?.commit === request.commit && order.operation) ||
+        order?.history?.find(entry => entry.kind === 'commit' && entry.commit === request.commit)?.operation;
+      if (operation && operation.status !== 'running' && acceptedReleases.get(key) === request) acceptedReleases.delete(key);
+    }
     staleCancels.clear();
     render();
     const updated = get('updated');
@@ -595,7 +602,7 @@ setInterval(() => {
 }, 30_000);
 setInterval(() => {
   const tracking = latest?.orders.some(order => order.id === selectedKey && (order.active.length || order.status === '等待接单'));
-  const operating = latest?.orders.some(order => order.id === selectedKey && (
+  const operating = acceptedReleases.size > 0 || latest?.orders.some(order => order.id === selectedKey && (
     order.operation?.status === 'running' || order.history?.some(entry => entry.kind === 'commit' && entry.operation?.status === 'running')
   ));
   if (!document.hidden && !document.querySelector('.card-answer:focus-within') && (operating || (tracking && !document.querySelector('#detail-body details[open]')))) refresh();

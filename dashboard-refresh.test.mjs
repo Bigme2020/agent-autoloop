@@ -100,6 +100,12 @@ test('finished item, feedback, polling, item switch and successive evidence stay
   const track = body.querySelector('.history-track');
   const currentCard = body.descendants().find(node => node.className === 'history-card' && node.dataset.currentCommit === 'true');
   assert.ok(currentCard.getBoundingClientRect().right <= track.getBoundingClientRect().right);
+  track.scrollLeft = 50;
+  const partiallyVisible = body.descendants().find(node => node.className === 'history-card');
+  partiallyVisible.children[0].handlers.click();
+  assert.equal(track.scrollLeft, 50, 'opening a partially visible record keeps the track in place');
+  pane.descendants().find(node => node.className === 'record-close').handlers.click();
+  assert.equal(track.scrollLeft, 50, 'closing the record keeps the track in place');
   openCommit(a);
   assert.ok(find('p', '历史提交'));
   assert.ok(find('p', '旧版本反馈'));
