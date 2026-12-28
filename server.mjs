@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { evidenceRequest, productEvidence, serveEvidence } from './product-evidence.mjs';
 import { orderReader } from './orders.mjs';
-import { operationFor, startOperation } from './operation.mjs';
+import { operationStore } from './operation.mjs';
 import { submitFeedback } from './feedback.mjs';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 
@@ -14,6 +14,7 @@ const address = `127.0.0.1:${port}`;
 const configPath = join(process.env.AGENT_AUTOLOOP_HOME ?? join(homedir(), '.agent-autoloop'), 'config.json');
 const home = dirname(configPath);
 const readOrders = orderReader(home);
+const { operationFor, releasesFor, startOperation } = operationStore(home);
 const assets = new Map([
   ['/orders.js', ['orders.js', 'text/javascript']],
   ['/auth.js', ['auth.js', 'text/javascript']],
@@ -105,7 +106,11 @@ createServer(async (request, response) => {
           };
           const state = await readHub('/v1/state');
           const orders = await readOrders(state, readHub, { includeLocal: false });
-          if (!orders.some(order => order.id === input.itemId && order.commit === input.commit && order.status === '已本地提交')) return fail(409, '工单或提交已变化，请刷新数据');
+          const order = orders.find(order => order.id === input.itemId && order.commit === input.commit && order.status === '已本地提交');
+          if (!order) return fail(409, '工单或提交已变化，请刷新数据');
+          const current = await readHub('/v1/state');
+          const latestOrders = await readOrders(current, readHub, { includeLocal: false });
+          if (!latestOrders.some(order => order.id === input.itemId && order.commit === input.commit && order.status === '已本地提交')) return fail(409, '工单或提交已变化，请刷新数据');
           startOperation(input);
         } catch (error) { return fail(400, error.message); }
         return send(202, 'application/json', JSON.stringify({ accepted: true }));
@@ -178,6 +183,7 @@ createServer(async (request, response) => {
             if (entry.kind === 'commit') {
               entry.productEvidence = await productEvidence(home, { id: order.id, commit: entry.commit });
               entry.operation = operationFor(order.id, entry.commit);
+              entry.releases = releasesFor(order.id, entry.commit);
             }
           }
           if (order.commit) {

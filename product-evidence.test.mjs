@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { link, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, link, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -29,10 +29,12 @@ async function fixture(t, extraEnv = {}) {
     rule: 'issue-tracker-receive', events: [{ source: 'issue-tracker', subject }],
   }));
   const requests = [];
+  let beforeReply = async () => {};
   const hub = createServer(async (req, res) => {
     let body = '';
     for await (const chunk of req) body += chunk;
     requests.push({ method: req.method, path: req.url, authorization: req.headers.authorization, body });
+    await beforeReply(req.url);
     if (req.url === '/v1/events') return res.end(JSON.stringify({ routed: ['issue-tracker-receive'] }));
     res.end(JSON.stringify(req.url === '/v1/state' ? { runs, cards: [], recentCards: [] } : []));
   });
@@ -58,26 +60,155 @@ async function fixture(t, extraEnv = {}) {
     extraEnv = { ...extraEnv, FEEDBACK_RELAY_URL: `http://127.0.0.1:${relayPort}`, FEEDBACK_RELAY_TOKEN_FILE: tokenFile };
     await Promise.race([once(relay.stdout, 'data'), once(relay, 'exit').then(() => { throw Error('Relay stopped'); })]);
   }
-  const child = spawn(process.execPath, ['server.mjs'], {
-    cwd: new URL('.', import.meta.url),
-    env: { ...process.env, AGENT_AUTOLOOP_HOME: home, AUTOLOOP_DASHBOARD_PORT: String(port), ...extraEnv, DASHBOARD_LAUNCH_SECRET: secret },
-  });
+  let child;
+  let token;
+  const origin = `http://127.0.0.1:${port}`;
+  const restart = async () => {
+    if (child?.kill()) await once(child, 'exit');
+    child = spawn(process.execPath, ['server.mjs'], {
+      cwd: new URL('.', import.meta.url),
+      env: { ...process.env, AGENT_AUTOLOOP_HOME: home, AUTOLOOP_DASHBOARD_PORT: String(port), ...extraEnv, DASHBOARD_LAUNCH_SECRET: secret },
+    });
+    await Promise.race([once(child.stdout, 'data'), once(child, 'exit').then(() => { throw Error('Server stopped'); })]);
+    const login = await fetch(origin + '/api/session', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', 'sec-fetch-site': 'same-origin', origin }, body: new URLSearchParams({ secret }), redirect: 'manual' });
+    token = (await login.json()).token;
+  };
+  await restart();
   t.after(async () => {
     if (child.kill()) await once(child, 'exit');
     if (relay?.kill()) await once(relay, 'exit');
     hub.close();
     await rm(home, { recursive: true, force: true });
   });
-  await Promise.race([once(child.stdout, 'data'), once(child, 'exit').then(() => { throw Error('Server stopped'); })]);
-  const origin = `http://127.0.0.1:${port}`;
-  const login = await fetch(origin + '/api/session', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', 'sec-fetch-site': 'same-origin', origin }, body: new URLSearchParams({ secret }), redirect: 'manual' });
-  const token = (await login.json()).token;
   const get = (path, headers, options) => fetch(`${origin}${path}`, {
     ...options, headers: { 'Sec-Fetch-Site': 'same-origin', 'x-dashboard-session': token, ...headers },
   });
   const orders = async () => (await (await get('/api/state')).json()).orders;
-  return { home, root, dir, runs, get, orders, requests };
+  return { home, root, dir, runs, get, orders, requests, restart, setBeforeReply: fn => { beforeReply = fn; } };
 }
+
+test('a version change while history is read rejects the stale request and concurrent requests start once', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'dashboard-release-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const executor = join(dir, 'executor.mjs'), config = join(dir, 'config.json'), log = join(dir, 'calls');
+  await writeFile(config, JSON.stringify({ log }), { mode: 0o600 });
+  await writeFile(executor, `import { appendFileSync } from 'node:fs'; export async function executeLocalWorkItemOperation(request, config) { appendFileSync(config.log, 'call\\n'); await new Promise(r => setTimeout(r, 300)); return {...request,status:'released',project:'demo',environment:'002',buildNo:102,url:'https://example.test/'}; }`);
+  const { get, runs, setBeforeReply } = await fixture(t, { DASHBOARD_OPERATION_EXECUTOR: executor, DASHBOARD_OPERATION_CONFIG: config });
+  const headers = { Origin: new URL((await get('/')).url).origin, 'Content-Type': 'application/json' };
+  const start = hash => get('/api/operations', headers, { method: 'POST', body: JSON.stringify({ kind:'release', itemId:'T-1', commit:hash }) });
+  let unblock, reached;
+  const paused = new Promise(r => { reached = r; });
+  const gate = new Promise(r => { unblock = r; });
+  setBeforeReply(async path => { if (path === '/v1/runs/1/why') { reached(); await gate; } });
+  const stale = start(commit);
+  await paused;
+  const next = 'b'.repeat(40);
+  runs.push({ ...runs[0], id: 99, summary: receipt(next) });
+  unblock();
+  assert.equal((await stale).status, 409);
+  setBeforeReply(async () => {});
+  const results = await Promise.all([start(next), start(next)]);
+  assert.deepEqual(results.map(r => r.status).sort(), [202, 400]);
+  for (let i = 0; i < 100; i++) { try { if ((await readFile(log, 'utf8')).trim()) break; } catch {} await new Promise(r => setTimeout(r, 10)); }
+  assert.equal((await readFile(log, 'utf8')).trim(), 'call');
+});
+
+test('storage failure after starting leaves the service available and result pending verification', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'dashboard-release-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const executor = join(dir, 'executor.mjs'), config = join(dir, 'config.json'), gate = join(dir, 'gate');
+  await writeFile(config, JSON.stringify({ gate }), { mode: 0o600 });
+  await writeFile(executor, `import { existsSync } from 'node:fs'; export async function executeLocalWorkItemOperation(request, config) { while (!existsSync(config.gate)) await new Promise(r => setTimeout(r, 10)); return {...request,status:'released',project:'demo',environment:'002',buildNo:102,url:'https://example.test/'}; }`);
+  const { home, get, orders, restart } = await fixture(t, { DASHBOARD_OPERATION_EXECUTOR: executor, DASHBOARD_OPERATION_CONFIG: config });
+  const headers = { Origin: new URL((await get('/')).url).origin, 'Content-Type': 'application/json' };
+  assert.equal((await get('/api/operations', headers, { method: 'POST', body: JSON.stringify({ kind:'release', itemId:'T-1', commit }) })).status, 202);
+  const storage = join(home, 'dashboard-operations'), backup = join(home, 'backup');
+  await rename(storage, backup);
+  await writeFile(storage, 'unavailable');
+  await writeFile(gate, '');
+  let operation;
+  for (let i = 0; i < 100; i++) { operation = (await orders()).find(o => o.id === 'T-1').operation; if (operation?.status === 'unknown') break; await new Promise(r => setTimeout(r, 20)); }
+  assert.equal(operation?.status, 'unknown');
+  await rm(storage);
+  await rename(backup, storage);
+  await restart();
+  assert.equal((await orders()).find(o => o.id === 'T-1').operation.status, 'unknown');
+});
+
+test('an unreadable history record preserves other history and blocks new releases', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'dashboard-release-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const executor = join(dir, 'executor.mjs'), config = join(dir, 'config.json');
+  await writeFile(config, '{}', { mode: 0o600 });
+  await writeFile(executor, `export async function executeLocalWorkItemOperation(request) { return {...request,status:'released',project:'demo',environment:'002',buildNo:102,url:'https://example.test/'}; }`);
+  const { home, get, orders, restart } = await fixture(t, { DASHBOARD_OPERATION_EXECUTOR: executor, DASHBOARD_OPERATION_CONFIG: config });
+  const headers = { Origin: new URL((await get('/')).url).origin, 'Content-Type': 'application/json' };
+  const start = () => get('/api/operations', headers, { method: 'POST', body: JSON.stringify({ kind:'release', itemId:'T-1', commit }) });
+  assert.equal((await start()).status, 202);
+  for (let i = 0; i < 100; i++) { if ((await orders()).find(o => o.id === 'T-1').operation?.status === 'released') break; await new Promise(r => setTimeout(r, 20)); }
+  await writeFile(join(home, 'dashboard-operations', 'f'.repeat(64) + '.json'), '{');
+  await restart();
+  assert.equal((await orders()).find(o => o.id === 'T-1').operation?.environment, '002');
+  const response = await start();
+  assert.equal(response.status, 400);
+  assert.match(await response.text(), /发布记录无法读取/);
+});
+
+test('a temporary progress write failure does not discard a later verified release', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'dashboard-release-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const executor = join(dir, 'executor.mjs'), config = join(dir, 'config.json'), progressGate = join(dir, 'progress'), resultGate = join(dir, 'result');
+  await writeFile(config, JSON.stringify({ progressGate, resultGate }), { mode: 0o600 });
+  await writeFile(executor, `import { existsSync } from 'node:fs'; export async function executeLocalWorkItemOperation(request, config, progress) { while (!existsSync(config.progressGate)) await new Promise(r => setTimeout(r, 10)); progress({...request,stage:'deploy'}); while (!existsSync(config.resultGate)) await new Promise(r => setTimeout(r, 10)); return {...request,status:'released',project:'demo',environment:'002',buildNo:102,url:'https://example.test/'}; }`);
+  const { home, get, orders, restart } = await fixture(t, { DASHBOARD_OPERATION_EXECUTOR: executor, DASHBOARD_OPERATION_CONFIG: config });
+  const headers = { Origin: new URL((await get('/')).url).origin, 'Content-Type': 'application/json' };
+  assert.equal((await get('/api/operations', headers, { method: 'POST', body: JSON.stringify({ kind:'release', itemId:'T-1', commit }) })).status, 202);
+  const storage = join(home, 'dashboard-operations'), backup = join(home, 'backup');
+  await rename(storage, backup);
+  await writeFile(storage, 'unavailable');
+  await writeFile(progressGate, '');
+  let operation;
+  for (let i = 0; i < 100; i++) { operation = (await orders()).find(o => o.id === 'T-1').operation; if (operation?.status === 'unknown') break; await new Promise(r => setTimeout(r, 20)); }
+  assert.equal(operation?.status, 'unknown');
+  await rm(storage);
+  await rename(backup, storage);
+  await writeFile(resultGate, '');
+  for (let i = 0; i < 100; i++) { operation = (await orders()).find(o => o.id === 'T-1').operation; if (operation?.status === 'released') break; await new Promise(r => setTimeout(r, 20)); }
+  assert.equal(operation?.environment, '002');
+  await restart();
+  assert.equal((await orders()).find(o => o.id === 'T-1').operation.status, 'released');
+});
+
+test('release survives restart on the initiating verified commit and interrupted release is unknown', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'dashboard-release-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const executor = join(dir, 'executor.mjs'), config = join(dir, 'config.json'), gate = join(dir, 'gate');
+  await writeFile(config, JSON.stringify({ gate }), { mode: 0o600 });
+  await writeFile(executor, `import { existsSync } from 'node:fs'; export async function executeLocalWorkItemOperation(request, config, progress) { progress({...request,stage:'deploy'}); while (!existsSync(config.gate)) await new Promise(r => setTimeout(r, 10)); return {...request,status:'released',project:'demo',environment:'002',buildNo:102,url:'https://example.test/'}; }`);
+  const { home, get, runs, orders, restart } = await fixture(t, { DASHBOARD_OPERATION_EXECUTOR: executor, DASHBOARD_OPERATION_CONFIG: config });
+  const headers = { Origin: new URL((await get('/')).url).origin, 'Content-Type': 'application/json' };
+  const start = hash => get('/api/operations', headers, { method: 'POST', body: JSON.stringify({ kind:'release', itemId:'T-1', commit:hash }) });
+  const history = async hash => (await orders()).find(o => o.id === 'T-1').history.find(e => e.commit === hash)?.operation;
+  const wait = async (hash, status) => { for (let i = 0; i < 100; i++) { const operation = await history(hash); if (operation?.status === status) return operation; await new Promise(r => setTimeout(r, 20)); } assert.fail(`missing ${status}`); };
+  assert.equal((await start(commit)).status, 202);
+  await wait(commit, 'running');
+  const next = 'b'.repeat(40);
+  runs.push({ ...runs[0], id: 99, summary: receipt(next) });
+  await writeFile(gate, '');
+  assert.equal((await wait(commit, 'released')).environment, '002');
+  assert.equal(await history(next), undefined);
+  await restart();
+  assert.equal((await history(commit)).environment, '002');
+  await rm(gate);
+  assert.equal((await start(next)).status, 202);
+  await wait(next, 'running');
+  await chmod(join(home, 'dashboard-operations'), 0o500);
+  try {
+    await restart();
+    assert.equal((await history(next)).status, 'unknown');
+    assert.equal((await history(commit)).url, 'https://example.test/');
+  } finally { await chmod(join(home, 'dashboard-operations'), 0o700); }
+});
 
 test('manual release starts once and polling reports the initiating commit', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'dashboard-executor-'));
