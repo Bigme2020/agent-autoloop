@@ -6,10 +6,12 @@ import { createServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import { once } from 'node:events';
 import { spawn, execFileSync } from 'node:child_process';
-import { mkdtemp, writeFile, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { submitFeedback } from './feedback.mjs';
+import { receiverFixture } from './test-delivery-fixture.mjs';
 
 const commit = 'a'.repeat(40), id = '123e4567-e89b-42d3-a456-426614174000';
 const secret = 'launch-secret-123456789012345678901234';
@@ -28,9 +30,11 @@ test('feedback requires a session, current delivery and an authenticated collect
   });
   const events = []; let routed = ['issue-tracker-receive'];
   const run = { id: 1, state: 'done', rule: 'issue-tracker-receive', summary: `检查通过，本地提交 ${commit}；完成`, events: [{ source: 'issue-tracker', subject: 'T-1' }] };
+  const runs = [run];
+  await (await receiverFixture(home))([run]);
   hub = createServer(async (req, res) => {
     if (req.url === '/v1/events') { let data = ''; for await (const chunk of req) data += chunk; events.push({ auth: req.headers.authorization, body: JSON.parse(data) }); return res.end(JSON.stringify({ routed })); }
-    res.end(JSON.stringify(req.url === '/v1/state' ? { runs: [run], cards: [], recentCards: [] } : []));
+    res.end(JSON.stringify(req.url === '/v1/state' ? { runs, cards: [], recentCards: [] } : []));
   });
   const cert = join(home, 'cert.pem'), certKey = join(home, 'cert-key.pem');
   execFileSync('/usr/bin/openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', certKey, '-out', cert, '-days', '1', '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1'], { stdio: 'ignore' });
@@ -70,6 +74,16 @@ test('feedback requires a session, current delivery and an authenticated collect
   const revision = { ...input, id: '123e4567-e89b-42d3-a456-426614174002', kind: 'revise', text: '请修改' };
   assert.equal((await post(revision)).status, 200);
   assert.deepEqual(JSON.parse(events[1].body.detail), revision);
+  const newCommit = 'b'.repeat(40);
+  const turn = createHash('sha256').update('issue-receiver-run:2').digest('hex');
+  const workspace = join(home, 'receiver-repo', '.git', 'issue-tracker-workspaces');
+  await mkdir(join(workspace, 'deliveries'));
+  await writeFile(join(workspace, 'turns', '2.json'), JSON.stringify({ key: turn }));
+  await writeFile(join(workspace, 'commit-intents', `${turn}.json`), JSON.stringify({ itemId: 'T-1', commit: newCommit, installed: newCommit }));
+  await writeFile(join(workspace, 'deliveries', '2.json'), JSON.stringify({ itemId: 'T-1', commit: newCommit, intentKey: turn, turnKey: turn }));
+  runs.unshift({ ...run, id: 2, summary: '待你处理：进度回写中断' });
+  assert.equal((await post({ ...input, id: '123e4567-e89b-42d3-a456-426614174003' })).status, 409);
+  runs.shift();
   routed = ['unrelated-rule'];
   const unrouted = await post({ ...input, id: '123e4567-e89b-42d3-a456-426614174001' });
   assert.equal(unrouted.status, 422); assert.equal((await unrouted.json()).code, 'unrouted');

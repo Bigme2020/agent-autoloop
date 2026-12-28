@@ -8,6 +8,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runInNewContext } from 'node:vm';
+import { receiverFixture } from './test-delivery-fixture.mjs';
 
 const commit = 'a'.repeat(40);
 const receipt = hash => `检查通过，本地提交 ${hash}；已验收`;
@@ -28,6 +29,8 @@ async function fixture(t, extraEnv = {}) {
     id: i + 1, state: i === 1 ? 'queued' : 'done', summary: receipt(commit),
     rule: 'issue-tracker-receive', events: [{ source: 'issue-tracker', subject }],
   }));
+  const install = await receiverFixture(home);
+  await install(runs);
   const requests = [];
   let beforeReply = async () => {};
   const hub = createServer(async (req, res) => {
@@ -84,7 +87,7 @@ async function fixture(t, extraEnv = {}) {
     ...options, headers: { 'Sec-Fetch-Site': 'same-origin', 'x-dashboard-session': token, ...headers },
   });
   const orders = async () => (await (await get('/api/state')).json()).orders;
-  return { home, root, dir, runs, get, orders, requests, restart, setBeforeReply: fn => { beforeReply = fn; } };
+  return { home, root, dir, runs, get, orders, requests, install, restart, setBeforeReply: fn => { beforeReply = fn; } };
 }
 
 test('a version change while history is read rejects the stale request and concurrent requests start once', async t => {
@@ -93,7 +96,7 @@ test('a version change while history is read rejects the stale request and concu
   const executor = join(dir, 'executor.mjs'), config = join(dir, 'config.json'), log = join(dir, 'calls');
   await writeFile(config, JSON.stringify({ log }), { mode: 0o600 });
   await writeFile(executor, `import { appendFileSync } from 'node:fs'; export async function executeLocalWorkItemOperation(request, config) { appendFileSync(config.log, 'call\\n'); await new Promise(r => setTimeout(r, 300)); return {...request,status:'released',project:'demo',environment:'002',buildNo:102,url:'https://example.test/'}; }`);
-  const { get, runs, setBeforeReply } = await fixture(t, { DASHBOARD_OPERATION_EXECUTOR: executor, DASHBOARD_OPERATION_CONFIG: config });
+  const { get, runs, install, setBeforeReply } = await fixture(t, { DASHBOARD_OPERATION_EXECUTOR: executor, DASHBOARD_OPERATION_CONFIG: config });
   const headers = { Origin: new URL((await get('/')).url).origin, 'Content-Type': 'application/json' };
   const start = hash => get('/api/operations', headers, { method: 'POST', body: JSON.stringify({ kind:'release', itemId:'T-1', commit:hash }) });
   let unblock, reached;
@@ -104,6 +107,7 @@ test('a version change while history is read rejects the stale request and concu
   await paused;
   const next = 'b'.repeat(40);
   runs.push({ ...runs[0], id: 99, summary: receipt(next) });
+  await install(runs);
   unblock();
   assert.equal((await stale).status, 409);
   setBeforeReply(async () => {});
@@ -185,7 +189,7 @@ test('release survives restart on the initiating verified commit and interrupted
   const executor = join(dir, 'executor.mjs'), config = join(dir, 'config.json'), gate = join(dir, 'gate');
   await writeFile(config, JSON.stringify({ gate }), { mode: 0o600 });
   await writeFile(executor, `import { existsSync } from 'node:fs'; export async function executeLocalWorkItemOperation(request, config, progress) { progress({...request,stage:'deploy'}); while (!existsSync(config.gate)) await new Promise(r => setTimeout(r, 10)); return {...request,status:'released',project:'demo',environment:'002',buildNo:102,url:'https://example.test/'}; }`);
-  const { home, get, runs, orders, restart } = await fixture(t, { DASHBOARD_OPERATION_EXECUTOR: executor, DASHBOARD_OPERATION_CONFIG: config });
+  const { home, get, runs, orders, install, restart } = await fixture(t, { DASHBOARD_OPERATION_EXECUTOR: executor, DASHBOARD_OPERATION_CONFIG: config });
   const headers = { Origin: new URL((await get('/')).url).origin, 'Content-Type': 'application/json' };
   const start = hash => get('/api/operations', headers, { method: 'POST', body: JSON.stringify({ kind:'release', itemId:'T-1', commit:hash }) });
   const history = async hash => (await orders()).find(o => o.id === 'T-1').history.find(e => e.commit === hash)?.operation;
@@ -194,6 +198,7 @@ test('release survives restart on the initiating verified commit and interrupted
   await wait(commit, 'running');
   const next = 'b'.repeat(40);
   runs.push({ ...runs[0], id: 99, summary: receipt(next) });
+  await install(runs);
   await writeFile(gate, '');
   assert.equal((await wait(commit, 'released')).environment, '002');
   assert.equal(await history(next), undefined);
@@ -329,18 +334,20 @@ test('operations keep old results separate and reject cross-origin requests', as
   const executor = join(dir, 'executor.mjs'), config = join(dir, 'private.json');
   await writeFile(config, '{}', { mode: 0o600 });
   await writeFile(executor, `export async function executeLocalWorkItemOperation(request, config, progress) { progress({...request,stage:'build'}); await new Promise(resolve => setTimeout(resolve, 150)); return {...request,status:'failed',stage:'deploy',reason:'deployment failed'}; }`);
-  const { get, runs } = await fixture(t, { DASHBOARD_OPERATION_EXECUTOR: executor, DASHBOARD_OPERATION_CONFIG: config });
+  const { get, runs, install } = await fixture(t, { DASHBOARD_OPERATION_EXECUTOR: executor, DASHBOARD_OPERATION_CONFIG: config });
   const origin = new URL((await get('/')).url).origin;
   const options = { method: 'POST', body: JSON.stringify({ kind: 'release', itemId: 'T-1', commit }) };
   assert.equal((await get('/api/operations', { Origin: 'https://evil.test', 'Content-Type': 'application/json' }, options)).status, 403);
   assert.equal((await get('/api/operations', { Origin: origin, 'Content-Type': 'application/json' }, options)).status, 202);
   assert.equal((await get('/api/operations', { Origin: origin, 'Content-Type': 'application/json' }, options)).status, 400);
   runs[0].summary = receipt('b'.repeat(40));
+  await install(runs);
   await new Promise(resolve => setTimeout(resolve, 200));
   const current = (await (await get('/api/state')).json()).orders.find(o => o.id === 'T-1');
   assert.equal(current.commit, 'b'.repeat(40));
   assert.equal(current.operation, undefined);
   runs[0].summary = receipt(commit);
+  await install(runs);
   const previous = (await (await get('/api/state')).json()).orders.find(o => o.id === 'T-1').operation;
   assert.equal(previous.status, 'failed');
   assert.equal(previous.stage, 'deploy');
@@ -348,7 +355,7 @@ test('operations keep old results separate and reject cross-origin requests', as
 });
 
 test('historical evidence belongs to the verified order and exact commit', async t => {
-  const { root, runs, get, orders } = await fixture(t);
+  const { root, runs, get, orders, install } = await fixture(t);
   const old = 'b'.repeat(40);
   runs[0].id = 10;
   await mkdir(join(root, 'T-2', old), { recursive: true });
@@ -357,6 +364,7 @@ test('historical evidence belongs to the verified order and exact commit', async
   await writeFile(join(root, 'T-1', commit, currentOnly), 'current');
   await writeFile(join(root, 'T-1', old, note), 'old version');
   runs.push({ id: 4, state: 'done', summary: receipt(old), rule: 'issue-tracker-receive', events: [{ source: 'issue-tracker', subject: 'T-1' }] });
+  await install(runs);
   const order = (await orders()).find(o => o.id === 'T-1');
   assert.equal(order.commit, commit);
   const oldEntry = order.history.find(e => e.kind === 'commit' && e.commit === old);
@@ -367,7 +375,7 @@ test('historical evidence belongs to the verified order and exact commit', async
 });
 
 test('64-character verified deliveries and empty historical directories remain version-specific', async t => {
-  const { root, runs, get, orders } = await fixture(t);
+  const { root, runs, get, orders, install } = await fixture(t);
   const long = 'c'.repeat(64);
   const empty = 'd'.repeat(40);
   runs[0].id = 10;
@@ -375,6 +383,7 @@ test('64-character verified deliveries and empty historical directories remain v
   await mkdir(dir, { recursive: true });
   await writeFile(join(dir, note), 'long commit');
   runs.push(...[long, empty].map((hash, index) => ({ id: 5 + index, state: 'done', summary: receipt(hash), rule: 'issue-tracker-receive', events: [{ source: 'issue-tracker', subject: 'T-1' }] })));
+  await install(runs);
   const order = (await orders()).find(o => o.id === 'T-1');
   assert.equal(order.commit, commit);
   const history = order.history;
@@ -396,7 +405,7 @@ test('stale requests never launch, failed workers can retry, and results stay wi
       while (!existsSync(config.gate)) await new Promise(resolve => setTimeout(resolve, 10));
       return {...request, status:'released', project:'demo', environment:'002', buildNo:102, url:'https://example.test/'};
     }`);
-  const { get, runs, orders } = await fixture(t, { DASHBOARD_OPERATION_EXECUTOR: executor, DASHBOARD_OPERATION_CONFIG: config });
+  const { get, runs, orders, install } = await fixture(t, { DASHBOARD_OPERATION_EXECUTOR: executor, DASHBOARD_OPERATION_CONFIG: config });
   const headers = { Origin: new URL((await get('/')).url).origin, 'Content-Type': 'application/json' };
   const start = hash => get('/api/operations', headers, { method: 'POST', body: JSON.stringify({ kind:'release', itemId:'T-1', commit:hash }) });
   const current = async () => (await orders()).find(o => o.id === 'T-1');
@@ -408,6 +417,7 @@ test('stale requests never launch, failed workers can retry, and results stay wi
   assert.equal((await start(commit)).status, 202);
   assert.equal((await start(commit)).status, 400);
   runs.push({ ...runs[0], id: 99, summary: receipt('b'.repeat(40)) });
+  await install(runs);
   await writeFile(gate, '');
   const old = await wait(commit, 'released');
   assert.equal(old.environment, '002');

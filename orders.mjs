@@ -52,7 +52,7 @@ export function explainFailure(log) {
   return "";
 }
 
-export function buildOrders(state, facts) {
+export function buildOrders(state, facts, deliveries = new Map(), installations = new Map()) {
   const groups = new Map();
   const cards = new Map();
   const current = new Map(
@@ -147,9 +147,15 @@ export function buildOrders(state, facts) {
     );
     const pending = order.open[0];
     order.active = order.runs.filter(active);
-    const delivery = run => run.state === "done"
-      ? /^检查通过，本地提交 ((?:[0-9a-f]{40}|[0-9a-f]{64}))；(.*)/s.exec(run.summary ?? "") : null;
-    order.commit = order.runs.map(run => delivery(run)?.[1]).find(Boolean);
+    const delivery = run => {
+      if (run.state !== "done") return null;
+      const match = /^检查通过，本地提交 ((?:[0-9a-f]{40}|[0-9a-f]{64}))；(.*)/s.exec(run.summary ?? "");
+      return match && deliveries.get(run.id)?.itemId === order.id && deliveries.get(run.id)?.commit === match[1] ? match : null;
+    };
+    const latestDelivery = order.runs.find(run => delivery(run));
+    const uncertainNewer = latestDelivery && order.runs.some(run => run.id > latestDelivery.id &&
+      installations.get(run.id)?.itemId === order.id && installations.get(run.id)?.commit !== delivery(latestDelivery)[1]);
+    order.commit = uncertainNewer ? undefined : delivery(latestDelivery ?? {})?.[1];
     const latestDeliveries = new Map();
     for (const run of order.runs) {
       const match = delivery(run);
@@ -257,9 +263,9 @@ export function orderReader(home) {
       if (!(page.nextBefore < cursor)) break;
       cursor = page.nextBefore;
     }
-    const config = includeLocal ? parse(
+    const config = parse(
       await readFile(join(home, "receiver.draft.json"), "utf8").catch(() => ""),
-    ) : null;
+    );
     let workspace = null;
     if (typeof config?.repo === "string") {
       try {
@@ -268,6 +274,8 @@ export function orderReader(home) {
       } catch { /* Receiver records are unavailable. */ }
     }
     const facts = new Map();
+    const deliveries = new Map();
+    const installations = new Map();
     for (const run of runs) {
       if (run.rule !== rule) continue;
       let rows = cache.get(`${run.id}:${run.createdAt}`);
@@ -308,11 +316,79 @@ export function orderReader(home) {
         }
         run.feedback.push(entry);
       }
+      const checkpoint = workspace && Number.isSafeInteger(run.id) && run.id > 0
+        ? parse(await readFile(join(workspace, "turns", `${run.id}.json`), "utf8").catch(() => "")) : null;
+      const pointerText = checkpoint ? await readFile(join(workspace, "deliveries", `${run.id}.json`), "utf8").catch(error => error.code === "ENOENT" ? null : "") : null;
+      const pointer = parse(pointerText);
+      const subjects = new Set(run.events.filter(e => e.source === tracker && e.subject).map(e => e.subject));
+      const expected = checkpoint?.pending === undefined
+        ? createHash("sha256").update(`issue-receiver-run:${run.id}`).digest("hex")
+        : /^issue-pending:[a-f0-9]{64}$/.test(checkpoint.pending)
+          ? createHash("sha256").update(`issue-receiver-pending:${checkpoint.pending}`).digest("hex") : "";
+      let pointerValid = false;
+      if (pointer && checkpoint?.key === expected && pointer.turnKey === expected && subjects.size === 1 &&
+          subjects.has(pointer.itemId) && /^[a-f0-9]{40}$|^[a-f0-9]{64}$/.test(pointer.commit ?? "") &&
+          /^[a-f0-9]{64}$/.test(pointer.intentKey ?? "")) {
+        const intent = parse(await readFile(join(workspace, "commit-intents", `${pointer.intentKey}.json`), "utf8").catch(() => ""));
+        pointerValid = intent?.itemId === pointer.itemId && intent.commit === pointer.commit && intent.installed === pointer.commit;
+        if (pointerValid) installations.set(run.id, { itemId: pointer.itemId, commit: pointer.commit });
+      }
+      const inventory = checkpoint?.key === expected
+        ? parse(await readFile(join(workspace, "receipts", `${expected}.txt.inputs`), "utf8").catch(() => "")) : null;
+      if (pointerText === null && checkpoint?.key === expected && subjects.size === 1) {
+        const intent = parse(await readFile(join(workspace, "commit-intents", `${expected}.json`), "utf8").catch(() => ""));
+        if (subjects.has(intent?.itemId) && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(intent.commit ?? "") && intent.installed === intent.commit)
+          installations.set(run.id, { itemId: intent.itemId, commit: intent.commit });
+        const key = inventory?.revision;
+        if (/^[a-f0-9]{64}$/.test(key ?? "")) {
+          const revision = parse(await readFile(join(workspace, "revisions", `${key}.json`), "utf8").catch(() => ""));
+          const installed = parse(await readFile(join(workspace, "commit-intents", `${key}.json`), "utf8").catch(() => ""));
+          if (revision?.key === key && typeof revision.id === "string" &&
+              createHash("sha256").update(JSON.stringify([tracker, revision.id])).digest("hex") === key &&
+              subjects.has(revision.itemId) && installed?.itemId === revision.itemId && installed.revision === key &&
+              installed.head === revision.commit && installed.path === revision.path && installed.ref === revision.ref &&
+              installed.project === revision.project && installed.reference === revision.reference &&
+              /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(installed.commit ?? "") && installed.installed === installed.commit)
+            installations.set(run.id, { itemId: installed.itemId, commit: installed.commit });
+        }
+      }
+      if (workspace && run.state === "done") {
+        const match = /^检查通过，本地提交 ((?:[0-9a-f]{40}|[0-9a-f]{64}))；/s.exec(run.summary ?? "");
+        const savedReceipt = checkpoint?.key === expected && match
+          ? await readFile(join(workspace, "receipts", `${expected}.txt`), "utf8").catch(() => "") : "";
+        const first = savedReceipt.split("\n").map(line => line.trim()).find(Boolean)?.replace(/^[#>*\s]+/, "").replace(/\*\*/g, "").trim() ?? "";
+        let receiptSummary = first.slice(0, 500);
+        if (/[\ud800-\udbff]$/.test(receiptSummary)) receiptSummary = receiptSummary.slice(0, -1);
+        if (match && checkpoint?.key === expected && receiptSummary === run.summary) {
+          const candidates = pointerText === null ? [{ key: checkpoint.key }] : [];
+          if (pointerValid && pointer.commit === match[1]) candidates.push({ key: pointer.intentKey });
+          const revisionKey = inventory?.revision;
+          if (pointerText === null && /^[a-f0-9]{64}$/.test(revisionKey ?? "")) {
+            const revision = parse(await readFile(join(workspace, "revisions", `${revisionKey}.json`), "utf8").catch(() => ""));
+            const status = parse(await readFile(join(workspace, "feedback", `${revisionKey}.status.json`), "utf8").catch(() => ""));
+            const key = typeof revision?.id === "string" ? createHash("sha256").update(JSON.stringify([tracker, revision.id])).digest("hex") : "";
+            if (revisionKey === key && revision?.key === key && subjects.has(revision.itemId) && /^[a-f0-9]{64}$/.test(revision.requestHash ?? "") &&
+                status?.requestHash === revision.requestHash && status.id === revision.id && status.itemId === revision.itemId &&
+                status.kind === "revise" && status.commit === revision.commit && status.deliveredCommit === match[1])
+              candidates.push({ key, revision });
+          }
+          for (const candidate of candidates) {
+            const intent = parse(await readFile(join(workspace, "commit-intents", `${candidate.key}.json`), "utf8").catch(() => ""));
+            if (subjects.size === 1 && subjects.has(intent?.itemId) && intent.commit === match[1] && intent.installed === match[1] &&
+                (!candidate.revision || (intent.revision === candidate.key && intent.head === candidate.revision.commit &&
+                  intent.path === candidate.revision.path && intent.ref === candidate.revision.ref &&
+                  intent.project === candidate.revision.project && intent.reference === candidate.revision.reference)))
+              deliveries.set(run.id, { itemId: intent.itemId, commit: intent.commit });
+          }
+        }
+      }
       for (const fact of rows) facts.set(fact.seq, fact);
     }
     const orders = buildOrders(
       { ...state, runs },
       [...facts.values()].sort((a, b) => a.seq - b.seq),
+      deliveries,
+      installations,
     );
     if (!includeLocal) return orders;
     for (const order of orders) {
