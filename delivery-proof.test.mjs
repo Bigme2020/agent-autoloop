@@ -52,6 +52,17 @@ test("installed receiver record binds a delivery to its own turn in lean reads",
     await writeFile(join(workspace, 'deliveries', '2.json'), JSON.stringify({ itemId: 'ticket', commit: newerCommit, intentKey: newerKey, turnKey: newerKey }));
     const [uncertain] = await orderReader(home)(state, async () => [], { includeLocal });
     assert.equal(uncertain.commit, undefined);
+    const pointerFile = join(workspace, 'deliveries', '2.json');
+    await writeFile(pointerFile, '{');
+    const [damaged] = await orderReader(home)(state, async () => [], { includeLocal });
+    assert.equal(damaged.commit, undefined);
+    assert.equal(damaged.history.find(entry => entry.kind === 'commit')?.commit, commit);
+    await rm(pointerFile);
+    await mkdir(pointerFile);
+    const [unreadable] = await orderReader(home)(state, async () => [], { includeLocal });
+    assert.equal(unreadable.commit, undefined);
+    await rm(pointerFile, { recursive: true });
+    await writeFile(pointerFile, JSON.stringify({ itemId: 'ticket', commit: newerCommit, intentKey: newerKey, turnKey: newerKey }));
     await writeFile(join(workspace, 'deliveries', '1.json'), JSON.stringify({ itemId: 'ticket', commit, intentKey: key, turnKey: '0'.repeat(64) }));
     const [contradictory] = await orderReader(home)(state, async () => [], { includeLocal });
     assert.equal(contradictory.commit, undefined);

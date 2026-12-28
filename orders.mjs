@@ -316,9 +316,10 @@ export function orderReader(home) {
         }
         run.feedback.push(entry);
       }
-      const checkpoint = workspace && Number.isSafeInteger(run.id) && run.id > 0
+      const receiverRun = workspace && Number.isSafeInteger(run.id) && run.id > 0;
+      const checkpoint = receiverRun
         ? parse(await readFile(join(workspace, "turns", `${run.id}.json`), "utf8").catch(() => "")) : null;
-      const pointerText = checkpoint ? await readFile(join(workspace, "deliveries", `${run.id}.json`), "utf8").catch(error => error.code === "ENOENT" ? null : "") : null;
+      const pointerText = receiverRun ? await readFile(join(workspace, "deliveries", `${run.id}.json`), "utf8").catch(error => error.code === "ENOENT" ? null : "") : null;
       const pointer = parse(pointerText);
       const subjects = new Set(run.events.filter(e => e.source === tracker && e.subject).map(e => e.subject));
       const expected = checkpoint?.pending === undefined
@@ -332,6 +333,11 @@ export function orderReader(home) {
         const intent = parse(await readFile(join(workspace, "commit-intents", `${pointer.intentKey}.json`), "utf8").catch(() => ""));
         pointerValid = intent?.itemId === pointer.itemId && intent.commit === pointer.commit && intent.installed === pointer.commit;
         if (pointerValid) installations.set(run.id, { itemId: pointer.itemId, commit: pointer.commit });
+      }
+      if (pointerText !== null && !pointerValid && subjects.size === 1) {
+        // An unreadable newer proof must not reactivate an earlier installation.
+        const [itemId] = subjects;
+        installations.set(run.id, { itemId, commit: null });
       }
       const inventory = checkpoint?.key === expected
         ? parse(await readFile(join(workspace, "receipts", `${expected}.txt.inputs`), "utf8").catch(() => "")) : null;
