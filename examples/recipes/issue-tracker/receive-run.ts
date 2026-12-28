@@ -572,6 +572,18 @@ receiver: try {
   }
   if (checkpoint.pending) unlockPending = lockWorkspace(stateDir, `pending:${checkpoint.pending}`);
   const turnKey = checkpoint.key;
+  const saveDelivery = (itemId: string, commit: string, usedIntentKey: string) => {
+    if (!run) return;
+    const deliveries = join(stateDir, "deliveries");
+    mkdirSync(deliveries, { recursive: true, mode: 0o700 });
+    durableMarker(join(deliveries, `${run}.json`), { itemId, commit, intentKey: usedIntentKey, turnKey });
+    const directory = openSync(stateDir, "r");
+    try {
+      fsyncSync(directory);
+    } finally {
+      closeSync(directory);
+    }
+  };
   const oldReceipt = join(stateDir, "receipts", `${turnKey}.txt`);
   if (existsSync(oldReceipt) && readMessage(readFileSync(oldReceipt, "utf8")).outcome === "failed") rmSync(oldReceipt);
   const dispatchDir = join(stateDir, "dispatches");
@@ -632,10 +644,34 @@ receiver: try {
         const saved = JSON.parse(readFileSync(path, "utf8"));
         if (saved.requestHash !== requestHash || typeof saved.summary !== "string") throw new Error("反馈记录不匹配。");
         if (saved.deliveredCommit || active.firstTurn !== turnKey) {
-          revisionReply =
-            saved.deliveredCommit && active.firstTurn === turnKey && existsSync(oldReceipt)
-              ? readFileSync(oldReceipt, "utf8")
-              : saved.summary;
+          if (saved.deliveredCommit && active.firstTurn === turnKey && existsSync(oldReceipt)) {
+            const intent = JSON.parse(readFileSync(join(stateDir, "commit-intents", `${key}.json`), "utf8"));
+            const deliveries = join(stateDir, "deliveries");
+            const recorded =
+              existsSync(deliveries) &&
+              readdirSync(deliveries).some((name) => {
+                if (!/^[1-9][0-9]*\.json$/.test(name)) return false;
+                try {
+                  const proof = JSON.parse(readFileSync(join(deliveries, name), "utf8"));
+                  return (
+                    proof.itemId === event.subject &&
+                    proof.commit === saved.deliveredCommit &&
+                    proof.intentKey === key &&
+                    proof.turnKey === turnKey
+                  );
+                } catch {
+                  return false;
+                }
+              });
+            if (
+              recorded &&
+              intent.itemId === event.subject &&
+              intent.commit === saved.deliveredCommit &&
+              intent.installed === intent.commit
+            )
+              saveDelivery(event.subject, intent.commit, key);
+            revisionReply = readFileSync(oldReceipt, "utf8");
+          } else revisionReply = saved.summary;
           return;
         }
       }
@@ -3797,6 +3833,8 @@ receiver: try {
                 })
               : installCommitUnderStopFence({ ...installInput, beforeAdvance: undefined });
           if (stoppedRepair) throw new Error("Stopped commit index repaired");
+          refTransaction(intent.commit);
+          saveDelivery(itemId, intent.commit, intentKey);
           publishCommit(intent.commit);
           refTransaction(intent.commit);
           if (completeProjects()) completeWorkspace(cmux, entry, `${itemId} · ${result.item.title}`);
@@ -4262,6 +4300,8 @@ receiver: try {
                   freshIndex,
                 });
                 if (stoppedRepair) throw new Error("Stopped commit index repaired");
+                refTransaction(commit);
+                saveDelivery(itemId, commit, intentKey);
                 publishCommit(commit);
                 refTransaction(commit);
                 if (completeProjects()) completeWorkspace(cmux, entry, `${itemId} · ${result.item.title}`);

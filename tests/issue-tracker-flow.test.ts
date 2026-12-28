@@ -1,3 +1,4 @@
+// Failure mode: a successful delivery lacks a run-bound proof, or a discussion is mistaken for one.
 // Failure mode: a co-batched revision can consume a confirmation answer or be lost when an older receipt is replayed.
 // Failure mode: a revision loses the delivered session or reuses stale evidence and receipts.
 // Failure mode: feedback after a checked delivery is dropped or reruns development instead of resuming a read-only discussion.
@@ -7506,7 +7507,17 @@ async function checkedLocalCommit(
       run.summary?.includes(`检查通过，本地提交 ${after}`),
     ),
   );
-  const receiptDir = join(repo, ".git", "issue-tracker-workspaces", "receipts");
+  const deliveryRun = (await owner.state()).runs.find((run: { summary?: string }) =>
+    run.summary?.includes(`检查通过，本地提交 ${after}`),
+  );
+  assert.ok(deliveryRun);
+  const stateDirectory = join(repo, ".git", "issue-tracker-workspaces");
+  const proofPath = join(stateDirectory, "deliveries", `${deliveryRun.id}.json`);
+  const proof = JSON.parse(readFileSync(proofPath, "utf8"));
+  const turnKey = JSON.parse(readFileSync(join(stateDirectory, "turns", `${deliveryRun.id}.json`), "utf8")).key;
+  assert.deepEqual(proof, { itemId: id, commit: after, intentKey: turnKey, turnKey });
+  assert.equal(statSync(proofPath).mode & 0o777, 0o600);
+  const receiptDir = join(stateDirectory, "receipts");
   assert.ok(
     readdirSync(receiptDir).some((name) => {
       const text = readFileSync(join(receiptDir, name), "utf8");
@@ -7600,6 +7611,11 @@ async function checkedLocalCommit(
         run.summary?.includes("这里换行是因为容器宽度不足"),
       ),
     );
+    const discussionRun = (await owner.state()).runs.find((run: { summary?: string }) =>
+      run.summary?.includes("这里换行是因为容器宽度不足"),
+    );
+    assert.ok(discussionRun);
+    assert.equal(existsSync(join(stateDirectory, "deliveries", `${discussionRun.id}.json`)), false);
     assert.equal(JSON.parse(readFileSync(developmentContext, "utf8")).text, text);
     assert.ok(!readFileSync(join(home, "development-args.json"), "utf8").includes(text));
     assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(), after);
@@ -7664,6 +7680,23 @@ async function checkedLocalCommit(
       assert.equal(git("rev-parse", "HEAD^"), after);
       assert.equal(git("branch", "--show-current"), `feature/jy/${id}-avatar`);
       assert.equal(revised.deliveredCommit, revisedCommit);
+      const revisedRun = (await owner.state()).runs.find((run: { summary?: string }) =>
+        run.summary?.includes(`检查通过，本地提交 ${revisedCommit}`),
+      );
+      assert.ok(revisedRun);
+      const revisionProof = JSON.parse(
+        readFileSync(join(stateDirectory, "deliveries", `${revisedRun.id}.json`), "utf8"),
+      );
+      const revisionTurn = JSON.parse(readFileSync(join(stateDirectory, "turns", `${revisedRun.id}.json`), "utf8")).key;
+      const revisionKey = createHash("sha256")
+        .update(JSON.stringify(["issue-tracker", feedbackId("feedback-revise")]))
+        .digest("hex");
+      assert.deepEqual(revisionProof, {
+        itemId: id,
+        commit: revisedCommit,
+        intentKey: revisionKey,
+        turnKey: revisionTurn,
+      });
       const archive = (commit: string) => join(home, "product-evidence", id, commit);
       assert.equal(readFileSync(join(archive(after), "操作说明.txt"), "utf8"), "verified edit");
       assert.equal(readFileSync(join(archive(after), "仅初版.txt"), "utf8"), "旧版证据");
@@ -7737,6 +7770,7 @@ async function checkedLocalCommit(
       );
       assert.equal(replayed.status, 0, replayed.stderr);
       assert.match(replayed.stdout, new RegExp(revisedCommit));
+      assert.equal(existsSync(join(stateDirectory, "deliveries", "90001.json")), false);
       assert.equal(git("rev-parse", "HEAD"), secondCommit);
       assert.equal(piLaunches().length, launches);
       assert.deepEqual(
@@ -7859,6 +7893,21 @@ async function checkedLocalCommit(
       assert.notEqual(git("rev-parse", "HEAD"), secondCommit, readFileSync(statusFor(realignmentKey), "utf8"));
       assert.equal(git("rev-parse", "HEAD^"), secondCommit);
       assert.equal(git("show", "HEAD:file"), "realigned edit");
+      const deferredTimer = queuedRevision.result.later?.[0];
+      assert.ok(deferredTimer);
+      writeFileSync(replayPath, JSON.stringify({ events: [], answers: [], timers: [deferredTimer] }));
+      const timerReplay = spawnSync(
+        process.execPath,
+        [fileURLToPath(new URL("../examples/recipes/issue-tracker/receive-run.ts", import.meta.url))],
+        {
+          cwd: repo,
+          encoding: "utf8",
+          env: { ...process.env, AGENT_AUTOLOOP_RUN: "90002", AGENT_AUTOLOOP_CONTEXT: replayPath },
+        },
+      );
+      assert.equal(timerReplay.status, 0, timerReplay.stderr);
+      assert.match(timerReplay.stdout, /重新确认修改范围/);
+      assert.equal(existsSync(join(stateDirectory, "deliveries", "90002.json")), false);
       assert.match(JSON.parse(readFileSync(join(home, "agreement.json"), "utf8")).text, /头像和侧边栏交互/);
       return;
     }
@@ -11282,6 +11331,16 @@ for (const legacy of [false, true])
       if (legacy) makeLegacyApproval(id);
       const commit = execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim();
       assert.equal(execFileSync("git", ["show", "HEAD:file"], { cwd: worktree, encoding: "utf8" }), "recovery edit");
+      const deliveries = join(repo, ".git", "issue-tracker-workspaces", "deliveries");
+      const deliveryProofs = () =>
+        readdirSync(deliveries)
+          .map((name) => ({
+            run: name.replace(/\.json$/, ""),
+            proof: JSON.parse(readFileSync(join(deliveries, name), "utf8")),
+          }))
+          .filter(({ proof }) => proof.itemId === id && proof.commit === commit);
+      const initialProofs = deliveryProofs();
+      assert.equal(initialProofs.length, 1, "installed commit must be recorded before failed progress writeback");
       const recorded = JSON.parse(readFileSync(join(home, "progress-ledger.json"), "utf8"));
       assert.ok(
         Object.values(recorded).some(
@@ -11324,6 +11383,15 @@ for (const legacy of [false, true])
         .map((line) => JSON.parse(line))
         .filter((entry) => entry.data.target.id === next.id);
       assert.equal(attempts.length, 3);
+      const recoveredProofs = deliveryProofs();
+      assert.ok(recoveredProofs.length > initialProofs.length);
+      for (const { run, proof } of recoveredProofs) {
+        const turn = JSON.parse(
+          readFileSync(join(repo, ".git", "issue-tracker-workspaces", "turns", `${run}.json`), "utf8"),
+        ).key;
+        assert.equal(proof.turnKey, turn);
+        assert.equal(proof.intentKey, initialProofs[0].proof.intentKey);
+      }
       assert.deepEqual(attempts[1], attempts[2]);
       const entry = new URL("../examples/recipes/issue-tracker/receive-run.ts", import.meta.url);
       const context = join(home, `delivered-${id}.json`);
